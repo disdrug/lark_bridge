@@ -1,0 +1,161 @@
+# 员工智能体安装指引
+
+本文件只用于指导员工本机上的智能体协助安装 LarkBridge for Mac。它不是开发任务书，不授权修改产品范围、PRD、代码、测试、脚本或其他文档。
+
+## 安装目标
+
+在员工当前登录的 Mac 上，把已经 clone 的 `lark_bridge_mac` 安装为用户级 LaunchAgent `com.larkbridge.mac`，随后用状态脚本确认：
+
+- 安装副本位于 `~/Library/Application Support/LarkBridgeMac/app`；
+- 规范配置位于 `~/Library/Application Support/LarkBridgeMac/config.json`；
+- LaunchAgent 位于 `~/Library/LaunchAgents/com.larkbridge.mac.plist`；
+- 日志目录位于 `~/Library/Logs/LarkBridgeMac`；
+- 桥接只有一个运行实例；
+- 配置、工作区、Copilot 登录探测和运行状态符合安装器报告。
+
+安装完成后，把使用说明交给员工本人。不要在对话中索取、展示或转发任何秘密。
+
+## 硬性禁止项
+
+在本安装任务中，严禁：
+
+1. 读取、打印、复制、上传或提交 `config.json`、`--config` 源文件、`.env*`、密钥、证书或其他凭据内容。
+2. 读取 macOS 钥匙串、浏览器 Cookie、Copilot 配置、Copilot 令牌或 GitHub 登录状态文件。
+3. 要求员工把 `appSecret`、`appId`、完整 `open_id`、Copilot 令牌或配置内容粘贴到聊天、工单或日志。
+4. 使用 `sudo`、写入 `/Library` 或 `/System`、创建系统级 LaunchDaemon、修改全局 npm 或系统安全设置。
+5. 修改 `docs/PRD.md`、源码、脚本、测试、依赖、锁文件、Git 历史或其他人的文件。
+6. 为通过安装而关闭 TLS 校验、放宽目录权限、改用未锁定依赖、运行原生编译或绕过安装器检查。
+7. 自动批准 Copilot 的命令、shell、工作区外路径或整机权限请求，或使用 `--allow-all-tools`、`--yolo` 等全权限选项。
+8. 在未经员工明确要求时执行卸载、`--purge`、删除工作区或清理用户文件。
+9. 宣称桥接可以解析、生成或编辑二进制 Office/图片文件。桥接只提供专用工作区目录列表与文本读写，Office/图片按附件传输。
+
+## 第一步：只读确认运行前提
+
+在仓库根目录执行不含秘密的版本检查：
+
+```bash
+sw_vers
+node -v
+copilot --version
+```
+
+判定条件：
+
+- Node.js 必须为 `22.12.0` 或更高版本；
+- 必须能找到正式 GitHub Copilot CLI，且版本支持协议 4；项目已核对 `1.0.128` 使用协议 4，安装器与状态命令会探测协议和登录前提；
+- 员工应已通过该本地 CLI 完成本机持久登录，不能依赖临时 shell 环境变量中的令牌；
+- 运行时应使用当前本地 CLI，不切换到旧 SDK 路径。
+
+如果 Copilot CLI 缺失或版本过旧，停止安装并向员工提供官方文档，不要自行读取登录状态文件。官方安装/更新命令为：
+
+```bash
+npm install -g @github/copilot
+```
+
+官方链接：
+
+- <https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli>
+- <https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli>
+- <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference>
+
+## 第二步：由员工完成 Copilot 持久登录
+
+如果员工尚未登录，请员工在自己的终端运行：
+
+```bash
+copilot login
+```
+
+也可以先运行 `copilot`，再执行 `/login`，按浏览器或设备码流程完成授权。智能体不得代替员工在聊天中收集令牌，也不得导出或转述登录凭据。
+
+登录完成后，安装器只负责探测“是否满足持久登录前提”，不应把任何令牌内容写入 LarkBridge 配置、状态、日志或 plist。
+
+## 第三步：准备飞书应用配置
+
+配置必须由 IT 或员工通过安全渠道准备，并满足以下条件：
+
+- 是已配置机器人、事件订阅、权限、可用范围并完成发布审核的企业自建应用；
+- `appId` 与 `appSecret` 属于该独立应用；
+- `allowedOpenIds` 只包含同一个应用下的本人唯一 `open_id`；
+- `workspace` 是专用、稳定、当前用户可读写的绝对路径，建议为 `~/LarkBridgeWorkspace`；
+- 若 Copilot CLI 不在自动探测位置，可选 `copilotPath` 填写其绝对路径；该字段不是秘密，但仍不应通过聊天传输配置内容；
+- 不包含未知字段，不使用占位值。
+
+智能体不得读取配置内容核对秘密。它可以确认“规范配置文件是否已存在”或“用户是否提供了 `--config` 的本地路径”，但不得执行 `cat`、`Get-Content`、`jq`、环境变量导出或其他会回显内容的方式。
+
+如果配置尚未准备，停止安装，并让员工先按 `docs/FEISHU.md` 完成飞书侧配置。
+
+## 第四步：运行安装器
+
+在 `lark_bridge_mac` 仓库根目录选择一种方式。
+
+交互式安装：
+
+```bash
+./scripts/install-mac.sh
+```
+
+预配配置安装：
+
+```bash
+./scripts/install-mac.sh --config /secure/local/config.json
+```
+
+要求：
+
+- 不使用 `sudo`；
+- 仅在 macOS 当前普通用户下运行；脚本会拒绝 `root`，无需系统级 LaunchDaemon；
+- 不把 `appId`、`appSecret` 或配置内容放进额外命令行参数；
+- 交互式秘密输入必须由员工在看到终端时直接完成，智能体不得读取、记录或自动填充秘密输入；
+- 将 `/secure/local/config.json` 仅作为本地路径传给安装器，不读取或展示文件内容；
+- `--config` 必须使用绝对路径；只允许运行仓库中的 `scripts/install-mac.sh` 完成安装，不自行复制秘密、不手工改 plist、不绕过脚本。
+
+如果规范配置已经存在且未传 `--config`，安装器默认保留现有配置，不重新追问；首次安装且配置不存在时才进入交互式询问。
+
+## 第五步：检查安装状态
+
+安装完成后运行：
+
+```bash
+./scripts/status-mac.sh
+```
+
+命令返回 `0` 表示健康、`2` 表示已安装但降级、`3` 表示尚未安装；参数、平台、Node 或执行环境错误返回 `1`。脚本同时输出一行 JSON 状态。
+
+向员工汇报时只保留安全字段：
+
+- 已安装/未安装；
+- 安装版本；
+- LaunchAgent 已加载/未加载；
+- 是否单实例运行；
+- Node 与 Copilot CLI 版本；
+- Copilot 登录探测为真/假；
+- 长连接在线/离线及脱敏错误类别；
+- 配置、权限和工作区校验为通过/未通过；
+- 日志目录是否有效。
+
+不要把完整配置、消息正文、附件名、完整 `open_id`、原始错误堆栈或任何令牌放入回复。如果状态命令意外出现疑似秘密，立即停止转述，仅告知员工“状态输出包含敏感值，安装验证未通过”，不要复现该值。
+
+安装成功的最低条件是：状态命令报告安装存在、配置和工作区校验通过、Copilot 满足前提、LaunchAgent 已加载且没有多实例。真实联调和故障场景仍须按 `docs/PILOT.md` 验证，不能仅凭安装成功宣称产品验收通过。
+
+## 第六步：向员工交接使用方式
+
+安装和状态检查完成后，只向员工说明：
+
+- 打开与机器人的本人飞书私聊，直接发送文本即可提交任务；正常对话不需要 `@`，也不需要命令；
+- 入站附件保存到 `<workspace>/inbox/msg-<随机>/<原文件名>`，每条消息使用独立随机子目录避免重名，双向单文件上限均为 `20 MiB`；
+- 附件下载成功后，私聊会直接收到“回传此文件请发送：”和一条可复制的 `/send` 命令；需要回传时原样复制，不要猜测 `inbox/msg-<随机>` 子目录；
+- `/new` 可选，用于开启新话题上下文；
+- Copilot 请求额外命令或权限时，不会由桥接自动批准，需要本人在 Mac 上处理；
+- 桥接不解析、生成或编辑二进制 Office/图片，只提供专用工作区目录列表和文本读写；
+- 日志和状态命令不会回显秘密，但仍不要把敏感内容发送给智能体聊天。
+
+## 失败处理
+
+遇到失败时，智能体只能汇报：
+
+- 失败发生在哪个安装阶段；
+- 安装器返回的脱敏错误类别；
+- 需要员工或 IT 修复的具体前提。
+
+禁止通过放宽权限、删除保护检查、关闭 TLS、改脚本、读取凭据、重复安装未锁定依赖或手工补写状态来“修复”问题。问题超出本安装边界时，停止操作并交给员工或 IT。

@@ -1,0 +1,73 @@
+# Local configuration and secrets
+config.json
+config.local.json
+config.*.local.json
+credentials.json
+secrets.json
+credentials/
+secrets/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+*.cer
+*.crt
+*.der
+*.jks
+*.keystore
+
+# Dependencies and package-manager caches
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Runtime data and sanitized operational logs
+logs/
+log/
+runtime/
+run/
+state/
+tmp/
+.runtime/
+.cache/
+.tmp/
+inbox/
+*.log
+*.pid
+*.sock
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Generated outputs and test artifacts
+artifacts/
+release/
+*.tgz
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+
+# Editor and operating-system metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.idea/
+*.swp
+*.swo
+
+# package-lock.json is intentionally tracked as the dependency lock.

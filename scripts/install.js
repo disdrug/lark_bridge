@@ -1,0 +1,290 @@
+#!/usr/bin/env node
+
+import path from "node:path";
+import os from "node:os";
+import process from "node:process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createInterface } from "node:readline/promises";
+
+import {
+  InstallerError,
+  LABEL,
+  MIN_NODE_VERSION,
+  assertNodeVersion,
+  assertNotRoot,
+  createLayout,
+} from "./lib/common.js";
+import {
+  install,
+  lstatOrNull,
+  recoverInterruptedInstall,
+  toConfigErrorMessage,
+  uninstall,
+} from "./lib/installer.js";
+import { collectStatus } from "./lib/status.js";
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
+
+export function parseCliArgs(args) {
+  if (args.length === 0) {
+    return { command: "install" };
+  }
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+    return { command: "help" };
+  }
+  if (args.length === 1 && args[0] === "--status") {
+    return { command: "status" };
+  }
+  if (args.length === 2 && args[0] === "--config") {
+    const configPath = args[1];
+    if (
+      typeof configPath !== "string" ||
+      !path.posix.isAbsolute(configPath) ||
+      /[\u0000-\u001f\u007f]/.test(configPath)
+    ) {
+      throw new InstallerError(
+        "CONFIG_ARGUMENT_INVALID",
+        "--config requires an absolute file path",
+      );
+    }
+    return { command: "install", configPath };
+  }
+  if (
+    (args.length === 1 && args[0] === "--uninstall") ||
+    (args.length === 2 &&
+      ((args[0] === "--uninstall" && args[1] === "--purge") ||
+        (args[0] === "--purge" && args[1] === "--uninstall")))
+  ) {
+    return {
+      command: "uninstall",
+      purge: args.includes("--purge"),
+    };
+  }
+  throw new InstallerError(
+    "ARGUMENT_INVALID",
+    "unsupported arguments; run with --help for usage",
+  );
+}
+
+function printHelp() {
+  process.stdout.write(
+    [
+      "Usage:",
+      "  ./scripts/install-mac.sh",
+      "  ./scripts/install-mac.sh --config <absolute-config-path>",
+      "  ./scripts/install-mac.sh --status",
+      "  ./scripts/install-mac.sh --uninstall [--purge]",
+      "",
+      `Requires macOS and Node.js >=${MIN_NODE_VERSION}.`,
+      "Secrets are accepted only through hidden interactive input or a config file path.",
+      "",
+    ].join("\n"),
+  );
+}
+
+function requireTerminal() {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new InstallerError(
+      "TTY_REQUIRED",
+      "interactive install requires a terminal; use --config <absolute-config-path>",
+    );
+  }
+}
+
+async function askLine(promptText) {
+  const readline = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    terminal: true,
+  });
+  try {
+    return await readline.question(promptText);
+  } finally {
+    readline.close();
+  }
+}
+
+async function askHidden(promptText) {
+  return new Promise((resolve, reject) => {
+    const input = process.stdin;
+    const output = process.stdout;
+    const previousRaw = Boolean(input.isRaw);
+    let value = "";
+    let settled = false;
+
+    const cleanup = () => {
+      input.off("data", onData);
+      input.setRawMode(previousRaw);
+      input.pause();
+    };
+    const finish = (error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      output.write("\n");
+      if (error) {
+        reject(error);
+      } else {
+        resolve(value);
+      }
+    };
+    const onData = (chunk) => {
+      for (const character of String(chunk)) {
+        const code = character.codePointAt(0);
+        if (code === 0x03 || code === 0x04) {
+          finish(
+            new InstallerError(
+              "INSTALL_CANCELLED",
+              "installation was cancelled",
+            ),
+          );
+          return;
+        }
+        if (code === 0x0d || code === 0x0a) {
+          finish();
+          return;
+        }
+        if (code === 0x7f || code === 0x08) {
+          value = Array.from(value).slice(0, -1).join("");
+          continue;
+        }
+        if (code >= 0x20) {
+          value += character;
+        }
+      }
+    };
+
+    output.write(promptText);
+    input.setEncoding("utf8");
+    input.setRawMode(true);
+    input.resume();
+    input.on("data", onData);
+  });
+}
+
+function expandHome(value, homeDir) {
+  if (value === "~") {
+    return homeDir;
+  }
+  if (value.startsWith("~/")) {
+    return path.posix.join(homeDir, value.slice(2));
+  }
+  return value;
+}
+
+async function collectInteractiveConfig(layout) {
+  requireTerminal();
+  const appId = (await askLine("Feishu/Lark app ID: ")).trim();
+  const appSecret = await askHidden("Feishu/Lark app secret (hidden): ");
+  const allowedOpenId = (await askLine("Owner open_id (ou_...): ")).trim();
+  const workspaceAnswer = (
+    await askLine(`Dedicated workspace [${layout.defaultWorkspace}]: `)
+  ).trim();
+  const workspace = expandHome(
+    workspaceAnswer || layout.defaultWorkspace,
+    layout.homeDir,
+  );
+  const copilotAnswer = (
+    await askLine("Copilot CLI absolute path (blank to auto-detect): ")
+  ).trim();
+
+  const raw = {
+    appId,
+    appSecret,
+    allowedOpenIds: [allowedOpenId],
+    workspace,
+  };
+  if (copilotAnswer) {
+    raw.copilotPath = expandHome(copilotAnswer, layout.homeDir);
+  }
+  return raw;
+}
+
+async function runMain(args) {
+  const parsed = parseCliArgs(args);
+  if (parsed.command === "help") {
+    printHelp();
+    return;
+  }
+  if (process.platform !== "darwin") {
+    throw new InstallerError(
+      "PLATFORM_UNSUPPORTED",
+      "this installer must run on macOS",
+    );
+  }
+  assertNodeVersion(process.versions.node);
+  const uid =
+    typeof process.geteuid === "function" ? process.geteuid() : null;
+  assertNotRoot(uid);
+  const layout = createLayout(os.homedir(), { pathImpl: path.posix });
+
+  if (parsed.command === "status") {
+    const statusOptions = {
+      layout,
+      repoRoot: REPO_ROOT,
+      uid,
+      posixSecurity: true,
+    };
+    const result = await collectStatus(statusOptions);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    process.exitCode = result.exitCode;
+    return;
+  }
+
+  if (parsed.command === "uninstall") {
+    const result = await uninstall({
+      layout,
+      purge: parsed.purge,
+      uid,
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+
+  await recoverInterruptedInstall(layout, { uid });
+  let configMode;
+  if (parsed.configPath) {
+    configMode = { type: "file", path: parsed.configPath };
+  } else if (await lstatOrNull(layout.configPath)) {
+    configMode = { type: "preserve" };
+  } else {
+    const raw = await collectInteractiveConfig(layout);
+    configMode = { type: "object", raw };
+  }
+
+  const result = await install({
+    repoRoot: REPO_ROOT,
+    layout,
+    configMode,
+    env: process.env,
+    pathImpl: path.posix,
+    uid,
+    posixSecurity: true,
+  });
+  process.stdout.write(
+    `${JSON.stringify({
+      installed: true,
+      version: result.version,
+      configUpdated: result.configUpdated,
+      serverRestarted: result.serverRestarted,
+    })}\n`,
+  );
+}
+
+const invokedDirectly =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (invokedDirectly) {
+  runMain(process.argv.slice(2)).catch((error) => {
+    const message =
+      error?.name === "ConfigError" || error instanceof InstallerError
+        ? toConfigErrorMessage(error)
+        : "INTERNAL_ERROR: operation failed";
+    process.stderr.write(`Error: ${message}\n`);
+    process.exitCode = 1;
+  });
+}

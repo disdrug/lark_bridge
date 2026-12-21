@@ -1,0 +1,19 @@
+{
+  "name": "lark-bridge-mac",
+  "version": "0.1.0",
+  "private": true,
+  "description": "User-level Lark private-chat bridge to an existing GitHub Copilot CLI session.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.78.0",
+    "@microsoft/copilot-sdk": "2.0.16"
+  }
+}

@@ -1,0 +1,211 @@
+#!/usr/bin/env node
+
+// Manual-only smoke test. Never run from automated tests.
+// Usage: node scripts/smoke-copilot.js <absolute-path-to-copilot>
+
+import { randomBytes } from 'node:crypto';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  checkCopilotAuth,
+  createCopilot,
+} from '../src/copilot.js';
+
+const SMOKE_PREFIX = 'larkbridge-copilot-smoke-';
+
+function printSafe(value) {
+  process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+async function directoryContainsSentinels(directory, sentinels) {
+  const stack = [directory];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const child = path.join(current, entry.name);
+      let info;
+      try {
+        info = await lstat(child);
+      } catch {
+        continue;
+      }
+      if (info.isSymbolicLink()) {
+        continue;
+      }
+      if (info.isDirectory()) {
+        stack.push(child);
+        continue;
+      }
+      if (!info.isFile() || info.size > 2 * 1024 * 1024) {
+        continue;
+      }
+      let bytes;
+      try {
+        bytes = await readFile(child);
+      } catch {
+        continue;
+      }
+      for (const sentinel of sentinels) {
+        if (bytes.includes(Buffer.from(sentinel, 'utf8'))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+async function run() {
+  const copilotPath = process.argv[2];
+  if (
+    process.argv.length !== 3 ||
+    typeof copilotPath !== 'string' ||
+    !path.isAbsolute(copilotPath)
+  ) {
+    printSafe({ ok: false, stage: 'arguments', code: 'INVALID_USAGE' });
+    return 1;
+  }
+
+  let stage = 'prepare';
+  let tempRoot = null;
+  let copilot = null;
+  const report = { ok: false };
+
+  try {
+    tempRoot = await mkdtemp(path.join(os.tmpdir(), SMOKE_PREFIX));
+    const workspace = path.join(tempRoot, 'workspace');
+    const runtime = path.join(tempRoot, 'runtime');
+    await mkdir(workspace);
+    await mkdir(runtime);
+
+    const secretSentinel = `synthetic-app-secret-${randomBytes(8).toString('hex')}`;
+    const ownerSentinel = `ou_smoke_${randomBytes(8).toString('hex')}`;
+    const marker = `larkbridge-smoke-ok-${randomBytes(8).toString('hex')}`;
+    const config = {
+      appId: `cli_smoke_${randomBytes(6).toString('hex')}`,
+      appSecret: secretSentinel,
+      allowedOpenIds: [ownerSentinel],
+      workspace,
+      copilotPath,
+    };
+
+    stage = 'auth';
+    const auth = await checkCopilotAuth(copilotPath);
+    report.auth = auth;
+
+    stage = 'create';
+    copilot = await createCopilot(config, { stateDirectory: runtime });
+
+    const firstDeltas = [];
+    const secondDeltas = [];
+    stage = 'ask1';
+    const firstPrompt = [
+      'Use only the LarkBridge workspace file tools.',
+      'Do not use shell, network, or any other tool.',
+      `Create a UTF-8 text file named smoke.txt in the workspace root containing exactly: ${marker}`,
+      'Then read smoke.txt back with the workspace read tool.',
+      'Reply with only the exact text you read and nothing else.',
+    ].join(' ');
+    const firstFinal = await copilot.ask(firstPrompt, (delta) => {
+      if (typeof delta === 'string') {
+        firstDeltas.push(delta);
+      }
+    });
+
+    let writtenContent = null;
+    try {
+      writtenContent = await readFile(path.join(workspace, 'smoke.txt'), 'utf8');
+    } catch {
+      writtenContent = null;
+    }
+
+    stage = 'ask2';
+    const secondPrompt =
+      'Without calling any tool, reply with only the exact text written to smoke.txt in the previous turn.';
+    const secondFinal = await copilot.ask(secondPrompt, (delta) => {
+      if (typeof delta === 'string') {
+        secondDeltas.push(delta);
+      }
+    });
+
+    stage = 'scan';
+    const secretLeakFound =
+      (await directoryContainsSentinels(workspace, [
+        secretSentinel,
+        ownerSentinel,
+      ])) ||
+      (await directoryContainsSentinels(runtime, [
+        secretSentinel,
+        ownerSentinel,
+      ]));
+
+    const firstDeltaText = firstDeltas.join('');
+    const secondDeltaText = secondDeltas.join('');
+    report.ask1 = {
+      deltaEvents: firstDeltas.length,
+      deltaChars: firstDeltaText.length,
+      finalLength: typeof firstFinal === 'string' ? firstFinal.length : 0,
+      finalMatches: typeof firstFinal === 'string' && firstFinal.trim() === marker,
+      fileWritten: writtenContent === marker,
+    };
+    report.ask2 = {
+      deltaEvents: secondDeltas.length,
+      deltaChars: secondDeltaText.length,
+      finalLength: typeof secondFinal === 'string' ? secondFinal.length : 0,
+      finalMatches: typeof secondFinal === 'string' && secondFinal.trim() === marker,
+    };
+    report.secretLeakFound = secretLeakFound;
+    report.ok =
+      auth.authenticated === true &&
+      report.ask1.deltaEvents > 0 &&
+      report.ask1.finalMatches &&
+      report.ask1.fileWritten &&
+      report.ask2.finalMatches &&
+      report.secretLeakFound === false;
+  } catch (error) {
+    report.ok = false;
+    report.stage = stage;
+    report.code =
+      error && typeof error === 'object' && typeof error.code === 'string'
+        ? error.code
+        : 'UNEXPECTED_ERROR';
+  } finally {
+    if (copilot) {
+      try {
+        await copilot.stop();
+      } catch {
+        // Sanitized result is already captured.
+      }
+    }
+    if (tempRoot) {
+      const resolvedRoot = path.resolve(tempRoot);
+      const resolvedTemp = path.resolve(os.tmpdir());
+      if (
+        path.dirname(resolvedRoot) === resolvedTemp &&
+        path.basename(resolvedRoot).startsWith(SMOKE_PREFIX)
+      ) {
+        await rm(resolvedRoot, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  printSafe(report);
+  return report.ok ? 0 : 1;
+}
+
+process.exitCode = await run();
