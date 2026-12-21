@@ -18,6 +18,10 @@ const MAX_SESSION_STATE_BYTES = 4096;
 const EXPECTED_PROTOCOL_VERSION = 4;
 const NEW_SESSION_REPLY = 'Started a new Copilot session.';
 const PERMISSION_REJECTION = 'This operation is not allowed by LarkBridge.';
+const COPILOT_MODEL_ID = 'claude-sonnet-5.5';
+const COPILOT_CONTEXT_TIER = 'default';
+const COPILOT_REASONING_EFFORT = 'high';
+const COPILOT_DEFAULT_PROMPT_TOKEN_BUDGET = 200_000;
 
 // The SDK already supplies its own versioned server arguments. Session-level
 // filters and permission guards below enforce the bridge restrictions without
@@ -178,6 +182,42 @@ function mapError(error, fallbackCode, fallbackMessage) {
   return error instanceof CopilotBridgeError
     ? error
     : bridgeError(fallbackCode, fallbackMessage);
+}
+
+function modelUnavailableError() {
+  return bridgeError(
+    'COPILOT_MODEL_UNAVAILABLE',
+    'Required Copilot model configuration is unavailable.',
+  );
+}
+
+function isRequiredCopilotModel(model) {
+  if (!model || typeof model !== 'object') {
+    return false;
+  }
+  const supports = model.capabilities?.supports;
+  const supportedContextTiers = model.supportedContextTiers;
+  return (
+    model.id === COPILOT_MODEL_ID &&
+    supports?.toolCalls === true &&
+    supports?.reasoningEffort === true &&
+    Array.isArray(model.supportedReasoningEfforts) &&
+    model.supportedReasoningEfforts.includes(COPILOT_REASONING_EFFORT) &&
+    (!Array.isArray(supportedContextTiers) ||
+      supportedContextTiers.includes(COPILOT_CONTEXT_TIER)) &&
+    model.billing?.tokenPrices?.maxPromptTokens ===
+      COPILOT_DEFAULT_PROMPT_TOKEN_BUDGET
+  );
+}
+
+function isRequiredCurrentModel(model) {
+  return (
+    model &&
+    typeof model === 'object' &&
+    model.modelId === COPILOT_MODEL_ID &&
+    model.reasoningEffort === COPILOT_REASONING_EFFORT &&
+    model.contextTier === COPILOT_CONTEXT_TIER
+  );
 }
 
 export function buildCopilotRuntimeEnv(sourceEnv = process.env) {
@@ -742,9 +782,12 @@ export async function createCopilotAdapter(config, deps) {
   };
 
   const makeSessionConfig = () => ({
+    model: COPILOT_MODEL_ID,
     workingDirectory: canonicalWorkspace,
     inference: {
       allowMultipleToolCalls: false,
+      reasoningEffort: COPILOT_REASONING_EFFORT,
+      contextTier: COPILOT_CONTEXT_TIER,
     },
     tools: {
       definitions: tools,
@@ -836,6 +879,7 @@ export async function createCopilotAdapter(config, deps) {
   let activeSession = null;
   let activeAttempt = null;
   let sessionCleanupPromise = null;
+  let modelValidationPromise = null;
   let queueTail = Promise.resolve();
   let stopped = false;
   let stopPromise = null;
@@ -954,6 +998,61 @@ export async function createCopilotAdapter(config, deps) {
     }
   }
 
+  function ensureModelAvailable() {
+    if (stopped) {
+      return Promise.reject(stoppedError());
+    }
+    if (!modelValidationPromise) {
+      modelValidationPromise = (async () => {
+        let models;
+        try {
+          models = await withTimeout(
+            Promise.resolve().then(() => client.listModels()),
+            sessionTimeoutMs,
+            modelUnavailableError(),
+          );
+        } catch {
+          if (stopped) {
+            throw stoppedError();
+          }
+          throw modelUnavailableError();
+        }
+        if (stopped) {
+          throw stoppedError();
+        }
+        if (
+          !Array.isArray(models) ||
+          !models.some((model) => isRequiredCopilotModel(model))
+        ) {
+          throw modelUnavailableError();
+        }
+      })();
+    }
+    return modelValidationPromise;
+  }
+
+  async function verifyCurrentModel(session) {
+    let current;
+    try {
+      current = await withTimeout(
+        Promise.resolve().then(() => session.rpc.model.getCurrent()),
+        sessionTimeoutMs,
+        modelUnavailableError(),
+      );
+    } catch {
+      if (stopped) {
+        throw stoppedError();
+      }
+      throw modelUnavailableError();
+    }
+    if (stopped) {
+      throw stoppedError();
+    }
+    if (!isRequiredCurrentModel(current)) {
+      throw modelUnavailableError();
+    }
+  }
+
   async function ensureSession() {
     if (stopped) {
       throw stoppedError();
@@ -1008,6 +1107,12 @@ export async function createCopilotAdapter(config, deps) {
         await disconnectBestEffort(resumed);
         throw stoppedError();
       }
+      try {
+        await verifyCurrentModel(resumed);
+      } catch (error) {
+        await disconnectBestEffort(resumed);
+        throw error;
+      }
       activeSession = resumed;
       return resumed;
     }
@@ -1036,6 +1141,12 @@ export async function createCopilotAdapter(config, deps) {
     if (stopped) {
       await disconnectBestEffort(created);
       throw stoppedError();
+    }
+    try {
+      await verifyCurrentModel(created);
+    } catch (error) {
+      await disconnectBestEffort(created);
+      throw error;
     }
 
     const sessionId = created && created.sessionId;
@@ -1206,6 +1317,7 @@ export async function createCopilotAdapter(config, deps) {
 
     try {
       await ensureClientStarted();
+      await ensureModelAvailable();
       const session = await ensureSession();
       return await runTurn(session, prompt, onDelta);
     } catch (error) {

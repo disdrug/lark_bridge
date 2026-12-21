@@ -81,6 +81,36 @@ class FakeToolSet {
   }
 }
 
+function supportedModel() {
+  return {
+    id: 'claude-sonnet-5.5',
+    name: 'Claude Sonnet 5.5',
+    capabilities: {
+      supports: {
+        toolCalls: true,
+        reasoningEffort: true,
+      },
+    },
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    billing: {
+      tokenPrices: {
+        maxPromptTokens: 200_000,
+        longContext: {
+          maxPromptTokens: 936_000,
+        },
+      },
+    },
+  };
+}
+
+function supportedCurrentModel() {
+  return {
+    modelId: 'claude-sonnet-5.5',
+    reasoningEffort: 'high',
+    contextTier: 'default',
+  };
+}
+
 function createHarness(overrides = {}) {
   const state = {
     createSessionCalls: 0,
@@ -90,8 +120,14 @@ function createHarness(overrides = {}) {
     stopCalls: 0,
     forceStopCalls: 0,
     startCalls: 0,
+    listModelsCalls: 0,
+    currentModelCalls: 0,
     clientOptions: null,
     connectionOptions: null,
+    modelCatalog: overrides.modelCatalog ?? [supportedModel()],
+    currentModel: overrides.currentModel ?? supportedCurrentModel(),
+    listModelsImpl: null,
+    currentModelImpl: null,
     onTurn: null,
     stopImpl: null,
     startImpl: null,
@@ -127,6 +163,17 @@ function createHarness(overrides = {}) {
       this.sendCalls = [];
       this.abortCalls = 0;
       this.disconnectCalls = 0;
+      this.rpc = {
+        model: {
+          getCurrent: async () => {
+            state.currentModelCalls += 1;
+            if (state.currentModelImpl) {
+              return state.currentModelImpl(this);
+            }
+            return state.currentModel;
+          },
+        },
+      };
     }
 
     on(type, handler) {
@@ -194,6 +241,14 @@ function createHarness(overrides = {}) {
       const session = new FakeSession(sessionId);
       state.sessions.push(session);
       return session;
+    }
+
+    async listModels() {
+      state.listModelsCalls += 1;
+      if (state.listModelsImpl) {
+        return state.listModelsImpl();
+      }
+      return state.modelCatalog;
     }
 
     async stop() {
@@ -525,8 +580,13 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.equal(clientOptions.workingDirectory, undefined);
 
   const sessionConfig = harness.state.sessionConfigs[0];
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.currentModelCalls, 1);
+  assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
   assert.equal(sessionConfig.workingDirectory, await realpath(workspace));
   assert.equal(sessionConfig.inference.allowMultipleToolCalls, false);
+  assert.equal(sessionConfig.inference.reasoningEffort, 'high');
+  assert.equal(sessionConfig.inference.contextTier, 'default');
   assert.equal(sessionConfig.events.streaming, true);
   assert.equal(sessionConfig.events.includeSubAgentStreamingEvents, false);
   assert.equal(sessionConfig.instructions.skipCustomInstructions, true);
@@ -682,6 +742,8 @@ test('adapter continues one session and serializes concurrent asks without delta
   assert.deepEqual(seenFirst, ['one']);
   assert.equal(harness.state.createSessionCalls, 1);
   assert.equal(harness.state.resumeCalls.length, 0);
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.currentModelCalls, 1);
   assert.deepEqual(
     harness.state.sessions[0].subscribedTypes,
     ['assistant.message_delta', 'assistant.message_delta'],
@@ -729,6 +791,13 @@ test('reset and /new rotate to fresh sessions without sending /new to the model'
   assert.equal(harness.state.createSessionCalls, 2);
   assert.equal(harness.state.sessions[1].sessionId, 'session-2');
   assert.equal(harness.state.sessions[1].sendCalls.length, 1);
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.currentModelCalls, 2);
+  for (const sessionConfig of harness.state.sessionConfigs) {
+    assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+    assert.equal(sessionConfig.inference.reasoningEffort, 'high');
+    assert.equal(sessionConfig.inference.contextTier, 'default');
+  }
   await adapter.stop();
 });
 
@@ -771,6 +840,157 @@ test('ask timeout aborts and disconnects, ignores late events, and resumes witho
   assert.deepEqual(resumedSeen, ['resumed']);
   assert.deepEqual(harness.state.resumeCalls, ['session-1']);
   assert.equal(harness.state.createSessionCalls, 1);
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.currentModelCalls, 2);
+  for (const sessionConfig of harness.state.sessionConfigs) {
+    assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+    assert.equal(sessionConfig.inference.reasoningEffort, 'high');
+    assert.equal(sessionConfig.inference.contextTier, 'default');
+  }
+  await adapter.stop();
+});
+
+test('unsupported model catalog entries fail ask before session creation without fallback', async (t) => {
+  const variants = [
+    {
+      label: 'missing exact model',
+      configure(state) {
+        state.modelCatalog = [
+          {
+            ...supportedModel(),
+            id: 'auto',
+          },
+        ];
+      },
+    },
+    {
+      label: 'missing high reasoning effort',
+      configure(state) {
+        state.modelCatalog = [
+          {
+            ...supportedModel(),
+            supportedReasoningEfforts: ['low', 'medium'],
+          },
+        ];
+      },
+    },
+    {
+      label: 'wrong default prompt budget',
+      configure(state) {
+        const model = supportedModel();
+        model.billing.tokenPrices.maxPromptTokens = 100_000;
+        state.modelCatalog = [model];
+      },
+    },
+    {
+      label: 'catalog failure',
+      configure(state) {
+        state.listModelsImpl = async () => {
+          throw new Error('raw catalog failure secret');
+        };
+      },
+    },
+  ];
+
+  for (const variant of variants) {
+    const { workspace, runtime } = await createTestDirs(t);
+    const harness = createHarness({ stateDirectory: runtime });
+    variant.configure(harness.state);
+    const adapter = await createCopilotAdapter(
+      baseConfig(workspace, path.join(runtime, 'copilot.exe')),
+      harness.deps,
+    );
+
+    await assert.rejects(adapter.ask(variant.label), (error) => {
+      assert.equal(error.name, 'CopilotBridgeError');
+      assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
+      assert.equal(
+        error.message,
+        'Required Copilot model configuration is unavailable.',
+      );
+      assert.equal(error.message.includes('raw catalog failure secret'), false);
+      return true;
+    });
+    assert.equal(harness.state.listModelsCalls, 1);
+    assert.equal(harness.state.createSessionCalls, 0);
+    assert.equal(harness.state.resumeCalls.length, 0);
+    assert.equal(harness.state.currentModelCalls, 0);
+    assert.equal(harness.state.sessions.length, 0);
+    await adapter.stop();
+  }
+});
+
+test('unsupported model prevents resuming a persisted session without replacing it', async (t) => {
+  const { workspace, runtime } = await createTestDirs(t);
+  const canonicalWorkspace = await realpath(workspace);
+  const record = {
+    version: 1,
+    sessionId: 'session-persisted',
+    workspace: canonicalWorkspace,
+  };
+  const store = createMemoryStore(record);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    sessionStore: store,
+    modelCatalog: [supportedModel()],
+  });
+  harness.state.modelCatalog = [
+    {
+      ...supportedModel(),
+      capabilities: {
+        supports: {
+          toolCalls: true,
+          reasoningEffort: false,
+        },
+      },
+    },
+  ];
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(runtime, 'copilot.exe')),
+    harness.deps,
+  );
+
+  await assert.rejects(
+    adapter.ask('resume please'),
+    (error) => error.code === 'COPILOT_MODEL_UNAVAILABLE',
+  );
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.resumeCalls.length, 0);
+  assert.equal(harness.state.createSessionCalls, 0);
+  assert.deepEqual(store.peek(), record);
+  await adapter.stop();
+});
+
+test('runtime model mismatch fails ask and never silently proceeds or saves a session', async (t) => {
+  const { workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    currentModel: {
+      modelId: 'auto',
+      reasoningEffort: 'medium',
+      contextTier: 'long_context',
+    },
+  });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(runtime, 'copilot.exe')),
+    harness.deps,
+  );
+
+  await assert.rejects(
+    adapter.ask('must not run on a fallback model'),
+    (error) => {
+      assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
+      assert.equal(error.message.includes('auto'), false);
+      assert.equal(error.message.includes('medium'), false);
+      return true;
+    },
+  );
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.createSessionCalls, 1);
+  assert.equal(harness.state.currentModelCalls, 1);
+  assert.equal(harness.state.sessions[0].sendCalls.length, 0);
+  assert.equal(harness.state.sessions[0].disconnectCalls, 1);
+  assert.equal(harness.sessionStore.peek(), null);
   await adapter.stop();
 });
 

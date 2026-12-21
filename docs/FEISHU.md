@@ -2,7 +2,15 @@
 
 本文面向 IT、试点负责人和员工应用所有者，说明 LarkBridge for Mac 所需的飞书侧配置。操作入口和限制会随飞书开放平台更新，发布前应以本文列出的官方页面为准。
 
-> 权限口径：下表已按当前 `src/feishu.js` 的实际 SDK 调用和飞书官方接口文档逐项核对。运行时只申请实际用到的 5 个权限；`contact:user.id:readonly` 只是首次用接口取得本人 `open_id` 的可选权限，不属于桥接运行权限。若后续实现改动，必须同步重新核对。
+> 权限口径：运行时只需 5 个应用身份 Scope；“新建会话”菜单事件不增加权限。`contact:user.id:readonly` 只是使用通讯录接口查 ID 时的可选权限，不属于运行权限。若实现改动，必须同步重新核对。
+
+## 0. 0.1.0 最少还需准备什么
+
+- IT：准备独立企业自建应用并开启机器人能力；按下方 JSON 申请 5 项应用身份权限。
+- 事件：订阅 `im.message.receive_v1` 与 `application.bot.menu_v6`；长连接先让本地客户端在线，再保存订阅方式并添加事件。
+- 菜单：只配置一个悬浮主菜单“新建会话”，动作“推送事件”，`event_key` 为 `new_session`；只在单聊展示，`/new` 仍可用。
+- 发布：创建应用版本并发布，完成管理员审核；发布成功后等待最多约 5 分钟再验菜单。
+- 员工：用正式本地 Copilot CLI 完成持久登录，在同应用 API 调试台复制本人 `open_id`，只写入本机安全配置；凭据不入聊天、代码或工单。
 
 ## 1. 先区分几个概念
 
@@ -45,6 +53,7 @@
 - 每位试点员工必须有自己独立的 `appId` 和 `appSecret`。
 - 不共享应用凭证，不在工单、群聊、截图、仓库、命令行参数或日志中传递 `appSecret`。
 - 一位员工、一个独立应用，只绑定该应用下的本人唯一 `open_id`。
+- 文档、聊天、代码和测试只写占位符。若真实 `appSecret` 或其他凭据曾暴露在聊天、代码或工单中，应立即在开发者后台重置 App Secret 或撤销相应授权，不得继续复用。
 
 ### 2.2 一台 Mac 一实例
 
@@ -88,12 +97,14 @@ Open ID 是用户在某个应用内的身份标识。同一个飞书用户在不
 
 ### 4.2 方式一：API 调试台快速复制
 
-1. 登录[API 调试台](https://open.feishu.cn/api-explorer)。
-2. 确认或切换到本项目最终使用的同一个应用。
-3. 按官方“如何获取用户的 Open ID”页面定位相应接口，把查询目标设置为 `open_id`。
-4. 在用户选择弹窗中搜索本人，点击快速复制 `open_id`。
+这是不额外申请通讯录权限的最短路径。由员工本人登录[API 调试台](https://open.feishu.cn/api-explorer)，IT 仅在员工看不到应用时授予必要的应用协作访问：
 
-不要把其他接口页面或另一个应用标签页中的 `open_id` 复制过来。
+1. 在调试台顶部确认当前选中的就是本项目最终使用的**同一个企业自建应用**，核对应用名称、租户和已知 `appId`，不要停留在个人智能体或其他应用。
+2. 找到[发送消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create)接口，在“查询参数”中把 `receive_id_type` 设为 `open_id`。
+3. 点击“快速复制 open_id”，在成员选择中按本人准确姓名、手机号或邮箱找到本人，点击“复制成员 ID”。
+4. 确认复制值为 `ou_...`，只写入本机规范配置的 `allowedOpenIds`；不要发到聊天、工单或仓库。
+
+不要把其他应用、Aily 或 `PersonalAgent` 入口中的 `open_id` 复制过来；同名人员或其他账号也必须重新核对。通过该调试台方式取得 `open_id` 不需要额外申请 `contact:user.id:readonly`。
 
 ### 4.3 方式二：调用接口获取
 
@@ -141,6 +152,27 @@ Open ID 是用户在某个应用内的身份标识。同一个飞书用户在不
 | `/send` 上传普通文件 | `im.v1.file.create` | `im:resource` | “获取与上传图片或文件资源”，不选标记为历史/离线的 `im:resource:upload` |
 | 流式卡片创建、内容更新和结束流式更新 | `cardkit.v1.card.create`、`cardkit.v1.cardElement.content`、`cardkit.v1.card.settings` | `cardkit:card:write` | 当前实现三个 CardKit 写接口共用这一个权限，不需要卡片读取权限 |
 
+#### 一次性批量导入
+
+在开发者后台进入目标应用的 **开发配置 > 权限管理**，点击 **批量导入/导出权限**，粘贴以下 JSON；确认新增清单后申请开通。它只含 5 个应用身份 Scope，不含 `user` 权限或任何身份值：
+
+```json
+{
+  "scopes": {
+    "tenant": [
+      "im:message.p2p_msg:readonly",
+      "im:message:send_as_bot",
+      "im:message:readonly",
+      "im:resource",
+      "cardkit:card:write"
+    ],
+    "user": []
+  }
+}
+```
+
+批量导入只新增权限，不会移除应用已有的多余权限。若应用前期已经多选权限，应在“权限管理”中另行审计并移除。若后续选择用通讯录 `batch_get_id` 接口查 ID，再单独评估是否申请 `contact:user.id:readonly`；不要把它加入本 JSON。权限开通后仍需按第 7 节创建版本并发布，需审核的权限以管理员通过为准。
+
 对应官方接口文档：
 
 - [接收消息事件](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/events/receive)
@@ -150,6 +182,7 @@ Open ID 是用户在某个应用内的身份标识。同一个飞书用户在不
 - [创建卡片实体](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/cardkit-v1/card/create)
 - [流式更新文本](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/cardkit-v1/card-element/content)
 - [更新卡片实体配置](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/cardkit-v1/card/settings)
+- [申请 API 权限与批量导入说明](https://open.feishu.cn/document/server-docs/application-scope/introduction?lang=zh-CN)
 
 > 管理员评估点：`im:message.p2p_msg:readonly` 只解决单聊事件订阅，`im:resource` 只覆盖文件上传，两者都不在 `messageResource.get` 的可接受权限列表中。该下载端点当前可用的最窄现行权限仍是 `im:message:readonly`，但其官方描述为“获取单聊、群组消息”，读取面比本项目“仅本人单聊”更宽。管理员应在审批时明确评估这项只读权限；若不接受，应停用入站附件下载或重新设计，不能用不满足接口要求的 Scope 代替。
 
@@ -168,6 +201,24 @@ Open ID 是用户在某个应用内的身份标识。同一个飞书用户在不
 - 不因“一键创建智能体应用”的示例清单而批量全选。该清单覆盖面大于本项目实际功能，应以本节的实际调用为准。
 
 > 事件订阅使用正确的事件名还不够，应用必须具备上述事件和接口权限，并完成版本发布。测试联调阶段的免审路径不能替代正式版本配置。若以后移除 CardKit 流式实现，应重新评估并删除不再使用的 `cardkit:card:write`。
+
+### 5.3 0.1.0 唯一悬浮菜单：“新建会话”
+
+0.1.0 只允许一个悬浮主菜单“新建会话”，不扩展多菜单或其他文字命令。机器人自定义菜单仅支持单聊、不支持群聊；悬浮菜单要求飞书客户端 `7.22+`。
+
+使用“发送文字消息”会把菜单文案本身发出，无法同时做到按钮显示“新建会话”而发送 `/new`。因此采用“推送事件”：
+
+1. 在“事件与回调/事件配置”中使用支持的订阅方式添加 `application.bot.menu_v6`（机器人自定义菜单事件）。当前长连接方式先确认本机客户端在线并保存订阅方式，再添加事件。
+2. 在机器人能力页面开启“机器人自定义菜单”，选择**悬浮菜单**，只添加一个主菜单“新建会话”，动作选择“推送事件”，`event_key` 准确填写 `new_session`。
+3. 保存菜单后创建应用版本并发布，完成管理员审核；发布成功后等待最多约 5 分钟再在目标手机客户端验证。
+4. 桥接收到事件后校验 `event_key == "new_session"` 和 `operator.operator_id.open_id == allowedOpenIds[0]`，执行与 `/new` 相同的新会话逻辑。事件没有 `chat_id`/`message_id`，反馈消息使用 `operator.operator_id.open_id` 定位单聊。
+
+权限补充：订阅 `application.bot.menu_v6` 的官方权限要求为“无”，`operator.operator_id.open_id` 和 `event_key` 不需要字段权限；不要额外申请 `application:application.bot.operator_name:readonly` 或 `contact:user.employee_id:readonly`。若需发送确认消息，继续使用已有的 `im:message:send_as_bot`。`/new` 文字命令仍保留可用。
+
+官方链接：
+
+- [机器人菜单使用指南](https://open.feishu.cn/document/client-docs/bot-v3/bot-customized-menu?lang=zh-CN)
+- [机器人自定义菜单事件](https://open.feishu.cn/document/client-docs/bot-v3/events/menu?lang=zh-CN)
 
 ## 6. 长连接与事件配置顺序
 

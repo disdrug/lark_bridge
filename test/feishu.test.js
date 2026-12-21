@@ -43,13 +43,13 @@ function encodeBytesField(number, value) {
   ]);
 }
 
-function encodeWsEventFrame(event) {
+function encodeWsEventFrame(event, frameId = 'ws_message_fixture') {
   const headers = [
-    ['message_id', 'ws_message_fixture'],
+    ['message_id', frameId],
     ['sum', '1'],
     ['seq', '0'],
     ['type', 'event'],
-    ['trace_id', 'ws_trace_fixture'],
+    ['trace_id', `${frameId}_trace`],
   ];
   return Buffer.concat([
     encodeVarintField(1, 1),
@@ -252,6 +252,7 @@ test('start wires the raw receive event quickly and stop closes the socket', asy
   assert.equal(calls.wsOptions.loggerLevel, 0);
   assert.equal(calls.dispatcherOptions.loggerLevel, 0);
   assert.equal(typeof calls.events['im.message.receive_v1'], 'function');
+  assert.equal(typeof calls.events['application.bot.menu_v6'], 'function');
 
   const raw = {
     sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
@@ -262,12 +263,91 @@ test('start wires the raw receive event quickly and stop closes the socket', asy
   await Promise.resolve();
   assert.equal(seen.length, 1);
   assert.equal(seen[0], raw);
+  assert.equal(
+    calls.events['application.bot.menu_v6']({
+      event_id: 'evt_ignored_without_callback',
+      event_key: 'new_session',
+      operator: { operator_id: { open_id: 'ou_owner' } },
+      timestamp: 1_669_364_458,
+    }),
+    undefined,
+  );
   release();
 
   await feishu.stop();
   assert.deepEqual(calls.wsClosed, [{ force: true }]);
   await feishu.stop();
   assert.equal(calls.wsClosed.length, 1);
+});
+
+test('start forwards flattened and wrapped menu events without losing header.event_id', async () => {
+  const { client } = createClient();
+  const { sdk, calls } = createFakeSdk();
+  const feishu = createFeishu(baseConfig(), { sdk, client });
+  const seen = [];
+  let release;
+
+  await feishu.start(
+    () => {},
+    (event) => {
+      seen.push(event);
+      if (seen.length === 1) {
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      }
+    },
+  );
+
+  const flat = {
+    schema: '2.0',
+    event_id: 'evt_menu_flat_0123456789abcdef',
+    event_type: 'application.bot.menu_v6',
+    app_id: 'cli_0123456789abcdef',
+    operator: {
+      operator_id: {
+        open_id: 'ou_owner',
+        union_id: 'on_owner',
+      },
+    },
+    event_key: 'new_session',
+    timestamp: 1_669_364_458,
+  };
+  const flatReturn = calls.events['application.bot.menu_v6'](flat);
+  assert.equal(flatReturn, undefined);
+  await Promise.resolve();
+  assert.equal(seen[0], flat);
+  assert.equal(seen[0].event_id, 'evt_menu_flat_0123456789abcdef');
+
+  const wrapped = {
+    schema: '2.0',
+    header: {
+      event_id: 'evt_menu_wrapped_0123456789abcdef',
+      event_type: 'application.bot.menu_v6',
+      app_id: 'cli_0123456789abcdef',
+      tenant_key: 'tenant_key',
+    },
+    event: {
+      operator: {
+        operator_id: { open_id: 'ou_owner' },
+      },
+      event_key: 'new_session',
+      timestamp: 1_669_364_459,
+    },
+  };
+  const wrappedReturn = calls.events['application.bot.menu_v6'](wrapped);
+  assert.equal(wrappedReturn, undefined);
+  await Promise.resolve();
+  assert.equal(seen[1].event_id, 'evt_menu_wrapped_0123456789abcdef');
+  assert.equal(seen[1].event_type, 'application.bot.menu_v6');
+  assert.equal(seen[1].app_id, 'cli_0123456789abcdef');
+  assert.equal(seen[1].event_key, 'new_session');
+  assert.deepEqual(seen[1].operator, {
+    operator_id: { open_id: 'ou_owner' },
+  });
+
+  release();
+  await feishu.stop();
 });
 
 test('start reports a WebSocket handshake timeout without waiting forever', async () => {
@@ -410,6 +490,26 @@ test('sendText checks API codes and timeouts', async () => {
     () => slowFeishu.sendText('oc_private', 'slow'),
     (error) => error.code === 'feishu_timeout',
   );
+});
+
+test('sendTextToOpenId addresses the owner by open_id and preserves text safety', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), { client });
+
+  await feishu.sendTextToOpenId('ou_owner', '\u001B[31m会话已重置。\u0000');
+  assert.equal(calls.messageCreate.length, 1);
+  assert.deepEqual(calls.messageCreate[0].params, {
+    receive_id_type: 'open_id',
+  });
+  assert.equal(calls.messageCreate[0].data.receive_id, 'ou_owner');
+  assert.equal(calls.messageCreate[0].data.msg_type, 'text');
+  assert.deepEqual(JSON.parse(calls.messageCreate[0].data.content), {
+    text: '会话已重置。',
+  });
+  assert.equal(typeof calls.messageCreate[0].data.uuid, 'string');
+
+  await feishu.sendTextToOpenId('ou_owner', '');
+  assert.equal(calls.messageCreate.length, 1);
 });
 
 test('sendFile uploads a Buffer as an ordinary file before creating the message', async () => {
@@ -728,6 +828,7 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   const reply = feishu.createReply('oc_private');
   await reply.update('partial');
   await reply.finish('final');
+  await feishu.sendTextToOpenId('ou_menu_owner', 'reset complete');
 
   const requests = captured.filter((entry) => entry.kind === 'request');
   assert.deepEqual(
@@ -742,6 +843,7 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
       'PUT /open-apis/cardkit/v1/cards/card_1/elements/streaming_md/content',
       'PUT /open-apis/cardkit/v1/cards/card_1/elements/streaming_md/content',
       'PATCH /open-apis/cardkit/v1/cards/card_1/settings',
+      'POST /open-apis/im/v1/messages',
     ],
   );
   assert.deepEqual(requests[0].params, { receive_id_type: 'chat_id' });
@@ -782,6 +884,12 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   assert.equal(requests[8].data.uuid, 's_card_1_3');
   assert.deepEqual(JSON.parse(requests[8].data.settings), {
     config: { streaming_mode: false },
+  });
+  assert.deepEqual(requests[9].params, { receive_id_type: 'open_id' });
+  assert.equal(requests[9].data.receive_id, 'ou_menu_owner');
+  assert.equal(requests[9].data.msg_type, 'text');
+  assert.deepEqual(JSON.parse(requests[9].data.content), {
+    text: 'reset complete',
   });
 });
 
@@ -851,7 +959,7 @@ test('installed SDK default HTTP transport serializes Buffer uploads as multipar
   }
 });
 
-test('installed SDK WSClient connects over loopback and dispatches im.message.receive_v1', async () => {
+test('installed SDK WSClient dispatches private messages and flattened menu events', async () => {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise((resolve) => server.once('listening', resolve));
   const address = server.address();
@@ -880,10 +988,34 @@ test('installed SDK WSClient connects over loopback and dispatches im.message.re
       },
     },
   };
+  const menuEvent = {
+    schema: '2.0',
+    header: {
+      event_type: 'application.bot.menu_v6',
+      event_id: 'ws_menu_event_0123456789abcdef',
+      create_time: '2',
+      token: 'ws-menu-token',
+      app_id: 'cli_cccccccccccccccc',
+      tenant_key: 'tenant_key',
+    },
+    event: {
+      operator: {
+        operator_id: {
+          open_id: 'ou_ws_owner',
+          union_id: 'on_ws_owner',
+        },
+      },
+      event_key: 'new_session',
+      timestamp: 1_669_364_459,
+    },
+  };
 
   server.on('connection', (socket) => {
     socket.on('message', () => {});
-    setTimeout(() => socket.send(encodeWsEventFrame(event)), 25);
+    setTimeout(() => {
+      socket.send(encodeWsEventFrame(event, 'ws_message_receive_frame'));
+      socket.send(encodeWsEventFrame(menuEvent, 'ws_menu_event_frame'));
+    }, 25);
   });
 
   const httpInstance = {
@@ -932,16 +1064,25 @@ test('installed SDK WSClient connects over loopback and dispatches im.message.re
   const received = new Promise((resolve) => {
     resolveEvent = resolve;
   });
+  let resolveMenu;
+  const receivedMenu = new Promise((resolve) => {
+    resolveMenu = resolve;
+  });
   let eventTimeout;
   try {
-    await feishu.start((rawEvent) => {
-      resolveEvent(rawEvent);
-    });
-    const raw = await Promise.race([
-      received,
+    await feishu.start(
+      (rawEvent) => {
+        resolveEvent(rawEvent);
+      },
+      (rawMenuEvent) => {
+        resolveMenu(rawMenuEvent);
+      },
+    );
+    const [raw, menu] = await Promise.race([
+      Promise.all([received, receivedMenu]),
       new Promise((_, reject) => {
         eventTimeout = setTimeout(
-          () => reject(new Error('timed out waiting for loopback event')),
+          () => reject(new Error('timed out waiting for loopback events')),
           2_000,
         );
       }),
@@ -949,6 +1090,17 @@ test('installed SDK WSClient connects over loopback and dispatches im.message.re
     assert.equal(raw.sender.sender_id.open_id, 'ou_ws_owner');
     assert.equal(raw.message.message_id, 'om_ws_message');
     assert.equal(raw.message.chat_id, 'oc_ws_private');
+    assert.equal(menu.event_id, 'ws_menu_event_0123456789abcdef');
+    assert.equal(menu.event_type, 'application.bot.menu_v6');
+    assert.equal(menu.app_id, 'cli_cccccccccccccccc');
+    assert.equal(menu.event_key, 'new_session');
+    assert.deepEqual(menu.operator, {
+      operator_id: {
+        open_id: 'ou_ws_owner',
+        union_id: 'on_ws_owner',
+      },
+    });
+    assert.equal(menu.timestamp, 1_669_364_459);
   } finally {
     clearTimeout(eventTimeout);
     await feishu.stop();

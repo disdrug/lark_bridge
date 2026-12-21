@@ -25,6 +25,8 @@
 - `@microsoft/copilot-sdk@2.0.16`；运行时通过本机正式 GitHub Copilot CLI，不进入旧 SDK 路径；
 - 本机正式 GitHub Copilot CLI 支持协议 4；项目已核对 `1.0.128` 使用协议 4，但不把它写成未经验证的全局最低版本；
 - 安装前已通过该本地 CLI 完成本机持久登录；
+- 模型基线由桥接在每次新建和恢复会话时显式指定：本地 CLI 目录已核准的 `claude-sonnet-5.5`、标准档 200k 输入预算、`high` 推理强度；不依赖 CLI 全局设置，账号无权时明确失败且不能静默换模型；
+- 0.1.0 仅有一颗“新建会话”悬浮菜单，只在单聊展示；飞书 `7.22+`，采用推送事件 `application.bot.menu_v6`，`event_key` 为 `new_session`；`/new` 文字命令仍保留；
 - 安装后程序副本位于 `~/Library/Application Support/LarkBridgeMac/app`；
 - LaunchAgent 标签为 `com.larkbridge.mac`；
 - 配置文件位于 `~/Library/Application Support/LarkBridgeMac/config.json`；
@@ -59,24 +61,31 @@ GitHub Copilot CLI 官方准备入口：
 - [ ] 员工已在本机通过 `copilot login` 或交互 `/login` 完成持久登录。
 - [ ] 确认不存在依赖临时 `COPILOT_GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_TOKEN` 才能工作的测试方式。
 - [ ] 确认 GitHub Copilot 组织或企业策略没有禁用 Copilot CLI。
+- [ ] 确认员工账号有权使用 `claude-sonnet-5.5`；无权时记录预期安全失败，不用更换模型或修改 CLI 全局设置绕过。
 
 ### 2.2 飞书侧准备
 
 - [ ] 为试点员工准备独立企业自建应用，不与其他 Mac 或员工共用。
 - [ ] 应用已开启机器人能力，且不是自定义 Webhook 机器人。
-- [ ] 按 `docs/FEISHU.md` 完成最终权限、`im.message.receive_v1` 等事件配置。
+- [ ] 按 `docs/FEISHU.md` 的 5 项应用身份 Scope 导入权限；菜单事件不额外申请权限，仅在改用通讯录查 ID 时另评 `contact:user.id:readonly`。
+- [ ] 事件包含 `im.message.receive_v1` 与 `application.bot.menu_v6`；菜单为唯一“新建会话”悬浮菜单，动作“推送事件”，`event_key=new_session`，只在单聊展示。
 - [ ] 已按“本地长连接在线后再保存订阅方式”的顺序完成配置。
-- [ ] 已在同一个应用下取得员工本人唯一 `open_id`，并确认没有混用其他应用值。
+- [ ] 员工本人在 API 调试台选中同一应用和 `receive_id_type=open_id`，快速复制本人唯一 `open_id`；无需额外通讯录权限，未混用其他应用值。
 - [ ] 应用版本已提交发布，企业管理员已审核通过，可用范围包含试点员工。
 - [ ] 已确认没有第二个客户端使用同一 `appId`。
 
 ### 2.3 配置与安装包
 
 - [ ] `config.json` 或 `--config` 源文件不在 Git 仓库中，也没有通过聊天或工单传输。
+- [ ] 文档、聊天与代码只含占位符；若真实 `appSecret` 曾暴露，已在开发者后台重置或撤销，不复用旧值。
 - [ ] `appId`、`appSecret`、唯一 `open_id` 与专用 `workspace` 均已安全准备；若 Copilot CLI 不在自动探测位置，已准备可选的 `copilotPath` 绝对路径。
 - [ ] `workspace` 是绝对路径，是当前用户可读写的专用目录，不位于桥接安装、状态、日志目录或共享可写位置。
 - [ ] 锁文件、依赖来源和安装包完整性已由 IT 核验。
 - [ ] 安装不要求 `sudo`、不编译、不写系统目录。
+
+### 2.4 Windows 前置试点与转 Mac
+
+Windows 前置试点不会把应用或权限绑定到某台设备。转到 Mac 前，必须先停止 Windows 上使用同一个 `appId` 的 Bridge，确认长连接没有第二个客户端，避免消息被分流；原机器人权限和应用内 `open_id` 可以继续使用。原 `workspace`、文件和会话状态不会自动迁移，Mac 需准备自己的专用工作区并重新建立会话。本项目不提供 Windows 安装器。
 
 ## 3. 脱敏记录规范
 
@@ -107,7 +116,7 @@ node scripts/smoke-copilot.js "/absolute/path/to/copilot"
 ```
 
 - 参数必须是本机正式 Copilot CLI 的绝对路径，且员工已完成持久登录。
-- 脚本在临时目录中执行两轮真实模型请求，检查授权登录、增量输出、工作区合成文本的写入/读取、第二轮续聊，以及合成秘密哨兵未落盘。
+- 脚本在临时目录中执行两轮真实模型请求，检查授权登录、模型基线、增量输出、工作区合成文本的写入/读取、第二轮续聊，以及合成秘密哨兵未落盘。
 - 脚本只输出脱敏 JSON；全部通过时退出码为 `0`，参数、认证、协议、能力或清理检查失败时为 `1`。
 - 临时目录会在结束时清理，不接触真实工作区或飞书凭证。
 - `npm test` 和离线自动化验收不会触发该脚本；不得把它接入自动化测试。
@@ -129,6 +138,7 @@ node scripts/smoke-copilot.js "/absolute/path/to/copilot"
 - 本地正式 CLI 支持协议 4，且能识别已登录状态；
 - 登录不依赖临时 `COPILOT_GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_TOKEN`；
 - 安装器与状态命令只探测登录布尔结果，不读取、不输出或保存令牌；
+- 员工账号具有目标模型授权；无授权时独立冒烟或真实任务明确失败，不换成其他模型；
 - 未登录时安装失败或运行明确降级，不自动读取凭证、不自动登录、不伪造回复。
 
 **结果**：待执行
@@ -180,6 +190,7 @@ node scripts/smoke-copilot.js "/absolute/path/to/copilot"
 2. 不发送 `@` 或任何前缀命令，直接发送一条需要在专用工作区完成的只读或低风险文本任务。
 3. 观察增量展示、最终答复和日志中的安全状态。
 4. 连续快速发送多个任务。
+5. 只读核对会话实际使用的模型元数据，确认其来自桥接显式配置，不依赖 CLI 全局模型设置；不要为此修改全局设置。
 
 **预期**
 
@@ -187,6 +198,7 @@ node scripts/smoke-copilot.js "/absolute/path/to/copilot"
 - 流式增量单调更新，不因每个 token 单独触发 API 请求；
 - 最终同一条用户可见结果完整，没有重复中间内容和最终内容；
 - 同一会话严格有序处理；
+- 新建与恢复尝试使用 `claude-sonnet-5.5`、标准档 200k 输入预算、`high`；账号无权时明确失败，不静默切换模型，不受 CLI 全局设置影响；
 - 日志不记录消息正文。
 
 **结果**：待执行
@@ -195,14 +207,15 @@ node scripts/smoke-copilot.js "/absolute/path/to/copilot"
 
 **步骤**
 
-1. 在已有上下文的私聊中发送 `/new`。
-2. 再发送一个与上一话题无关的文本任务。
-3. 检查工作区文件。
+1. 在飞书 `7.22+` 的本人单聊确认只展示一颗悬浮菜单“新建会话”；群聊不应展示该机器人菜单。
+2. 分别验证点击菜单与发送 `/new`。点击菜单应产生 `application.bot.menu_v6`，且 `event_key=new_session`、`operator.operator_id.open_id` 与白名单一致。
+3. 再发送一个与上一话题无关的文本任务，并检查工作区文件。
 
 **预期**
 
 - 桥接为当前私聊建立新的话题上下文；
-- `/new` 本身不被当作普通业务任务交给模型；
+- 菜单点击与 `/new` 执行等价的新会话逻辑；`/new` 本身不被当作普通业务任务交给模型；
+- 菜单只用于单聊，不提供多菜单；`/new` 仍可用；
 - 工作区文件和 `inbox` 不被清空。
 
 **结果**：待执行
@@ -331,6 +344,7 @@ node scripts/smoke-copilot.js "/absolute/path/to/copilot"
 - 有上限的退避重连，恢复后不声称断网期间已应答；
 - 已完成任务不因重投重复调用 Copilot；
 - 未完成任务按持久状态恢复；
+- 恢复出的会话继续使用同一模型基线，不回退到 CLI 全局模型设置；
 - 结果未知的副作用不盲目重跑；
 - 取消任务会清理整棵 Copilot 子进程树。
 

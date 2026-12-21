@@ -304,6 +304,36 @@ function sdkNamespace(module) {
   return module?.default || module;
 }
 
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function flattenMenuEvent(data) {
+  if (!isObject(data)) return null;
+  if (typeof data.event_key === 'string' || isObject(data.operator)) {
+    return data;
+  }
+  if (!isObject(data.event)) return null;
+
+  const { header, event, ...rest } = data;
+  return {
+    ...rest,
+    ...(isObject(header) ? header : {}),
+    ...event,
+  };
+}
+
+function invokeFireAndForget(callback, payload) {
+  try {
+    const result = callback(payload);
+    if (result && typeof result.catch === 'function') {
+      result.catch(() => {});
+    }
+  } catch {
+    // The upper layer owns event handling and error accounting.
+  }
+}
+
 export function createFeishu(config, dependencies = {}) {
   const normalizedConfig = validateConfig(config);
   const requestTimeoutMs = positiveInteger(dependencies.timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
@@ -393,14 +423,14 @@ export function createFeishu(config, dependencies = {}) {
     }
   }
 
-  async function createTextMessage(chatId, text) {
+  async function createTextMessage(receiveIdType, receiveId, text) {
     const activeClient = await ensureClient();
     const response = await withTimeout(
       () =>
         activeClient.im.v1.message.create({
-          params: { receive_id_type: 'chat_id' },
+          params: { receive_id_type: receiveIdType },
           data: {
-            receive_id: chatId,
+            receive_id: receiveId,
             msg_type: 'text',
             content: JSON.stringify({ text }),
             uuid: makeUuid(),
@@ -415,11 +445,11 @@ export function createFeishu(config, dependencies = {}) {
     return data.message_id;
   }
 
-  async function sendPlainText(chatId, text) {
+  async function sendPlainText(receiveId, text, receiveIdType = 'chat_id') {
     const chunks = splitPlainText(text);
     for (let index = 0; index < chunks.length; index += 1) {
       try {
-        await createTextMessage(chatId, chunks[index]);
+        await createTextMessage(receiveIdType, receiveId, chunks[index]);
       } catch (error) {
         const normalized = normalizeError(error);
         if (index > 0) {
@@ -534,7 +564,14 @@ export function createFeishu(config, dependencies = {}) {
     requireId(chatId);
     const clean = sanitizeText(text);
     if (clean.length === 0) return;
-    await sendPlainText(chatId, clean);
+    await sendPlainText(chatId, clean, 'chat_id');
+  }
+
+  async function sendTextToOpenId(openId, text) {
+    requireId(openId);
+    const clean = sanitizeText(text);
+    if (clean.length === 0) return;
+    await sendPlainText(openId, clean, 'open_id');
   }
 
   function createReply(chatId) {
@@ -787,8 +824,11 @@ export function createFeishu(config, dependencies = {}) {
     return { update, finish };
   }
 
-  async function start(onEvent) {
+  async function start(onEvent, onMenu) {
     if (typeof onEvent !== 'function') {
+      throw new FeishuAdapterError('feishu_input_error');
+    }
+    if (onMenu !== undefined && typeof onMenu !== 'function') {
       throw new FeishuAdapterError('feishu_input_error');
     }
     if (started) {
@@ -808,14 +848,19 @@ export function createFeishu(config, dependencies = {}) {
             ? data
             : data?.event;
         if (!event?.sender || !event?.message) return;
-        try {
-          const result = onEvent(event);
-          if (result && typeof result.catch === 'function') {
-            result.catch(() => {});
-          }
-        } catch {
-          // The upper layer owns all event handling and error accounting.
+        invokeFireAndForget(onEvent, event);
+      },
+      'application.bot.menu_v6': (data) => {
+        if (typeof onMenu !== 'function') return;
+        const event = flattenMenuEvent(data);
+        if (
+          !event ||
+          typeof event.event_key !== 'string' ||
+          !isObject(event.operator)
+        ) {
+          return;
         }
+        invokeFireAndForget(onMenu, event);
       },
     });
     if (registered) dispatcher = registered;
@@ -895,6 +940,7 @@ export function createFeishu(config, dependencies = {}) {
     download,
     sendFile,
     sendText,
+    sendTextToOpenId,
     createReply,
   };
 }

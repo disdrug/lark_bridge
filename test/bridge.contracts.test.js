@@ -11,12 +11,13 @@ async function importSource(name) {
 }
 
 test('index integration contract finds every required module and export', async () => {
-  const [config, files, feishu, copilot, bridge] = await Promise.all([
+  const [config, files, feishu, copilot, bridge, index] = await Promise.all([
     importSource('config.js'),
     importSource('files.js'),
     importSource('feishu.js'),
     importSource('copilot.js'),
     importSource('bridge.js'),
+    importSource('index.js'),
   ]);
 
   assert.equal(typeof config.loadConfig, 'function');
@@ -25,6 +26,7 @@ test('index integration contract finds every required module and export', async 
   assert.equal(typeof feishu.createFeishu, 'function');
   assert.equal(typeof copilot.createCopilot, 'function');
   assert.equal(typeof bridge.createBridge, 'function');
+  assert.equal(typeof index.startFeishuBridge, 'function');
 
   const feishuAdapter = feishu.createFeishu({
     appId: 'cli_contract_test',
@@ -39,10 +41,42 @@ test('index integration contract finds every required module and export', async 
     'download',
     'sendFile',
     'sendText',
+    'sendTextToOpenId',
     'createReply',
   ]) {
     assert.equal(typeof feishuAdapter[method], 'function');
   }
+});
+
+test('index wires message and menu callbacks through separate start arguments', async () => {
+  const { startFeishuBridge } = await importSource('index.js');
+  let messageHandler;
+  let menuHandler;
+  const seen = [];
+  const feishu = {
+    async start(onEvent, onMenu) {
+      messageHandler = onEvent;
+      menuHandler = onMenu;
+    },
+  };
+  const bridge = {
+    onEvent(event) {
+      seen.push(['message', event]);
+    },
+    onMenuEvent(event) {
+      seen.push(['menu', event]);
+    },
+  };
+
+  await startFeishuBridge(feishu, bridge);
+  assert.equal(typeof messageHandler, 'function');
+  assert.equal(typeof menuHandler, 'function');
+  messageHandler({ synthetic: 'message' });
+  menuHandler({ synthetic: 'menu' });
+  assert.deepEqual(seen, [
+    ['message', { synthetic: 'message' }],
+    ['menu', { synthetic: 'menu' }],
+  ]);
 });
 
 test('dependency contract locks the official Copilot v2 and Feishu packages', async () => {

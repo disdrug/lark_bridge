@@ -28,10 +28,13 @@ const MESSAGES = Object.freeze({
   copilotFailed: '处理失败，请稍后重试。',
   copilotPartialFailed: '生成未能完成，请稍后重试。',
   copilotEmpty: 'Copilot 未返回可显示的内容。',
+  copilotModelUnavailable:
+    '当前固定的 Copilot 默认模型不可用，请联系管理员检查模型配置后重试。',
 });
 
 const SUPPORTED_MESSAGE_TYPES = new Set(['text', 'image', 'file']);
 const SAFE_IDENTIFIER = /^[A-Za-z0-9_-]{1,160}$/;
+const SAFE_EVENT_ID = /^[A-Za-z0-9_.:-]{1,512}$/;
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,256}$/;
 const PROTECTED_BASENAMES = new Set([
   'config.json',
@@ -110,6 +113,22 @@ function hashMessageId(messageId) {
 
 function isSafeIdentifier(value) {
   return typeof value === 'string' && SAFE_IDENTIFIER.test(value);
+}
+
+function isSafeEventId(value) {
+  return typeof value === 'string' && SAFE_EVENT_ID.test(value);
+}
+
+function copilotErrorCode(error) {
+  try {
+    return error &&
+      typeof error === 'object' &&
+      typeof error.code === 'string'
+      ? error.code
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function isSafeResourceKey(value) {
@@ -633,6 +652,34 @@ export async function createBridge(options) {
     }
   }
 
+  async function sendOpenIdText(openId, text, stage) {
+    try {
+      if (typeof feishu.sendTextToOpenId !== 'function') {
+        throw fixedError('missing_send_text_to_open_id');
+      }
+      await feishu.sendTextToOpenId(openId, text);
+      return true;
+    } catch {
+      emit(logger, 'error', 'text_delivery_failed', { stage });
+      return false;
+    }
+  }
+
+  function messageTarget(chatId) {
+    return { kind: 'message', chatId };
+  }
+
+  function ownerTarget() {
+    return { kind: 'owner', openId: allowedOpenId };
+  }
+
+  async function sendTargetText(target, text, stage) {
+    if (target.kind === 'owner') {
+      return sendOpenIdText(target.openId, text, stage);
+    }
+    return sendPlainText(target.chatId, text, stage);
+  }
+
   async function finishReply(reply, chatId, text, stage) {
     if (reply) {
       try {
@@ -731,7 +778,7 @@ export async function createBridge(options) {
       } else if (accumulated.length > 0) {
         finalText = accumulated;
       }
-    } catch {
+    } catch (error) {
       streamClosed = true;
       if (pumpPromise) {
         await pumpPromise;
@@ -740,10 +787,21 @@ export async function createBridge(options) {
       if (forceStopping) {
         return;
       }
-      markTaskFailure('copilot_failed');
-      const failureText = accumulated
-        ? `${accumulated}\n\n${MESSAGES.copilotPartialFailed}`
+      const modelUnavailable =
+        copilotErrorCode(error) === 'COPILOT_MODEL_UNAVAILABLE';
+      markTaskFailure(
+        modelUnavailable ? 'copilot_model_unavailable' : 'copilot_failed',
+      );
+      const failureMessage = modelUnavailable
+        ? MESSAGES.copilotModelUnavailable
         : MESSAGES.copilotFailed;
+      const failureText = accumulated
+        ? `${accumulated}\n\n${
+            modelUnavailable
+              ? MESSAGES.copilotModelUnavailable
+              : MESSAGES.copilotPartialFailed
+          }`
+        : failureMessage;
       await finishReply(reply, chatId, failureText, 'error');
       return;
     }
@@ -766,21 +824,29 @@ export async function createBridge(options) {
     await finishReply(reply, chatId, finalText, 'final');
   }
 
-  async function handleReset(chatId) {
+  async function resetCopilotSession() {
     try {
       await copilot.reset();
-      const delivered = await sendPlainText(
-        chatId,
-        MESSAGES.resetDone,
-        'command',
-      );
-      if (!delivered) {
-        markTaskFailure('reset_reply_failed');
-      }
+      return true;
     } catch {
       emit(logger, 'warn', 'copilot_reset_failed');
       markTaskFailure('reset_failed');
-      await sendPlainText(chatId, MESSAGES.resetFailed, 'command');
+      return false;
+    }
+  }
+
+  async function handleReset(target) {
+    const reset = await resetCopilotSession();
+    const stage = target.kind === 'owner' ? 'menu_command' : 'command';
+    const delivered = await sendTargetText(
+      target,
+      reset ? MESSAGES.resetDone : MESSAGES.resetFailed,
+      stage,
+    );
+    if (!delivered) {
+      markTaskFailure(
+        reset ? 'reset_reply_failed' : 'reset_failure_reply_failed',
+      );
     }
   }
 
@@ -831,7 +897,7 @@ export async function createBridge(options) {
 
     const trimmed = parsed.text.trim();
     if (trimmed === '/new') {
-      await handleReset(task.chatId);
+      await handleReset(messageTarget(task.chatId));
       return;
     }
 
@@ -940,8 +1006,10 @@ export async function createBridge(options) {
     const persisted = await task.persisted;
     if (!persisted) {
       markTaskFailure('state_persist_failed');
-      await sendPlainText(
-        task.chatId,
+      await sendTargetText(
+        task.kind === 'menu_reset'
+          ? ownerTarget()
+          : messageTarget(task.chatId),
         MESSAGES.statePersistFailed,
         'state',
       );
@@ -957,6 +1025,9 @@ export async function createBridge(options) {
         break;
       case 'attachment':
         await handleAttachment(task);
+        break;
+      case 'menu_reset':
+        await handleReset(ownerTarget());
         break;
       case 'reject':
         markTaskFailure(
@@ -1040,6 +1111,85 @@ export async function createBridge(options) {
         });
     }
     return copilotStopPromise;
+  }
+
+  function menuOperatorOpenId(rawEvent) {
+    const operator = rawEvent.operator;
+    if (!operator || typeof operator !== 'object') {
+      return null;
+    }
+    const operatorId = operator.operator_id;
+    if (
+      !operatorId ||
+      typeof operatorId !== 'object' ||
+      Array.isArray(operatorId) ||
+      typeof operatorId.open_id !== 'string'
+    ) {
+      return null;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(operator, 'open_id') &&
+      operator.open_id !== operatorId.open_id
+    ) {
+      return null;
+    }
+    return operatorId.open_id;
+  }
+
+  function onMenuEvent(rawEvent) {
+    try {
+      if (!accepting || !rawEvent || typeof rawEvent !== 'object') {
+        return;
+      }
+      if (rawEvent.event_key !== 'new_session') {
+        emit(logger, 'info', 'menu_event_ignored', {
+          reason: 'unsupported_key',
+        });
+        return;
+      }
+
+      const eventId = rawEvent.event_id;
+      if (!isSafeEventId(eventId)) {
+        emit(logger, 'info', 'menu_event_ignored', { reason: 'invalid' });
+        return;
+      }
+
+      const operatorOpenId = menuOperatorOpenId(rawEvent);
+      if (
+        typeof operatorOpenId !== 'string' ||
+        operatorOpenId !== allowedOpenId
+      ) {
+        emit(logger, 'info', 'menu_event_ignored', {
+          reason: 'unauthorized',
+        });
+        return;
+      }
+
+      if (queue.length >= maxQueueSize) {
+        emit(logger, 'warn', 'menu_event_ignored', {
+          reason: 'queue_full',
+        });
+        return;
+      }
+
+      const dedupeResult = dedupe.checkAndMark(`menu:${eventId}`);
+      if (dedupeResult.duplicate) {
+        emit(logger, 'info', 'menu_event_ignored', {
+          reason: 'duplicate',
+        });
+        return;
+      }
+
+      queue.push({
+        kind: 'menu_reset',
+        persisted: dedupeResult.persisted,
+      });
+      emit(logger, 'info', 'event_queued', { queueLength: queue.length });
+      void runtimeStatus.setPending(pendingCount());
+      kickWorker();
+    } catch {
+      emit(logger, 'error', 'event_processing_failed');
+    }
   }
 
   function onEvent(rawEvent) {
@@ -1193,6 +1343,7 @@ export async function createBridge(options) {
   emit(logger, 'info', 'bridge_created');
   return {
     onEvent,
+    onMenuEvent,
     flush,
     setConnected,
     stop,

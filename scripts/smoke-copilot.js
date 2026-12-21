@@ -15,6 +15,8 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
+import { CopilotSession } from '@microsoft/copilot-sdk';
+
 import {
   checkCopilotAuth,
   createCopilot,
@@ -24,6 +26,78 @@ const SMOKE_PREFIX = 'larkbridge-copilot-smoke-';
 
 function printSafe(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+function beginRuntimeModelCapture() {
+  const originalOn = CopilotSession.prototype.on;
+  const wiredSessions = new WeakSet();
+  const reports = {
+    sessionStarts: [],
+    currentModels: [],
+    usageCalls: [],
+    pendingCurrentModels: [],
+  };
+
+  const safeString = (value) =>
+    typeof value === 'string' && value.length <= 128 ? value : null;
+  const safeInteger = (value) =>
+    Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+  CopilotSession.prototype.on = function onCaptured(type, handler) {
+    if (!wiredSessions.has(this)) {
+      wiredSessions.add(this);
+      originalOn.call(this, 'session.start', (event) => {
+        if (!event || event.agentId || !event.data) {
+          return;
+        }
+        reports.sessionStarts.push({
+          selectedModel: safeString(event.data.selectedModel),
+          reasoningEffort: safeString(event.data.reasoningEffort),
+          contextTier: safeString(event.data.contextTier),
+        });
+      });
+      originalOn.call(this, 'assistant.usage', (event) => {
+        if (!event || event.agentId || !event.data) {
+          return;
+        }
+        reports.usageCalls.push({
+          model: safeString(event.data.model),
+          reasoningEffort: safeString(event.data.reasoningEffort),
+          maxPromptTokens: safeInteger(event.data.maxPromptTokens),
+          isAuto: event.data.isAuto === true,
+        });
+      });
+      const pending = Promise.resolve()
+        .then(() => this.rpc.model.getCurrent())
+        .then(
+          (current) => {
+            reports.currentModels.push({
+              modelId: safeString(current?.modelId),
+              reasoningEffort: safeString(current?.reasoningEffort),
+              contextTier: safeString(current?.contextTier),
+            });
+          },
+          () => {},
+        );
+      reports.pendingCurrentModels.push(pending);
+    }
+    return originalOn.call(this, type, handler);
+  };
+
+  return {
+    reports,
+    async settle() {
+      await Promise.allSettled(reports.pendingCurrentModels);
+      return {
+        sessionStarts: reports.sessionStarts,
+        currentModels: reports.currentModels,
+        usageCalls: reports.usageCalls,
+      };
+    },
+    restore() {
+      CopilotSession.prototype.on = originalOn;
+    },
+  };
 }
 
 async function directoryContainsSentinels(directory, sentinels) {
@@ -84,6 +158,7 @@ async function run() {
   let stage = 'prepare';
   let tempRoot = null;
   let copilot = null;
+  let runtimeCapture = null;
   const report = { ok: false };
 
   try {
@@ -109,6 +184,7 @@ async function run() {
     report.auth = auth;
 
     stage = 'create';
+    runtimeCapture = beginRuntimeModelCapture();
     copilot = await createCopilot(config, { stateDirectory: runtime });
 
     const firstDeltas = [];
@@ -156,6 +232,7 @@ async function run() {
 
     const firstDeltaText = firstDeltas.join('');
     const secondDeltaText = secondDeltas.join('');
+    const runtimeEvidence = await runtimeCapture.settle();
     report.ask1 = {
       deltaEvents: firstDeltas.length,
       deltaChars: firstDeltaText.length,
@@ -169,6 +246,29 @@ async function run() {
       finalLength: typeof secondFinal === 'string' ? secondFinal.length : 0,
       finalMatches: typeof secondFinal === 'string' && secondFinal.trim() === marker,
     };
+    report.runtime = runtimeEvidence;
+    report.runtimeModelVerified =
+      runtimeEvidence.currentModels.length > 0 &&
+      runtimeEvidence.usageCalls.length > 0 &&
+      runtimeEvidence.currentModels.every(
+        (model) =>
+          model.modelId === 'claude-sonnet-5.5' &&
+          model.reasoningEffort === 'high' &&
+          model.contextTier === 'default',
+      ) &&
+      runtimeEvidence.sessionStarts.every(
+        (start) =>
+          start.selectedModel === 'claude-sonnet-5.5' &&
+          start.reasoningEffort === 'high' &&
+          start.contextTier === 'default',
+      ) &&
+      runtimeEvidence.usageCalls.every(
+        (usage) =>
+          usage.model === 'claude-sonnet-5.5' &&
+          usage.reasoningEffort === 'high' &&
+          usage.maxPromptTokens === 200_000 &&
+          usage.isAuto === false,
+      );
     report.secretLeakFound = secretLeakFound;
     report.ok =
       auth.authenticated === true &&
@@ -176,6 +276,7 @@ async function run() {
       report.ask1.finalMatches &&
       report.ask1.fileWritten &&
       report.ask2.finalMatches &&
+      report.runtimeModelVerified === true &&
       report.secretLeakFound === false;
   } catch (error) {
     report.ok = false;
@@ -191,6 +292,9 @@ async function run() {
       } catch {
         // Sanitized result is already captured.
       }
+    }
+    if (runtimeCapture) {
+      runtimeCapture.restore();
     }
     if (tempRoot) {
       const resolvedRoot = path.resolve(tempRoot);

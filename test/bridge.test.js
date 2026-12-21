@@ -62,6 +62,7 @@ function createLoggerRecorder() {
 function createFeishuStub(handlers = {}) {
   const calls = {
     texts: [],
+    openIdTexts: [],
     files: [],
     downloads: [],
     replies: [],
@@ -114,6 +115,12 @@ function createFeishuStub(handlers = {}) {
         calls.texts.push({ chatId, text });
         if (handlers.sendText) {
           await handlers.sendText({ chatId, text, calls });
+        }
+      },
+      async sendTextToOpenId(openId, text) {
+        calls.openIdTexts.push({ openId, text });
+        if (handlers.sendTextToOpenId) {
+          await handlers.sendTextToOpenId({ openId, text, calls });
         }
       },
       async sendFile(chatId, fileName, data) {
@@ -253,6 +260,28 @@ function rawEvent({
       content,
       rawCanary: RAW_EVENT_CANARY,
     },
+  };
+}
+
+function menuEvent({
+  eventId = 'evt_menu_owner_1',
+  eventKey = 'new_session',
+  openId = OWNER_OPEN_ID,
+  directOpenId,
+  extra = {},
+} = {}) {
+  const operator = {
+    operator_id: { open_id: openId },
+  };
+  if (directOpenId !== undefined) {
+    operator.open_id = directOpenId;
+  }
+  return {
+    event_id: eventId,
+    event_key: eventKey,
+    operator,
+    timestamp: 1669364458,
+    ...extra,
   };
 }
 
@@ -609,6 +638,43 @@ test('copilot failure after partial output and empty output produce sanitized te
     assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
       '已生成的部分\n\n生成未能完成，请稍后重试。',
     ]);
+    assertNoCanary(
+      {
+        logs: harness.logs,
+        reply: harness.calls.feishu.replies,
+        texts: harness.calls.feishu.texts,
+      },
+      [canary],
+    );
+    await harness.bridge.stop();
+  });
+
+  await t.test('model unavailable uses its fixed user-facing category without suggesting logged-out state', async (st) => {
+    const canary = 'CANARY_MODEL_INTERNAL_DETAIL';
+    const harness = await createHarness(st, {
+      copilotHandlers: {
+        async ask() {
+          throw Object.assign(new Error(canary), {
+            code: 'COPILOT_MODEL_UNAVAILABLE',
+          });
+        },
+      },
+    });
+
+    harness.bridge.onEvent(
+      rawEvent({
+        messageId: 'om_model_unavailable',
+        content: JSON.stringify({ text: 'work' }),
+      }),
+    );
+    await harness.bridge.flush();
+
+    const replyText = harness.calls.feishu.replies[0].finishes[0];
+    assert.equal(
+      replyText,
+      '当前固定的 Copilot 默认模型不可用，请联系管理员检查模型配置后重试。',
+    );
+    assert.equal(replyText.includes('未登录'), false);
     assertNoCanary(
       {
         logs: harness.logs,
@@ -1016,6 +1082,254 @@ test('reset failure is sanitized and queued work continues', async (t) => {
     [canary],
   );
   await harness.bridge.stop();
+});
+
+test('private menu new_session shares the /new queue and replies only to the configured owner', async (t) => {
+  const firstStarted = deferred();
+  const releaseFirst = deferred();
+  const order = [];
+
+  const harness = await createHarness(t, {
+    copilotHandlers: {
+      async ask({ prompt }) {
+        if (prompt === 'before') {
+          order.push('before-start');
+          firstStarted.resolve();
+          await releaseFirst.promise;
+          order.push('before-end');
+        } else {
+          order.push(`ask:${prompt}`);
+        }
+        return `done:${prompt}`;
+      },
+      async reset() {
+        order.push('reset');
+      },
+    },
+    feishuHandlers: {
+      async sendTextToOpenId({ text }) {
+        order.push(`owner-reply:${text}`);
+      },
+    },
+  });
+
+  harness.bridge.onEvent(
+    rawEvent({
+      messageId: 'om_menu_before',
+      content: JSON.stringify({ text: 'before' }),
+    }),
+  );
+  await firstStarted.promise;
+
+  const menuReturn = harness.bridge.onMenuEvent(
+    menuEvent({
+      eventId: 'evt_menu_owner_1',
+      extra: {
+        chat_id: 'oc_spoofed_menu_chat',
+        chatId: 'oc_spoofed_menu_chat',
+      },
+    }),
+  );
+  assert.equal(menuReturn, undefined);
+  harness.bridge.onMenuEvent(
+    menuEvent({ eventId: 'evt_menu_owner_1' }),
+  );
+  harness.bridge.onEvent(
+    rawEvent({
+      messageId: 'om_menu_after',
+      content: JSON.stringify({ text: 'after' }),
+    }),
+  );
+
+  const flushing = harness.bridge.flush();
+  releaseFirst.resolve();
+  await flushing;
+
+  assert.deepEqual(order, [
+    'before-start',
+    'before-end',
+    'reset',
+    'owner-reply:会话已重置。',
+    'ask:after',
+  ]);
+  assert.equal(harness.calls.copilot.resets, 1);
+  assert.deepEqual(harness.calls.copilot.prompts, ['before', 'after']);
+  assert.deepEqual(harness.calls.feishu.openIdTexts, [
+    { openId: OWNER_OPEN_ID, text: '会话已重置。' },
+  ]);
+  assert.deepEqual(harness.calls.feishu.texts, []);
+  assert.deepEqual(harness.calls.feishu.files, []);
+  assertNoCanary(
+    {
+      logs: harness.logs,
+      texts: harness.calls.feishu.texts,
+    },
+    [
+      'evt_menu_owner_1',
+      'oc_spoofed_menu_chat',
+      OWNER_OPEN_ID,
+      APP_SECRET_CANARY,
+      RAW_EVENT_CANARY,
+    ],
+  );
+  await harness.bridge.stop();
+});
+
+test('menu handler accepts only official nested operator identity and rejects malformed or conflicting events', async (t) => {
+  const harness = await createHarness(t);
+  const ignored = [
+    menuEvent({ eventId: 'evt_direct_only', openId: OWNER_OPEN_ID }),
+    menuEvent({
+      eventId: 'evt_wrong_key',
+      eventKey: 'other_action',
+    }),
+    menuEvent({ eventId: 'evt_wrong_owner', openId: OTHER_OPEN_ID }),
+    menuEvent({
+      eventId: 'evt_direct_conflict',
+      directOpenId: OTHER_OPEN_ID,
+    }),
+    menuEvent({
+      eventId: 'evt_direct_other_conflict',
+      openId: OTHER_OPEN_ID,
+      directOpenId: OWNER_OPEN_ID,
+    }),
+    {
+      event_key: 'new_session',
+      operator: { operator_id: { open_id: OWNER_OPEN_ID } },
+    },
+    {
+      header: { event_id: 'evt_only_in_header' },
+      event_key: 'new_session',
+      operator: { operator_id: { open_id: OWNER_OPEN_ID } },
+    },
+  ];
+  ignored[0].operator = { open_id: OWNER_OPEN_ID };
+
+  for (const event of ignored) {
+    assert.equal(harness.bridge.onMenuEvent(event), undefined);
+  }
+  harness.bridge.onMenuEvent(
+    menuEvent({ eventId: 'evt_denied_then_retried', openId: OTHER_OPEN_ID }),
+  );
+  harness.bridge.onMenuEvent(
+    menuEvent({ eventId: 'evt_denied_then_retried', openId: OWNER_OPEN_ID }),
+  );
+  await harness.bridge.flush();
+
+  assert.equal(harness.calls.copilot.resets, 1);
+  assert.deepEqual(harness.calls.feishu.openIdTexts, [
+    { openId: OWNER_OPEN_ID, text: '会话已重置。' },
+  ]);
+  assertNoCanary(
+    harness.logs,
+    [
+      'evt_direct_only',
+      'evt_wrong_key',
+      'evt_wrong_owner',
+      'evt_direct_conflict',
+      'evt_only_in_header',
+      OWNER_OPEN_ID,
+      OTHER_OPEN_ID,
+    ],
+  );
+  await harness.bridge.stop();
+});
+
+test('menu event idempotency survives restart without storing raw event identifiers', async (t) => {
+  const stateRoot = await createTempDirectory(t, 'lark-bridge-menu-state-');
+  const statePath = path.join(stateRoot, 'state', 'bridge-state.json');
+  const eventId = 'evt_menu_replay_after_restart';
+
+  const first = await createHarness(t, { statePath });
+  first.bridge.onMenuEvent(menuEvent({ eventId }));
+  await first.bridge.flush();
+  const persisted = await readFile(statePath, 'utf8');
+  assert.equal(persisted.includes(eventId), false);
+  assert.match(persisted, /[a-f0-9]{64}/);
+  await first.bridge.stop();
+
+  const second = await createHarness(t, { statePath });
+  second.bridge.onMenuEvent(menuEvent({ eventId }));
+  await second.bridge.flush();
+  assert.equal(second.calls.copilot.resets, 0);
+  assert.deepEqual(second.calls.feishu.openIdTexts, []);
+  assert.ok(
+    second.logs.some(
+      (entry) =>
+        entry.event === 'menu_event_ignored' &&
+        entry.reason === 'duplicate',
+    ),
+  );
+  await second.bridge.stop();
+});
+
+test('menu reset and owner feedback failures are sanitized and never fall back to event chat fields', async (t) => {
+  await t.test('reset failure returns the same /new failure text to the owner', async (st) => {
+    const canary = 'CANARY_MENU_RESET_FAILURE';
+    const harness = await createHarness(st, {
+      copilotHandlers: {
+        async reset() {
+          throw new Error(canary);
+        },
+      },
+    });
+
+    harness.bridge.onMenuEvent(
+      menuEvent({
+        eventId: 'evt_menu_reset_failure',
+        extra: { chat_id: 'oc_must_not_be_used' },
+      }),
+    );
+    await harness.bridge.flush();
+
+    assert.deepEqual(harness.calls.feishu.openIdTexts, [
+      { openId: OWNER_OPEN_ID, text: '会话重置失败，请稍后重试。' },
+    ]);
+    assert.deepEqual(harness.calls.feishu.texts, []);
+    assertNoCanary(
+      {
+        logs: harness.logs,
+        openIdTexts: harness.calls.feishu.openIdTexts,
+      },
+      [canary, 'oc_must_not_be_used'],
+    );
+    await harness.bridge.stop();
+  });
+
+  await t.test('owner feedback transport failure never leaks or uses a chat id', async (st) => {
+    const canary = 'CANARY_MENU_FEEDBACK_TRANSPORT';
+    const harness = await createHarness(st, {
+      feishuHandlers: {
+        async sendTextToOpenId() {
+          throw new Error(canary);
+        },
+      },
+    });
+
+    harness.bridge.onMenuEvent(
+      menuEvent({
+        eventId: 'evt_menu_feedback_failure',
+        extra: { chat_id: 'oc_must_not_be_used' },
+      }),
+    );
+    await harness.bridge.flush();
+
+    assert.equal(harness.calls.copilot.resets, 1);
+    assert.equal(harness.calls.feishu.openIdTexts.length, 1);
+    assert.deepEqual(harness.calls.feishu.texts, []);
+    assert.ok(
+      harness.logs.some(
+        (entry) =>
+          entry.event === 'text_delivery_failed' &&
+          entry.stage === 'menu_command',
+      ),
+    );
+    assertNoCanary(
+      { logs: harness.logs, texts: harness.calls.feishu.texts },
+      [canary, 'oc_must_not_be_used'],
+    );
+    await harness.bridge.stop();
+  });
 });
 
 test('/send works only for explicit owner commands, validates paths, and never follows model output', async (t) => {

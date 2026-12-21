@@ -54,6 +54,23 @@ export function parseArguments(argv) {
   return { configPath };
 }
 
+export async function startFeishuBridge(feishu, bridge) {
+  if (
+    !feishu ||
+    typeof feishu.start !== 'function' ||
+    !bridge ||
+    typeof bridge.onEvent !== 'function' ||
+    typeof bridge.onMenuEvent !== 'function'
+  ) {
+    throw new Error('invalid_feishu_bridge_dependencies');
+  }
+
+  return feishu.start(
+    (event) => bridge.onEvent(event),
+    (menuEvent) => bridge.onMenuEvent(menuEvent),
+  );
+}
+
 export async function main({
   argv = process.argv.slice(2),
   processObject = process,
@@ -178,7 +195,7 @@ export async function main({
     }
 
     try {
-      await feishu.start((event) => bridge.onEvent(event));
+      await startFeishuBridge(feishu, bridge);
       await bridge.setConnected(true);
     } catch {
       logger.error('startup_failed', { stage: 'feishu_start' });
