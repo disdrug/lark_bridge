@@ -444,70 +444,25 @@ async function writeManifest(
   return manifest;
 }
 
-function validationOptions({
-  layout,
-  repoRoot,
-  posixSecurity,
-  posixForbiddenWorkspaceRoots,
-}) {
-  const options = {
+function validationOptions(layout) {
+  return {
     pathImpl: layout.pathImpl,
     homeDir: layout.homeDir,
     appSupportDir: layout.appSupportDir,
     logsDir: layout.logsDir,
-    protectedPaths: [repoRoot],
-    enforcePermissions: posixSecurity,
   };
-  if (Array.isArray(posixForbiddenWorkspaceRoots)) {
-    options.posixForbiddenWorkspaceRoots = posixForbiddenWorkspaceRoots;
-  }
-  return options;
 }
 
-function isPathWithin(pathImpl, parent, candidate) {
-  const relative = pathImpl.relative(parent, candidate);
-  return (
-    relative === "" ||
-    (relative !== ".." &&
-      !relative.startsWith(`..${pathImpl.sep}`) &&
-      !pathImpl.isAbsolute(relative))
-  );
-}
-
-async function resolveDesiredConfig({
-  configMode,
-  layout,
-  repoRoot,
-  posixSecurity,
-  posixForbiddenWorkspaceRoots,
-}) {
-  const options = validationOptions({
-    layout,
-    repoRoot,
-    posixSecurity,
-    posixForbiddenWorkspaceRoots,
-  });
+async function resolveDesiredConfig({ configMode, layout }) {
+  const options = validationOptions(layout);
   if (configMode.type === "preserve") {
     return loadConfig(layout.configPath, options);
   }
   if (configMode.type === "file") {
-    const config = await loadConfig(configMode.path, {
+    return loadConfig(configMode.path, {
       ...options,
       checkParentPermissions: false,
     });
-    if (
-      isPathWithin(
-        layout.pathImpl,
-        layout.pathImpl.normalize(config.workingDirectory),
-        layout.pathImpl.normalize(configMode.path),
-      )
-    ) {
-      throw new ConfigError(
-        "CONFIG_SOURCE_IN_WORKSPACE",
-        "pre-provisioned config file must not be inside the workspace",
-      );
-    }
-    return config;
   }
   if (configMode.type === "object") {
     return validateConfig(configMode.raw, options);
@@ -517,108 +472,104 @@ async function resolveDesiredConfig({
 
 export async function ensureConfiguredWorkspace(
   config,
-  {
-    layout,
-    repoRoot,
-    posixSecurity,
-    uid,
-    posixForbiddenWorkspaceRoots,
-    create = true,
-  },
+  { layout, create = true },
 ) {
-  const options = validationOptions({
-    layout,
-    repoRoot,
-    posixSecurity,
-    posixForbiddenWorkspaceRoots,
-  });
+  const options = validationOptions(layout);
   const pathImpl = layout.pathImpl;
 
-  async function prepareDirectory(directory, { privateMode = false } = {}) {
-    let before = await lstatOrNull(directory);
-    if (!before && create) {
-      await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
-      before = await fsp.lstat(directory);
+  async function prepareDirectory(directory) {
+    let stats;
+    try {
+      stats = await fsp.stat(directory);
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw new ConfigError(
+          "CONFIG_WORKSPACE_NOT_DIRECTORY",
+          "workspace must be a readable directory",
+        );
+      }
+      if (!create) {
+        throw new ConfigError(
+          "CONFIG_WORKSPACE_MISSING",
+          "workspace directory does not exist",
+        );
+      }
+      try {
+        await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
+        stats = await fsp.stat(directory);
+      } catch {
+        throw new ConfigError(
+          "CONFIG_WORKSPACE_NOT_DIRECTORY",
+          "workspace directory could not be created",
+        );
+      }
     }
-    if (!before) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_MISSING",
-        "workspace directory does not exist",
-      );
-    }
-    if (before.isSymbolicLink() || !before.isDirectory()) {
+    if (!stats.isDirectory()) {
       throw new ConfigError(
         "CONFIG_WORKSPACE_NOT_DIRECTORY",
-        "workspace must be a real directory",
+        "workspace must be a directory",
       );
     }
 
-    let resolved;
+    let canonical;
     try {
-      resolved = await fsp.realpath(directory);
+      canonical = pathImpl.normalize(await fsp.realpath(directory));
     } catch {
       throw new ConfigError(
         "CONFIG_WORKSPACE_MISSING",
         "workspace directory cannot be resolved",
       );
     }
-    const canonical = pathImpl.normalize(resolved);
-    const stats = await fsp.lstat(canonical);
-    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    try {
+      await fsp.access(canonical, fs.constants.W_OK);
+    } catch {
       throw new ConfigError(
-        "CONFIG_WORKSPACE_NOT_DIRECTORY",
-        "workspace must be a real directory",
+        "CONFIG_WORKSPACE_NOT_WRITABLE",
+        "workspace must be writable by the current user",
       );
-    }
-    if (posixSecurity) {
-      if (
-        typeof stats.uid === "number" &&
-        uid !== null &&
-        stats.uid !== uid
-      ) {
-        throw new ConfigError(
-          "CONFIG_WORKSPACE_OWNER",
-          "workspace must be owned by the current user",
-        );
-      }
-      if ((stats.mode & (privateMode ? 0o077 : 0o022)) !== 0) {
-        throw new ConfigError(
-          "CONFIG_WORKSPACE_PERMISSIONS",
-          privateMode
-            ? "workspace files root must not be accessible by group or other users"
-            : "workspace must not be group or world writable",
-        );
-      }
-      try {
-        await fsp.access(canonical, fs.constants.W_OK);
-      } catch {
-        throw new ConfigError(
-          "CONFIG_WORKSPACE_NOT_WRITABLE",
-          "workspace must be writable by the current user",
-        );
-      }
     }
     return canonical;
   }
 
   const canonicalWorkingDirectory = await prepareDirectory(
     config.workingDirectory,
-    { privateMode: config.workspaceEnabled === false },
   );
-  const expectedFileRoot = pathImpl.join(
+  const filesRoot = pathImpl.join(
     canonicalWorkingDirectory,
     WORKSPACE_FILES_DIRECTORY,
   );
-  const canonicalWorkspace = await prepareDirectory(config.workspace, {
-    privateMode: true,
-  });
-  if (
-    canonicalWorkspace !== expectedFileRoot ||
-    pathImpl.dirname(canonicalWorkspace) !== canonicalWorkingDirectory
-  ) {
+  let filesRootStats = await lstatOrNull(filesRoot);
+  if (!filesRootStats) {
+    if (!create) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_MISSING",
+        "workspace files directory does not exist",
+      );
+    }
+    try {
+      await fsp.mkdir(filesRoot, { mode: 0o700 });
+      filesRootStats = await fsp.lstat(filesRoot);
+    } catch {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_NOT_DIRECTORY",
+        "workspace files directory could not be created",
+      );
+    }
+  }
+  if (filesRootStats.isSymbolicLink() || !filesRootStats.isDirectory()) {
     throw new ConfigError(
-      "CONFIG_WORKSPACE_SYMLINK",
-      "workspace files root must not escape the working directory",
+      "CONFIG_WORKSPACE_NOT_DIRECTORY",
+      "workspace lark_file must be a real directory",
+    );
+  }
+  let canonicalFilesRoot;
+  try {
+    canonicalFilesRoot = pathImpl.normalize(await fsp.realpath(filesRoot));
+    await fsp.access(canonicalFilesRoot, fs.constants.W_OK);
+  } catch {
+    throw new ConfigError(
+      "CONFIG_WORKSPACE_NOT_WRITABLE",
+      "workspace lark_file must be writable by the current user",
     );
   }
 
@@ -638,7 +589,7 @@ export async function ensureConfiguredWorkspace(
   return {
     ...checked,
     workingDirectory: canonicalWorkingDirectory,
-    workspace: canonicalWorkspace,
+    workspace: canonicalFilesRoot,
   };
 }
 
@@ -1031,7 +982,6 @@ export async function install(options) {
     runNpm = runNpmCiDefault,
     checkCopilotAuth = checkCopilotAuthDefault,
     verifyCli = verifyExecutableRuns,
-    posixForbiddenWorkspaceRoots,
     now = () => new Date().toISOString(),
     sleep = (milliseconds) =>
       new Promise((resolve) => setTimeout(resolve, milliseconds)),
@@ -1071,9 +1021,6 @@ export async function install(options) {
   let config = await resolveDesiredConfig({
     configMode,
     layout,
-    repoRoot,
-    posixSecurity,
-    posixForbiddenWorkspaceRoots,
   });
   const configHadCopilotPath = config.copilotPath !== undefined;
 
@@ -1131,10 +1078,6 @@ export async function install(options) {
   try {
     config = await ensureConfiguredWorkspace(config, {
       layout,
-      repoRoot,
-      posixSecurity,
-      uid,
-      posixForbiddenWorkspaceRoots,
       create: true,
     });
 

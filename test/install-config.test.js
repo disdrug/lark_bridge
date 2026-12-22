@@ -80,74 +80,63 @@ test("validateConfig rejects missing, malformed, placeholder and unknown fields 
   );
 });
 
-test("validateConfig rejects unsafe or overlapping workspaces", () => {
-  const cases = [
-    ["workspace", "CONFIG_PATH_RELATIVE"],
-    ["/", "CONFIG_PATH_UNSAFE"],
-    ["/Users", "CONFIG_PATH_UNSAFE"],
-    ["/Users/alice", "CONFIG_WORKSPACE_HOME"],
-    ["/Users/alice/Library", "CONFIG_WORKSPACE_PROTECTED"],
-    ["/Users/alice/Library/Application Support/LarkBridgeMac", "CONFIG_WORKSPACE_PROTECTED"],
-    ["/Users/alice/Library/Application Support/LarkBridgeMac/inside", "CONFIG_WORKSPACE_PROTECTED"],
-    ["/Users/alice/Library/Logs/LarkBridgeMac", "CONFIG_WORKSPACE_PROTECTED"],
-    ["/tmp/work", "CONFIG_WORKSPACE_SYSTEM"],
-    ["/private/tmp/work", "CONFIG_WORKSPACE_SYSTEM"],
-    ["/Users/Shared/work", "CONFIG_WORKSPACE_SYSTEM"],
-    ["/Users/alice/project/.git/work", "CONFIG_WORKSPACE_GIT"],
-    ["/Users/alice/LarkBridge\\Workspace", "CONFIG_PATH_INVALID"],
-  ];
-  for (const [workspace, code] of cases) {
+test("validateConfig rejects relative workspaces and filesystem roots", () => {
+  for (const workspace of ["", "workspace", "./workspace", "~/workspace"]) {
     assert.throws(
       () => validateConfig(validConfig({ workspace }), OPTIONS),
-      throwsCode(code),
+      throwsCode("CONFIG_PATH_RELATIVE"),
       workspace,
     );
   }
-
   assert.throws(
-    () =>
-      validateConfig(
-        validConfig({ workspace: "/Users/alice/projects" }),
-        {
-          ...OPTIONS,
-          protectedPaths: ["/Users/alice/projects/lark_bridge_mac"],
-        },
-      ),
-    throwsCode("CONFIG_WORKSPACE_PROTECTED"),
+    () => validateConfig(validConfig({ workspace: undefined }), OPTIONS),
+    throwsCode("CONFIG_PATH_RELATIVE"),
   );
-  assert.equal(
-    validateConfig(
-      validConfig({ workspace: "/Users/alice/projects/LarkBridgeWorkspace" }),
-      { ...OPTIONS, protectedPaths: ["/Users/alice/projects/lark_bridge_mac"] },
-    ).workspace,
-    "/Users/alice/projects/LarkBridgeWorkspace/lark_file",
+  assert.throws(
+    () => validateConfig(validConfig({ workspace: "/" }), OPTIONS),
+    throwsCode("CONFIG_PATH_UNSAFE"),
   );
 });
 
-test("validateConfig parses the macOS fixture with a host-default home and rejects an explicit home", () => {
+test("validateConfig accepts any other absolute workspace directory", () => {
+  const accepted = [
+    "/Users",
+    "/Users/alice",
+    "/Users/alice/Library",
+    "/Users/alice/Library/Application Support/LarkBridgeMac",
+    "/Users/alice/Library/Application Support/LarkBridgeMac/inside",
+    "/Users/alice/Library/Logs/LarkBridgeMac",
+    "/Users/alice/projects/lark_bridge_mac",
+    "/tmp/work",
+    "/private/tmp/work",
+    "/Users/Shared/work",
+    "/Users/alice/project/.git/work",
+    "/Users/alice/LarkBridge\\Workspace",
+    "/Users/alice/<REPLACE_ME>",
+  ];
+  for (const workspace of accepted) {
+    const normalized = path.posix.normalize(workspace);
+    const result = validateConfig(validConfig({ workspace }), {
+      ...OPTIONS,
+      protectedPaths: ["/Users/alice/projects/lark_bridge_mac"],
+    });
+    assert.equal(result.workingDirectory, normalized, workspace);
+    assert.equal(
+      result.workspace,
+      path.posix.join(normalized, "lark_file"),
+      workspace,
+    );
+  }
+});
+
+test("validateConfig normalizes the workspace and allows the home directory itself", () => {
   assert.equal(
     validateConfig(validConfig()).workspace,
     "/Users/alice/LarkBridgeWorkspace/lark_file",
   );
-  assert.throws(
-    () => validateConfig(validConfig({ workspace: HOME }), OPTIONS),
-    throwsCode("CONFIG_WORKSPACE_HOME"),
-  );
-});
-
-test("the test-only POSIX root injection does not change the production /tmp rejection", () => {
-  const raw = validConfig({ workspace: "/tmp/lark-bridge-test-workspace" });
-  assert.throws(
-    () => validateConfig(raw, OPTIONS),
-    throwsCode("CONFIG_WORKSPACE_SYSTEM"),
-  );
-  assert.equal(
-    validateConfig(raw, {
-      ...OPTIONS,
-      posixForbiddenWorkspaceRoots: [],
-    }).workingDirectory,
-    "/tmp/lark-bridge-test-workspace",
-  );
+  const result = validateConfig(validConfig({ workspace: HOME }), OPTIONS);
+  assert.equal(result.workingDirectory, HOME);
+  assert.equal(result.workspace, "/Users/alice/lark_file");
 });
 
 test("workspaceEnabled defaults to true and preserves the legacy configuration shape", () => {

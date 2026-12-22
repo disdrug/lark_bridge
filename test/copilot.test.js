@@ -78,13 +78,12 @@ test('createCopilot validates config before starting any runtime and returns onl
   await copilot.stop();
 });
 
-test('createCopilot rejects runtime state that overlaps the workspace', async (t) => {
+test('createCopilot allows runtime state inside the workspace', async (t) => {
   const { root, workspace } = await createPaths(t);
-  await assert.rejects(
-    createCopilot(
-      syntheticConfig(root, workspace),
-      { stateDirectory: path.join(workspace, 'runtime') },
-    ),
-    (error) => error.code === 'COPILOT_RUNTIME_OVERLAP',
+  const copilot = await createCopilot(
+    syntheticConfig(root, workspace),
+    { stateDirectory: path.join(workspace, 'runtime') },
   );
+  assert.deepEqual(Object.keys(copilot).sort(), ['ask', 'reset', 'stop']);
+  await copilot.stop();
 });

@@ -187,7 +187,6 @@ export async function collectStatus(options) {
     env = process.env,
     repoRoot,
     posixSecurity = true,
-    posixForbiddenWorkspaceRoots,
     uid =
       typeof process.geteuid === "function" ? process.geteuid() : null,
   } = options;
@@ -249,9 +248,7 @@ export async function collectStatus(options) {
         homeDir: layout.homeDir,
         appSupportDir: layout.appSupportDir,
         logsDir: layout.logsDir,
-        protectedPaths: repoRoot ? [repoRoot] : [],
         enforcePermissions: posixSecurity,
-        posixForbiddenWorkspaceRoots,
       });
     } catch (error) {
       configError =
@@ -266,10 +263,6 @@ export async function collectStatus(options) {
     try {
       await ensureConfiguredWorkspace(config, {
         layout,
-        repoRoot,
-        posixSecurity,
-        uid,
-        posixForbiddenWorkspaceRoots,
         create: false,
       });
       workspaceValid = true;

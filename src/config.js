@@ -21,17 +21,6 @@ const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]+$/;
 const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_FIELD_LENGTH = 4096;
-const POSIX_FORBIDDEN_WORKSPACES = [
-  "/System",
-  "/Library",
-  "/Applications",
-  "/private",
-  "/tmp",
-  "/var",
-  "/dev",
-  "/Volumes",
-  "/Users/Shared",
-];
 
 export class ConfigError extends Error {
   constructor(code, message) {
@@ -52,23 +41,6 @@ function canonicalPath(pathImpl, value) {
     end -= 1;
   }
   return normalized.slice(0, end);
-}
-
-function isSameOrWithin(pathImpl, parent, candidate) {
-  const relative = pathImpl.relative(parent, candidate);
-  return (
-    relative === "" ||
-    (relative !== ".." &&
-      !relative.startsWith(`..${pathImpl.sep}`) &&
-      !pathImpl.isAbsolute(relative))
-  );
-}
-
-function overlaps(pathImpl, left, right) {
-  return (
-    isSameOrWithin(pathImpl, left, right) ||
-    isSameOrWithin(pathImpl, right, left)
-  );
 }
 
 function safeKeyName(key) {
@@ -174,72 +146,23 @@ export function getBridgeDirectories(homeDir = os.homedir(), options = {}) {
   return getDirectories(homeDir, options);
 }
 
-function validateWorkspacePath(rawWorkspace, pathImpl, options) {
-  const directories = getDirectories(
-    options.homeDir ?? os.homedir(),
-    options,
-  );
-  const workspace = assertAbsolutePath(
-    pathImpl,
-    "workspace",
-    rawWorkspace,
-    options,
-  );
-
-  if (isSameOrWithin(pathImpl, workspace, directories.homeDir)) {
+function validateWorkspacePath(rawWorkspace, pathImpl) {
+  if (
+    typeof rawWorkspace !== "string" ||
+    rawWorkspace.length === 0 ||
+    !pathImpl.isAbsolute(rawWorkspace)
+  ) {
     throw new ConfigError(
-      "CONFIG_WORKSPACE_HOME",
-      "workspace must not equal or contain the home directory",
+      "CONFIG_PATH_RELATIVE",
+      "workspace must be an absolute path",
     );
   }
-  for (const [name, protectedPath] of [
-    ["application data", directories.appSupportDir],
-    ["logs", directories.logsDir],
-  ]) {
-    if (overlaps(pathImpl, workspace, protectedPath)) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_PROTECTED",
-        `workspace must not overlap the ${name} directory`,
-      );
-    }
-  }
-
-  const normalizedProtected = (options.protectedPaths ?? [])
-    .filter((candidate) => typeof candidate === "string")
-    .map((candidate) => canonicalPath(pathImpl, candidate));
-  for (const protectedPath of normalizedProtected) {
-    if (overlaps(pathImpl, workspace, protectedPath)) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_PROTECTED",
-        "workspace must not overlap a protected path",
-      );
-    }
-  }
-
-  const segments = pathImpl
-    .relative(pathImpl.parse(workspace).root, workspace)
-    .split(pathImpl.sep)
-    .filter(Boolean);
-  if (segments.includes(".git")) {
+  const workspace = canonicalPath(pathImpl, rawWorkspace);
+  if (workspace === pathImpl.parse(workspace).root) {
     throw new ConfigError(
-      "CONFIG_WORKSPACE_GIT",
-      "workspace must not be or contain repository metadata",
+      "CONFIG_PATH_UNSAFE",
+      "workspace must not be a filesystem root",
     );
-  }
-
-  const forbiddenRoots = Array.isArray(options.posixForbiddenWorkspaceRoots)
-    ? options.posixForbiddenWorkspaceRoots
-    : POSIX_FORBIDDEN_WORKSPACES;
-  for (const forbidden of forbiddenRoots) {
-    if (typeof forbidden !== "string") {
-      continue;
-    }
-    if (isSameOrWithin(pathImpl, forbidden, workspace)) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_SYSTEM",
-        "workspace must not be under a system or shared directory",
-      );
-    }
   }
   return workspace;
 }
@@ -311,7 +234,7 @@ export function validateConfig(raw, options = {}) {
 
   let workingDirectory;
   if (workspaceEnabled) {
-    workingDirectory = validateWorkspacePath(raw.workspace, pathImpl, options);
+    workingDirectory = validateWorkspacePath(raw.workspace, pathImpl);
   } else {
     if (Object.prototype.hasOwnProperty.call(raw, "workspace")) {
       throw new ConfigError(

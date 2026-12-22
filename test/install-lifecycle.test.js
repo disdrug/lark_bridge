@@ -57,7 +57,7 @@ async function makeFixture(t) {
   const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-bridge-install-"));
   t.after(() => fsp.rm(base, { recursive: true, force: true }));
   const home = path.join(base, "home");
-  const repo = path.join(base, "repo");
+  const repo = path.join(base, "projects", "lark", "lark_bridge");
   const workspace = path.join(base, "workspace");
   await Promise.all([
     fsp.mkdir(home, { recursive: true }),
@@ -606,6 +606,44 @@ test("install creates the default empty workspace under the temporary home", asy
     await fsp.realpath(defaultWorkspace),
   );
   assert.equal(launchctl.state.loaded, true);
+});
+
+test("install allows a workspace that contains the repository and status accepts it", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  const workspace = path.dirname(fixture.repo);
+  const result = await install(
+    fixture.installOptions(launchctl, {
+      configMode: {
+        type: "object",
+        raw: { ...fixture.rawConfig, workspace },
+      },
+    }),
+  );
+  assert.equal(result.configUpdated, true);
+  const installedConfig = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(installedConfig.workspace, await fsp.realpath(workspace));
+  const filesRoot = path.join(workspace, "lark_file");
+  const filesRootStats = await fsp.stat(filesRoot);
+  assert.equal(filesRootStats.isDirectory(), true);
+  assert.equal(filesRootStats.mode & 0o777, 0o700);
+  assert.equal(launchctl.state.loaded, true);
+
+  const status = await collectStatus({
+    layout: fixture.layout,
+    repoRoot: fixture.repo,
+    env: { PATH: path.dirname(process.execPath), HOME: fixture.home },
+    launchctl,
+    posixForbiddenWorkspaceRoots: [],
+    uid: process.geteuid(),
+    countInstances: () => 1,
+    readCopilotVersion: async () => "1.2.3",
+  });
+  assert.equal(status.configValid, true);
+  assert.equal(status.configError, null);
+  assert.equal(status.workspaceValid, true);
 });
 
 test("preconfigured install creates a missing dedicated workspace only after staged auth succeeds", async (t) => {

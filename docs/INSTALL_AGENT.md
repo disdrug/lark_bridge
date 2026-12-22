@@ -79,7 +79,7 @@ copilot login
 - 是已配置机器人、事件订阅、权限、可用范围并完成发布审核的企业自建应用；
 - `appId` 与 `appSecret` 属于该独立应用；
 - `allowedOpenIds` 只包含同一个应用下的本人唯一 `open_id`。员工可在 API 调试台选中同一企业自建应用，通过“发送消息”的 `receive_id_type=open_id` 快速复制本人值；该路径不需要额外通讯录权限，也不得复用其他应用或 Aily/PersonalAgent 的值；
-- 首次配置可填写 `workspaceEnabled: false` 且省略 `workspace`，此时使用 `~/Library/Application Support/LarkBridgeMac/workspace` 私有目录；开启或旧配置省略开关时，`workspace` 是专用、稳定、当前用户可读写的绝对路径，建议为 `~/LarkBridgeWorkspace`；
+- 首次配置可填写 `workspaceEnabled: false` 且省略 `workspace`，此时使用 `~/Library/Application Support/LarkBridgeMac/workspace` 默认目录；开启或旧配置省略开关时，`workspace` 是绝对路径，建议为 `~/LarkBridgeWorkspace`；
 - 交互附件、文件回传和受限工具统一位于所选或默认工作目录下的 `lark_file`，原有工作目录文件和旧 `inbox` 不迁移、不覆盖；
 - 若 Copilot CLI 不在自动探测位置，可选 `copilotPath` 填写其绝对路径；该字段不是秘密，但仍不应通过聊天传输配置内容；
 - 不包含未知字段，不使用占位值。

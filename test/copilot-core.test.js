@@ -337,7 +337,7 @@ test('buildCopilotRuntimeEnv keeps only safe OS/network variables and strips sec
   }
 });
 
-test('resolveCopilotStateDirectory keeps bridge state outside the workspace', async (t) => {
+test('resolveCopilotStateDirectory accepts workspaces that contain its state home', async (t) => {
   const { root, workspace } = await createTestDirs(t);
   const resolved = resolveCopilotStateDirectory(workspace, {
     platform: 'linux',
@@ -346,13 +346,13 @@ test('resolveCopilotStateDirectory keeps bridge state outside the workspace', as
   assert.equal(path.isAbsolute(resolved), true);
   assert.equal(resolved.startsWith(workspace), false);
 
-  assert.throws(
-    () =>
-      resolveCopilotStateDirectory(workspace, {
-        platform: 'linux',
-        homeDir: workspace,
-      }),
-    (error) => error.code === 'COPILOT_RUNTIME_OVERLAP',
+  const contained = resolveCopilotStateDirectory(workspace, {
+    platform: 'linux',
+    homeDir: workspace,
+  });
+  assert.equal(
+    contained,
+    path.join(workspace, '.larkbridge-mac', 'state', 'copilot-session'),
   );
 });
 

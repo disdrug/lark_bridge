@@ -79,7 +79,7 @@ GitHub Copilot CLI 官方准备入口：
 - [ ] `config.json` 或 `--config` 源文件不在 Git 仓库中，也没有通过聊天或工单传输。
 - [ ] 文档、聊天与代码只含占位符；若真实 `appSecret` 曾暴露，已在开发者后台重置或撤销，不复用旧值。
 - [ ] `appId`、`appSecret`、唯一 `open_id` 与专用 `workspace` 均已安全准备；若 Copilot CLI 不在自动探测位置，已准备可选的 `copilotPath` 绝对路径。
-- [ ] `workspace` 是绝对路径，是当前用户可读写的专用目录，不位于桥接安装、状态、日志目录或共享可写位置。
+- [ ] `workspace` 是绝对路径且不是 `/`，目录可写，其下存在可用的 `lark_file`。
 - [ ] 锁文件、依赖来源和安装包完整性已由 IT 核验。
 - [ ] 安装不要求 `sudo`、不编译、不写系统目录。
 

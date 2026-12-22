@@ -88,7 +88,7 @@
 - GitHub Copilot CLI 已安装并由当前用户完成登录；
 - 当前用户已从官方渠道获得飞书自建应用的 `appId`、`appSecret`，完成机器人能力和所需权限配置；飞书后台/long-connection 事件订阅必须包含 `im.message.receive_v1`，并为 0.1.0 私聊菜单订阅 `application.bot.menu_v6`、选择推送事件；
 - Mac 可访问飞书开放平台与 GitHub Copilot 所需官方网络端点；
-- 工作区是一个专用、当前用户可读写、路径稳定的目录；
+- 工作区是一个当前用户可读写、路径稳定的目录；
 - 系统时间为合理值，以便 TLS、日志和事件排序正常工作。
 
 Mac 已开机但无人登录、用户已注销、设备睡眠或断网时，不要求服务可用。唤醒或重新登录后应自动重连并恢复已持久化任务。
@@ -157,7 +157,7 @@ LarkBridge for Mac（当前用户 LaunchAgent）
 
 - `appId`、`appSecret` 为非空字符串，不接受占位值；
 - `allowedOpenIds` 必须非空、去重且只包含本人；v0.1 强制长度为 1，其他发送者一律拒绝；
-- `workspace` 必须是绝对路径，解析符号链接后指向已存在、当前用户所有且专用的目录，不得是 `/`、用户主目录本身、桥接安装/状态/日志目录、仓库 `.git` 或共享可写目录；
+- `workspace` 必须是绝对路径且不能是 `/`；目录不存在时由安装器自动创建，已存在时必须是可写目录；其下的 `lark_file` 不存在时自动创建；
 - `copilotPath` 可选；若提供则必须为绝对路径，若缺失则由安装器发现并记录，后续修改仍须重新校验；
 - 拒绝未知字段和错误类型，避免拼写错误导致安全边界被静默放宽；
 - 配置目录权限为 `0700`，配置文件权限为 `0600`，由当前用户所有；
@@ -175,7 +175,7 @@ LarkBridge for Mac（当前用户 LaunchAgent）
 - `~/Library/Application Support/LarkBridgeMac/runtime/`：锁文件、临时文件等运行数据；
 - `~/Library/Logs/LarkBridgeMac/`：已脱敏且受限的运维日志；
 - `~/Library/LaunchAgents/com.larkbridge.mac.plist`：LaunchAgent；
-- 用户配置的独立 `workspace`：任务文件和 `inbox`，安装器不得把它嵌套在应用数据目录内。
+- 用户配置的 `workspace`：任务文件和 `inbox`，允许使用任意可写绝对路径；
 
 数据目录和子目录使用当前用户所有、目录 `0700`、文件 `0600`。LaunchAgent 设置 `Umask=077`，不把秘密放入 plist、参数或环境变量。
 

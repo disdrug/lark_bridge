@@ -23,7 +23,7 @@ LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业
 4. 已通过正式 GitHub Copilot CLI 完成本机持久登录。不要依赖临时 `COPILOT_GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_TOKEN` 环境变量。
 5. 已有一个已配置机器人、事件订阅、所需权限和可用范围的飞书企业自建应用，并已安全取得该应用的 `appId` 与 `appSecret`。
 6. 已在该应用下取得本人的 `open_id`，且 `allowedOpenIds` 中只填写这一个值。
-7. 可准备一个当前用户可读写、路径稳定、专用于该桥接的绝对工作目录，建议使用 `~/LarkBridgeWorkspace`；也可在首次安装时对“使用指定的 Copilot 工作区？[Y/n]”回答 `n`，或在新配置中写 `workspaceEnabled: false`。
+7. 可准备一个当前用户可读写的绝对工作目录，建议使用 `~/LarkBridgeWorkspace`；也可在首次安装时对“使用指定的 Copilot 工作区？[Y/n]”回答 `n`，或在新配置中写 `workspaceEnabled: false`。
 
 模型基线：桥接在每次新建和恢复 Copilot 会话时显式要求本地 CLI 目录已核准的 `claude-sonnet-5.5`、标准档 200k 输入预算和 `high` 推理强度，不依赖 CLI 全局模型设置。账号无权使用该模型时应明确失败，不能静默换模型；真机验证状态见 [PILOT](docs/PILOT.md)。
 
@@ -71,7 +71,7 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
 ./scripts/install-mac.sh
 ```
 
-首次安装且规范配置不存在时，脚本会交互式询问应用信息，并询问“使用指定的 Copilot 工作区？[Y/n]”。回车或 `Y` 继续询问专用工作目录；`n` 不追问路径，改用 `~/Library/Application Support/LarkBridgeMac/workspace` 下的私有目录。之后才询问 Copilot CLI 路径，CLI 位于标准位置时可留空自动探测。秘密值应由员工直接在终端中输入，不要粘贴到智能体聊天、工单、群聊或仓库文件。规范配置已经存在时，默认保留，不会重新追问配置。
+首次安装且规范配置不存在时，脚本会交互式询问应用信息，并询问“使用指定的 Copilot 工作区？[Y/n]”。回车或 `Y` 继续询问工作目录；`n` 不追问路径，改用 `~/Library/Application Support/LarkBridgeMac/workspace` 下的默认目录。之后才询问 Copilot CLI 路径，CLI 位于标准位置时可留空自动探测。秘密值应由员工直接在终端中输入，不要粘贴到智能体聊天、工单、群聊或仓库文件。规范配置已经存在时，默认保留，不会重新追问配置。
 
 如果 IT 已通过安全渠道下发本地配置文件，可使用预配模式：
 
@@ -112,7 +112,7 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
 - `workspaceEnabled: false` 时不得填写 `workspace`，运行时使用 `~/Library/Application Support/LarkBridgeMac/workspace`，实际文件根为该目录下的 `lark_file`；
 - `copilotPath` 是可选的非秘密绝对路径，仅在 Copilot CLI 不在自动探测位置时需要；
 - `allowedOpenIds` v0.1 只允许一个本人 `open_id`；
-- `workspace` 必须是非受保护目录的绝对路径，不能是主目录本身、桥接安装/状态/日志目录、仓库 `.git` 或共享可写目录；
+- `workspace` 必须是绝对路径且不能是文件系统根目录 `/`；目录不存在时由安装器自动创建，已存在时必须是可写目录；其下的 `lark_file` 不存在时自动创建；
 - 配置目录权限应为 `0700`，配置文件权限应为 `0600`，配置文件不得使用符号链接或硬链接；
 - `config.json`、本地配置副本、`.env*`、密钥、依赖、日志和运行状态不得提交到 Git。
 - 文档、聊天和代码只使用占位符。若真实 `appSecret` 或其他凭据曾暴露在聊天、代码或工单中，应立即在开发者后台重置 App Secret 或撤销授权，不得继续复用。

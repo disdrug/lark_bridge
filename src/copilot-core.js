@@ -113,20 +113,6 @@ function isSafeNonEmptyString(value, maxLength = 4096) {
   );
 }
 
-function isInside(parent, candidate) {
-  const relative = path.relative(parent, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' &&
-      !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative))
-  );
-}
-
-function pathsOverlap(left, right) {
-  return isInside(left, right) || isInside(right, left);
-}
-
 function withTimeout(promise, timeoutMs, timeoutError) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -380,15 +366,7 @@ export function resolveCopilotStateDirectory(
         'state',
         'copilot-session',
       );
-  const normalizedWorkspace = path.resolve(workspace);
-  const normalizedState = path.resolve(stateDirectory);
-  if (pathsOverlap(normalizedWorkspace, normalizedState)) {
-    throw bridgeError(
-      'COPILOT_RUNTIME_OVERLAP',
-      'Copilot bridge state must not overlap the workspace.',
-    );
-  }
-  return normalizedState;
+  return path.resolve(stateDirectory);
 }
 
 function hashAppId(appId) {
@@ -591,25 +569,6 @@ async function canonicalizeProspectivePath(targetPath) {
       missingSegments.push(path.basename(current));
       current = parent;
     }
-  }
-}
-
-async function assertWorkspaceOutsideCopilotHome(canonicalWorkspace) {
-  const copilotHome = path.join(os.homedir(), '.copilot');
-  let canonicalCopilotHome;
-  try {
-    canonicalCopilotHome = await canonicalizeProspectivePath(copilotHome);
-  } catch {
-    throw bridgeError(
-      'COPILOT_WORKSPACE_INVALID',
-      'Unable to validate the Copilot home directory.',
-    );
-  }
-  if (pathsOverlap(canonicalWorkspace, canonicalCopilotHome)) {
-    throw bridgeError(
-      'COPILOT_WORKSPACE_INVALID',
-      'Copilot workspace must not overlap the Copilot home directory.',
-    );
   }
 }
 
@@ -833,30 +792,16 @@ export async function createCopilotAdapter(config, deps) {
   ) {
     throw bridgeError('COPILOT_WORKSPACE_INVALID', 'Copilot workspace is invalid.');
   }
-  await assertWorkspaceOutsideCopilotHome(canonicalWorkspace);
-
   let stateDirectory = path.resolve(
     deps.stateDirectory ??
       resolveCopilotStateDirectory(canonicalWorkspace, deps),
   );
-  if (pathsOverlap(canonicalWorkspace, stateDirectory)) {
-    throw bridgeError(
-      'COPILOT_RUNTIME_OVERLAP',
-      'Copilot bridge state must not overlap the workspace.',
-    );
-  }
   try {
     stateDirectory = await canonicalizeProspectivePath(stateDirectory);
   } catch {
     throw bridgeError(
       'COPILOT_RUNTIME_DIRECTORY_FAILED',
       'Unable to prepare Copilot bridge state directory.',
-    );
-  }
-  if (pathsOverlap(canonicalWorkspace, stateDirectory)) {
-    throw bridgeError(
-      'COPILOT_RUNTIME_OVERLAP',
-      'Copilot bridge state must not overlap the workspace.',
     );
   }
   await prepareRuntimeDirectory(stateDirectory);
