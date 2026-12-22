@@ -21,7 +21,7 @@
 
 ## 启停命令
 
-Mac 在仓库目录运行 `./scripts/install-mac.sh`，按提示填 App ID、App Secret、本人 Open ID 和工作区。安装后随用户登录后台启动，关终端不影响；睡眠或注销时不可用。
+Mac 在仓库目录运行 `./scripts/install-mac.sh`，先检查 Copilot CLI 登录状态（未登录先在终端执行 `copilot login`），通过后再按提示填 App ID、本人 Open ID、App Secret 和工作区。智能体代开终端可用 `./scripts/install-mac.sh --terminal`，成功后窗口自动关闭，失败保留提示。安装后随用户登录后台启动，关终端不影响；睡眠或注销时不可用。
 
 ```bash
 ./scripts/status-mac.sh                                      # 查状态

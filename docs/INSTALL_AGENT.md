@@ -92,11 +92,19 @@ copilot login
 
 在 `lark_bridge_mac` 仓库根目录选择一种方式。
 
-交互式安装：
+智能体代为打开终端进行交互式安装（成功后自动关闭窗口，失败时保留窗口并提示）：
+
+```bash
+./scripts/install-mac.sh --terminal
+```
+
+员工已在自己终端中时也可直接运行：
 
 ```bash
 ./scripts/install-mac.sh
 ```
+
+安装器会在询问任何 `appId`、`appSecret` 或 `open_id` 之前先检查 Copilot CLI 的协议和登录状态；未登录时会在终端提示运行 `copilot login` 并退出，不会继续收集配置。
 
 预配配置安装：
 
@@ -110,9 +118,9 @@ copilot login
 - 仅在 macOS 当前普通用户下运行；脚本会拒绝 `root`，无需系统级 LaunchDaemon；
 - 不把 `appId`、`appSecret` 或配置内容放进额外命令行参数；
 - 交互式秘密输入必须由员工在看到终端时直接完成，智能体不得读取、记录或自动填充秘密输入；
-- 首次交互配置会询问“使用指定的 Copilot 工作区？[Y/n]”：回车或 `Y` 继续填写目录，`n` 使用系统应用数据目录下的私有默认目录且不再追问路径；
+- 首次交互配置先询问 Copilot CLI 路径并检查登录状态，再询问应用信息；会询问“使用指定的 Copilot 工作区？[Y/n]”：回车或 `Y` 继续填写目录，`n` 使用系统应用数据目录下的私有默认目录且不再追问路径；
 - 将 `/secure/local/config.json` 仅作为本地路径传给安装器，不读取或展示文件内容；
-- `--config` 必须使用绝对路径；只允许运行仓库中的 `scripts/install-mac.sh` 完成安装，不自行复制秘密、不手工改 plist、不绕过脚本。
+- `--config` 必须使用绝对路径；只允许运行仓库中的 `scripts/install-mac.sh`（智能体代开终端时使用 `--terminal`）完成安装，不自行复制秘密、不手工改 plist、不绕过脚本。
 
 如果规范配置已经存在且未传 `--config`，安装器默认保留现有配置，不重新追问；首次安装且配置不存在时才进入交互式询问。
 

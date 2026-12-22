@@ -25,6 +25,7 @@ import {
   verifyExecutableRuns,
 } from "./common.js";
 import { renderLaunchAgentPlist } from "./plist.js";
+import { checkCopilotAuthPreflight } from "./copilot-preflight.js";
 
 const RUNTIME_ROOT_FILES = ["package.json", "package-lock.json"];
 const RUNTIME_SOURCE_DIR = "src";
@@ -980,6 +981,7 @@ export async function install(options) {
     npmPath: suppliedNpmPath,
     copilotPath: suppliedCopilotPath,
     runNpm = runNpmCiDefault,
+    preflightCopilotAuth = checkCopilotAuthPreflight,
     checkCopilotAuth = checkCopilotAuthDefault,
     verifyCli = verifyExecutableRuns,
     now = () => new Date().toISOString(),
@@ -1057,6 +1059,7 @@ export async function install(options) {
     TMPDIR: env.TMPDIR || os.tmpdir(),
   };
   await verifyCli(copilotPath, ["--version"], { env: checkEnv });
+  await preflightCopilotAuth(copilotPath, { sourceEnv: checkEnv });
 
   const staged = await prepareStagedRuntime({
     repoRoot,

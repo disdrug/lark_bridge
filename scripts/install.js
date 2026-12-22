@@ -13,7 +13,10 @@ import {
   assertNodeVersion,
   assertNotRoot,
   createLayout,
+  resolveCopilotExecutable,
+  resolveExecutable,
 } from "./lib/common.js";
+import { checkCopilotAuthPreflight } from "./lib/copilot-preflight.js";
 import {
   install,
   lstatOrNull,
@@ -22,6 +25,7 @@ import {
   uninstall,
 } from "./lib/installer.js";
 import { collectStatus } from "./lib/status.js";
+import { launchTerminalInstall } from "./lib/terminal-launcher.js";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
@@ -38,6 +42,9 @@ export function parseCliArgs(args) {
   }
   if (args.length === 1 && args[0] === "--status") {
     return { command: "status" };
+  }
+  if (args.length === 1 && args[0] === "--terminal") {
+    return { command: "terminal" };
   }
   if (args.length === 2 && args[0] === "--config") {
     const configPath = args[1];
@@ -78,11 +85,14 @@ function printHelp() {
       "  ./scripts/install-mac.sh reset",
       "  ./scripts/install-mac.sh --config <absolute-config-path>",
       "  ./scripts/install-mac.sh --status",
+      "  ./scripts/install-mac.sh --terminal",
       "  ./scripts/install-mac.sh --uninstall [--purge]",
       "",
       `Requires macOS and Node.js >=${MIN_NODE_VERSION}.`,
       "Secrets are accepted only through hidden interactive input or a config file path.",
-      "First install asks whether to use a specified Copilot working directory [Y/n].",
+      "--terminal opens the interactive installer in Terminal and closes the window on success.",
+      "Interactive install checks Copilot CLI login before asking for Feishu app secrets.",
+      "First install then asks whether to use a specified Copilot working directory [Y/n].",
       "Answer n to use the private Application Support workspace and its lark_file directory.",
       "",
     ].join("\n"),
@@ -205,36 +215,94 @@ export async function promptWorkspaceEnabled(ask = askLine) {
   return workspaceEnabled;
 }
 
-export async function promptIdentity() {
-  requireTerminal();
-  const appId = (await askLine("Feishu/Lark app ID: ")).trim();
-  const allowedOpenId = (await askLine("Owner open_id (ou_...): ")).trim();
-  const appSecret = await askHidden("Feishu/Lark app secret (hidden): ");
+export async function promptCopilotCliPath(ask = askLine) {
+  const answer = (
+    await ask("Copilot CLI absolute path (blank to auto-detect): ")
+  ).trim();
+  return answer || null;
+}
+
+export async function promptIdentity({
+  ask = askLine,
+  askSecret = askHidden,
+} = {}) {
+  const appId = (await ask("Feishu/Lark app ID: ")).trim();
+  const allowedOpenId = (await ask("Owner open_id (ou_...): ")).trim();
+  const appSecret = await askSecret("Feishu/Lark app secret (hidden): ");
   return { appId, appSecret, allowedOpenIds: [allowedOpenId] };
 }
 
-async function collectInteractiveConfig(layout) {
-  const identity = await promptIdentity();
-  const workspaceEnabled = await promptWorkspaceEnabled();
+export async function collectInteractiveConfig(
+  layout,
+  {
+    copilotPath,
+    ask = askLine,
+    askSecret = askHidden,
+    askWorkspace = promptWorkspaceEnabled,
+  } = {},
+) {
+  const identity = await promptIdentity({ ask, askSecret });
+  const workspaceEnabled = await askWorkspace(ask);
 
   const raw = { ...identity, workspaceEnabled };
   if (workspaceEnabled) {
     const workspaceAnswer = (
-      await askLine(`Dedicated workspace [${layout.defaultWorkspace}]: `)
+      await ask(`Dedicated workspace [${layout.defaultWorkspace}]: `)
     ).trim();
     raw.workspace = expandHome(
       workspaceAnswer || layout.defaultWorkspace,
       layout.homeDir,
     );
   }
-  const copilotAnswer = (
-    await askLine("Copilot CLI absolute path (blank to auto-detect): ")
-  ).trim();
-
-  if (copilotAnswer) {
-    raw.copilotPath = expandHome(copilotAnswer, layout.homeDir);
+  if (copilotPath !== undefined) {
+    raw.copilotPath = copilotPath;
   }
   return raw;
+}
+
+export async function prepareInteractiveConfig({
+  layout,
+  env = process.env,
+  pathImpl = path.posix,
+  ask = askLine,
+  askSecret = askHidden,
+  askWorkspace = promptWorkspaceEnabled,
+  resolveSuppliedExecutable = (candidate) =>
+    resolveExecutable(candidate, pathImpl),
+  resolveAutoCopilot = () =>
+    resolveCopilotExecutable({ config: {}, env, pathImpl, layout }),
+  preflightCopilotAuth = (copilotPath) =>
+    checkCopilotAuthPreflight(copilotPath, { sourceEnv: env }),
+  onPreflightSuccess = () => {},
+} = {}) {
+  const copilotAnswer = await promptCopilotCliPath(ask);
+  let copilotPath;
+  try {
+    copilotPath = copilotAnswer
+      ? resolveSuppliedExecutable(expandHome(copilotAnswer, layout.homeDir))
+      : resolveAutoCopilot();
+  } catch (error) {
+    if (
+      error instanceof InstallerError &&
+      (error.code === "COPILOT_NOT_FOUND" ||
+        error.code === "EXECUTABLE_NOT_RUNNABLE" ||
+        error.code === "EXECUTABLE_NOT_FILE")
+    ) {
+      throw new InstallerError(
+        "COPILOT_NOT_FOUND",
+        "GitHub Copilot CLI executable was not found; install it with `npm install -g @github/copilot` or enter its absolute path, then rerun ./scripts/install-mac.sh",
+      );
+    }
+    throw error;
+  }
+  const auth = await preflightCopilotAuth(copilotPath);
+  await onPreflightSuccess({ copilotPath, auth });
+  return collectInteractiveConfig(layout, {
+    copilotPath,
+    ask,
+    askSecret,
+    askWorkspace,
+  });
 }
 
 async function runMain(args) {
@@ -278,6 +346,14 @@ async function runMain(args) {
     return;
   }
 
+  if (parsed.command === "terminal") {
+    launchTerminalInstall({ repoRoot: REPO_ROOT });
+    process.stdout.write(
+      "已打开终端窗口，请在该窗口中完成配置；安装成功后窗口会自动关闭，失败时窗口会保留并给出提示。\n",
+    );
+    return;
+  }
+
   await recoverInterruptedInstall(layout, { uid });
   let configMode;
   if (parsed.configPath) {
@@ -285,7 +361,17 @@ async function runMain(args) {
   } else if (!parsed.reset && await lstatOrNull(layout.configPath)) {
     configMode = { type: "preserve" };
   } else {
-    const raw = await collectInteractiveConfig(layout);
+    requireTerminal();
+    const raw = await prepareInteractiveConfig({
+      layout,
+      onPreflightSuccess: ({ auth }) => {
+        const version =
+          typeof auth?.version === "string" ? ` (${auth.version})` : "";
+        process.stdout.write(
+          `GitHub Copilot CLI 已登录${version}，继续配置飞书应用。\n`,
+        );
+      },
+    });
     configMode = { type: "object", raw };
   }
 

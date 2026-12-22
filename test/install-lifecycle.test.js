@@ -127,6 +127,7 @@ async function makeFixture(t) {
     npmPath: fakeNpm,
     copilotPath: fakeCopilot,
     verifyCli: async () => true,
+    preflightCopilotAuth: async () => true,
     runNpm: fixture.runNpm,
     launchctl,
     posixForbiddenWorkspaceRoots: [],
@@ -754,4 +755,38 @@ test("installer rejects a symlinked lark_file root without writing through it", 
   );
   assert.deepEqual(await fsp.readdir(outside), []);
   assert.equal(launchctl.state.loaded, false);
+});
+
+test("copilot login preflight failure stops before npm ci and creates no install artifacts", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  const checked = [];
+  await assert.rejects(
+    install(
+      fixture.installOptions(launchctl, {
+        preflightCopilotAuth: async (copilotPath) => {
+          checked.push(copilotPath);
+          throw new InstallerError(
+            "COPILOT_AUTH_REQUIRED",
+            "GitHub Copilot CLI is not signed in; run `copilot login`",
+          );
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.code, "COPILOT_AUTH_REQUIRED");
+      assert.match(error.message, /copilot login/u);
+      return true;
+    },
+  );
+  assert.equal(checked.length, 1);
+  assert.equal(
+    await fsp.realpath(checked[0]),
+    await fsp.realpath(fixture.fakeCopilot),
+  );
+  assert.equal(fixture.npmCalls, 0);
+  await assert.rejects(fsp.lstat(fixture.layout.appDir));
+  await assert.rejects(fsp.lstat(fixture.layout.configPath));
+  await assert.rejects(fsp.lstat(fixture.layout.plistPath));
+  assert.equal(launchctl.state.calls.length, 0);
 });

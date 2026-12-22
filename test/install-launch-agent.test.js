@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  InstallerError,
   MIN_NODE_VERSION,
   assertNodeVersion,
   buildLaunchPath,
@@ -15,6 +16,7 @@ import { NPM_CI_ARGS } from "../scripts/lib/installer.js";
 import {
   parseCliArgs,
   parseWorkspaceChoice,
+  prepareInteractiveConfig,
   promptWorkspaceEnabled,
 } from "../scripts/install.js";
 
@@ -31,6 +33,14 @@ test("createLayout fixes the user-level macOS paths", () => {
   assert.equal(
     layout.managedWorkingDirectory,
     "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
+  );
+});
+
+test("parseCliArgs accepts the agent terminal launcher mode", () => {
+  assert.deepEqual(parseCliArgs(["--terminal"]), { command: "terminal" });
+  assert.throws(
+    () => parseCliArgs(["--terminal", "extra"]),
+    (error) => error.code === "ARGUMENT_INVALID",
   );
 });
 
@@ -61,6 +71,90 @@ test("workspace prompt defaults to yes, reprompts invalid input, and propagates 
     "请输入 Y 或 n: ",
   ]);
   assert.equal(await promptWorkspaceEnabled(async () => ""), true);
+});
+
+test("interactive install checks Copilot login before asking for Feishu secrets", async () => {
+  const layout = createLayout("/Users/alice");
+  const prompts = [];
+  const checked = [];
+  let secretPrompts = 0;
+  await assert.rejects(
+    prepareInteractiveConfig({
+      layout,
+      ask: async (prompt) => {
+        prompts.push(prompt);
+        return "";
+      },
+      askSecret: async () => {
+        secretPrompts += 1;
+        return "synthetic-secret";
+      },
+      resolveAutoCopilot: () => "/opt/homebrew/bin/copilot",
+      preflightCopilotAuth: async (copilotPath) => {
+        checked.push(copilotPath);
+        throw new InstallerError(
+          "COPILOT_AUTH_REQUIRED",
+          "GitHub Copilot CLI is not signed in; run `copilot login`",
+        );
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, "COPILOT_AUTH_REQUIRED");
+      assert.match(error.message, /copilot login/u);
+      return true;
+    },
+  );
+  assert.deepEqual(checked, ["/opt/homebrew/bin/copilot"]);
+  assert.deepEqual(prompts, ["Copilot CLI absolute path (blank to auto-detect): "]);
+  assert.equal(secretPrompts, 0);
+});
+
+test("interactive install collects config only after preflight succeeds", async () => {
+  const layout = createLayout("/Users/alice");
+  const events = [];
+  const prompts = [];
+  const responses = new Map([
+    ["Copilot CLI absolute path (blank to auto-detect): ", ""],
+    ["Feishu/Lark app ID: ", "cli_unit_valid"],
+    ["Owner open_id (ou_...): ", "ou_owner"],
+    ["使用指定的 Copilot 工作区？[Y/n] ", "y"],
+    ["Dedicated workspace [/Users/alice/LarkBridgeWorkspace]: ", "~/work"],
+  ]);
+  const raw = await prepareInteractiveConfig({
+    layout,
+    ask: async (prompt) => {
+      prompts.push(prompt);
+      events.push(`ask:${prompt}`);
+      return responses.get(prompt) ?? "";
+    },
+    askSecret: async (prompt) => {
+      events.push(`secret:${prompt}`);
+      return "unit_secret_valid";
+    },
+    resolveAutoCopilot: () => "/opt/homebrew/bin/copilot",
+    preflightCopilotAuth: async (copilotPath) => {
+      events.push(`preflight:${copilotPath}`);
+      return { authenticated: true, protocolVersion: 4, version: "1.0.129" };
+    },
+  });
+  assert.equal(events[0], "ask:Copilot CLI absolute path (blank to auto-detect): ");
+  assert.equal(events[1], "preflight:/opt/homebrew/bin/copilot");
+  assert.ok(events.indexOf("secret:Feishu/Lark app secret (hidden): ") > 1);
+  assert.deepEqual(prompts, [
+    "Copilot CLI absolute path (blank to auto-detect): ",
+    "Feishu/Lark app ID: ",
+    "Owner open_id (ou_...): ",
+    "使用指定的 Copilot 工作区？[Y/n] ",
+    "Dedicated workspace [/Users/alice/LarkBridgeWorkspace]: ",
+  ]);
+  assert.deepEqual(raw, {
+    appId: "cli_unit_valid",
+    appSecret: "unit_secret_valid",
+    allowedOpenIds: ["ou_owner"],
+    workspaceEnabled: true,
+    workspace: "/Users/alice/work",
+    copilotPath: "/opt/homebrew/bin/copilot",
+  });
 });
 
 test("renderLaunchAgentPlist emits a private KeepAlive plist without secrets", () => {
