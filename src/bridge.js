@@ -1,13 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
-import {
-  mkdir,
-  open,
-  readFile,
-  realpath,
-  rename,
-  unlink,
-} from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
+
+import { createDedupeStore, createRuntimeStatusStore } from './bridge-state.js';
+import { classifyMenu, classifyMessage } from './bridge-events.js';
+import { isSendPath } from './files.js';
+import { parseSendCommand, requestsDelivery } from './delivery.js';
+import { parseFeishuPost } from './feishu-post.js';
 
 const DEFAULT_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_DEDUPE_ENTRIES = 10_000;
@@ -21,7 +19,9 @@ const MESSAGES = Object.freeze({
   sendReadFailed: '无法回传该文件，请确认它是工作区内的普通相对路径文件。',
   sendFailed: '文件已读取，但发送失败，请稍后重试。',
   attachmentFailed: '附件下载或保存失败，本次未调用 Copilot。',
-  unsupported: '仅支持普通文本、图片和文件消息。',
+  unsupported: '请发送文字、图片或普通文件，也可以把说明和附件一起发送。',
+  unsupportedPost: '这条图文消息无法完整接收。请单独发送图片或普通文件，不要发送文件夹。',
+  tooManyAttachments: '每条消息最多接收 5 个附件，请分开发送。',
   invalidContent: '消息内容无法识别，本次未调用 Copilot。',
   tooLarge: '消息内容过大，本次未处理。',
   statePersistFailed: '本地状态保存失败，本次消息未处理。',
@@ -32,36 +32,12 @@ const MESSAGES = Object.freeze({
     '当前固定的 Copilot 默认模型不可用，请联系管理员检查模型配置后重试。',
 });
 
-const SUPPORTED_MESSAGE_TYPES = new Set(['text', 'image', 'file']);
-const SAFE_IDENTIFIER = /^[A-Za-z0-9_-]{1,160}$/;
-const SAFE_EVENT_ID = /^[A-Za-z0-9_.:-]{1,512}$/;
+const MAX_ATTACHMENTS = 5;
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,256}$/;
-const PROTECTED_BASENAMES = new Set([
-  'config.json',
-  'config.local.json',
-  'credentials.json',
-  'secrets.json',
-]);
-const PROTECTED_EXTENSIONS = new Set([
-  '.pem',
-  '.key',
-  '.p12',
-  '.pfx',
-  '.cer',
-  '.crt',
-  '.der',
-  '.jks',
-  '.keystore',
-]);
 
 function emit(logger, level, event, fields = {}) {
-  const method = logger?.[level];
-  if (typeof method !== 'function') {
-    return;
-  }
-
   try {
-    method.call(logger, event, fields);
+    logger?.[level]?.(event, fields);
   } catch {
     // Logging must never affect message handling.
   }
@@ -71,52 +47,10 @@ function fixedError(code) {
   return new Error(code);
 }
 
-async function writePrivateJsonAtomically(filePath, payload) {
-  const directory = path.dirname(filePath);
-  const temporaryPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const serialized = JSON.stringify(payload);
-
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  let handle;
-  try {
-    handle = await open(temporaryPath, 'wx', 0o600);
-    await handle.writeFile(serialized, 'utf8');
-    await handle.close();
-    handle = undefined;
-    await rename(temporaryPath, filePath);
-  } catch (error) {
-    if (handle) {
-      try {
-        await handle.close();
-      } catch {
-        // Preserve the original failure without exposing it to callers.
-      }
-    }
-    try {
-      await unlink(temporaryPath);
-    } catch {
-      // The temporary file may not exist or may already have been renamed.
-    }
-    throw error;
-  }
-}
-
 function requireMethod(object, method, code) {
   if (!object || typeof object[method] !== 'function') {
     throw fixedError(code);
   }
-}
-
-function hashMessageId(messageId) {
-  return createHash('sha256').update(messageId, 'utf8').digest('hex');
-}
-
-function isSafeIdentifier(value) {
-  return typeof value === 'string' && SAFE_IDENTIFIER.test(value);
-}
-
-function isSafeEventId(value) {
-  return typeof value === 'string' && SAFE_EVENT_ID.test(value);
 }
 
 function copilotErrorCode(error) {
@@ -162,10 +96,7 @@ async function inboxRelativePath(workspace, localPath) {
   }
 
   const relativePath = segments.join('/');
-  if (
-    relativePath.includes('\\') ||
-    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(relativePath)
-  ) {
+  if (!isSendPath(relativePath)) {
     throw fixedError('receipt_path_unsafe');
   }
   return relativePath;
@@ -187,337 +118,6 @@ function parseJsonObject(content) {
     throw fixedError('invalid_content');
   }
   return parsed;
-}
-
-function hasProtectedSendPath(relativePath) {
-  const segments = relativePath.split('/');
-  const lowerSegments = segments.map((segment) => segment.toLowerCase());
-
-  if (
-    lowerSegments.some(
-      (segment) =>
-        segment === '.git' ||
-        segment === 'credentials' ||
-        segment === 'secrets',
-    )
-  ) {
-    return true;
-  }
-
-  const basename = lowerSegments.at(-1);
-  if (
-    PROTECTED_BASENAMES.has(basename) ||
-    basename === '.env' ||
-    basename.startsWith('.env.')
-    || (basename.startsWith('config.') && basename.endsWith('.local.json'))
-  ) {
-    return true;
-  }
-
-  return PROTECTED_EXTENSIONS.has(path.posix.extname(basename));
-}
-
-function parseSendCommand(text) {
-  const command = text.trim();
-  if (!/^\/send(?:\s|$)/.test(command)) {
-    return null;
-  }
-
-  if (!command.startsWith('/send ')) {
-    return { valid: false };
-  }
-
-  const relativePath = command.slice('/send '.length);
-  if (
-    relativePath.length === 0 ||
-    relativePath.length > 1024 ||
-    relativePath.startsWith(' ') ||
-    relativePath.startsWith('\t') ||
-    relativePath.startsWith('~') ||
-    relativePath.includes('\\') ||
-    /[\u0000-\u001f\u007f]/.test(relativePath) ||
-    path.posix.isAbsolute(relativePath) ||
-    path.win32.isAbsolute(relativePath)
-  ) {
-    return { valid: false };
-  }
-
-  const segments = relativePath.split('/');
-  if (
-    segments.some(
-      (segment) => segment.length === 0 || segment === '..',
-    ) ||
-    hasProtectedSendPath(relativePath)
-  ) {
-    return { valid: false };
-  }
-
-  return { valid: true, relativePath };
-}
-
-function createDedupeStore({
-  statePath,
-  ttlMs,
-  maxEntries,
-  now,
-  logger,
-}) {
-  const seen = new Map();
-  let writeChain = Promise.resolve();
-
-  function prune() {
-    const currentTime = now();
-    for (const [key, expiresAt] of seen) {
-      if (expiresAt <= currentTime) {
-        seen.delete(key);
-      }
-    }
-
-    if (seen.size <= maxEntries) {
-      return;
-    }
-
-    const ordered = [...seen.entries()].sort((a, b) => a[1] - b[1]);
-    for (let index = 0; index < ordered.length - maxEntries; index += 1) {
-      seen.delete(ordered[index][0]);
-    }
-  }
-
-  async function load() {
-    if (!statePath) {
-      return;
-    }
-
-    let raw;
-    try {
-      raw = await readFile(statePath, 'utf8');
-    } catch (error) {
-      if (error && typeof error === 'object' && error.code === 'ENOENT') {
-        return;
-      }
-      throw fixedError('bridge_state_unreadable');
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw fixedError('bridge_state_invalid');
-    }
-
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      parsed.version !== 1 ||
-      !Array.isArray(parsed.entries)
-    ) {
-      throw fixedError('bridge_state_invalid');
-    }
-
-    const currentTime = now();
-    for (const entry of parsed.entries) {
-      if (
-        !entry ||
-        typeof entry !== 'object' ||
-        typeof entry.id !== 'string' ||
-        !/^[a-f0-9]{64}$/.test(entry.id) ||
-        !Number.isFinite(entry.expiresAt) ||
-        entry.expiresAt <= currentTime
-      ) {
-        if (
-          entry &&
-          typeof entry === 'object' &&
-          typeof entry.id === 'string' &&
-          /^[a-f0-9]{64}$/.test(entry.id) &&
-          Number.isFinite(entry.expiresAt) &&
-          entry.expiresAt <= currentTime
-        ) {
-          continue;
-        }
-        throw fixedError('bridge_state_invalid');
-      }
-      seen.set(entry.id, entry.expiresAt);
-    }
-    prune();
-  }
-
-  async function writeSnapshot() {
-    if (!statePath) {
-      return;
-    }
-
-    prune();
-    try {
-      await writePrivateJsonAtomically(statePath, {
-        version: 1,
-        entries: [...seen.entries()].map(([id, expiresAt]) => ({
-          id,
-          expiresAt,
-        })),
-      });
-    } catch {
-      throw fixedError('bridge_state_write_failed');
-    }
-  }
-
-  function schedulePersist() {
-    if (!statePath) {
-      return Promise.resolve(true);
-    }
-
-    const operation = writeChain.then(
-      () => writeSnapshot(),
-      () => writeSnapshot(),
-    );
-    const result = operation.then(
-      () => true,
-      () => {
-        emit(logger, 'warn', 'dedupe_persist_failed');
-        return false;
-      },
-    );
-    writeChain = result.then(() => undefined);
-    return result;
-  }
-
-  function checkAndMark(messageId) {
-    const key = hashMessageId(messageId);
-    const currentTime = now();
-    const existingExpiry = seen.get(key);
-    if (existingExpiry !== undefined && existingExpiry > currentTime) {
-      return { duplicate: true, persisted: Promise.resolve(true) };
-    }
-
-    seen.set(key, currentTime + ttlMs);
-    prune();
-    return { duplicate: false, persisted: schedulePersist() };
-  }
-
-  return {
-    load,
-    checkAndMark,
-    flush: () => writeChain,
-  };
-}
-
-function createRuntimeStatusStore({ statusPath, now, logger }) {
-  if (!statusPath) {
-    return {
-      initialize: async () => {},
-      setConnected: async () => {},
-      recordTaskResult: async () => {},
-      setPending: async () => {},
-      markStopped: async () => {},
-      flush: async () => {},
-    };
-  }
-
-  const state = {
-    connected: false,
-    pendingCount: 0,
-    failedCount: 0,
-  };
-  let dirty = false;
-  let pumpPromise = null;
-
-  function timestamp() {
-    return new Date(now()).toISOString();
-  }
-
-  function schedule() {
-    dirty = true;
-    if (pumpPromise) {
-      return pumpPromise;
-    }
-
-    pumpPromise = Promise.resolve()
-      .then(async () => {
-        while (dirty) {
-          dirty = false;
-          const snapshot = { ...state };
-          try {
-            await writePrivateJsonAtomically(statusPath, snapshot);
-          } catch {
-            emit(logger, 'warn', 'runtime_status_write_failed');
-          }
-        }
-      })
-      .finally(() => {
-        pumpPromise = null;
-        if (dirty) {
-          void schedule();
-        }
-      });
-    return pumpPromise;
-  }
-
-  function update(patch) {
-    Object.assign(state, patch);
-    return schedule();
-  }
-
-  async function initialize() {
-    await update({
-      connected: false,
-      pendingCount: 0,
-      failedCount: 0,
-    });
-  }
-
-  function setConnected(connected) {
-    if (state.connected === connected) {
-      return pumpPromise ?? Promise.resolve();
-    }
-    if (connected) {
-      state.connected = true;
-      state.lastConnectedAt = timestamp();
-    } else {
-      state.connected = false;
-      state.lastDisconnectedAt = timestamp();
-    }
-    return schedule();
-  }
-
-  function recordTaskResult(failureCategory, pendingCount) {
-    const patch = { pendingCount };
-    if (failureCategory) {
-      state.failedCount += 1;
-      state.lastErrorCategory = failureCategory;
-      patch.failedCount = state.failedCount;
-      patch.lastErrorCategory = failureCategory;
-    }
-    return update(patch);
-  }
-
-  function setPending(pendingCount) {
-    return update({ pendingCount });
-  }
-
-  function markStopped() {
-    const patch = { pendingCount: 0 };
-    if (state.connected) {
-      state.connected = false;
-      state.lastDisconnectedAt = timestamp();
-      patch.connected = false;
-      patch.lastDisconnectedAt = state.lastDisconnectedAt;
-    }
-    return update(patch);
-  }
-
-  async function flush() {
-    while (pumpPromise) {
-      await pumpPromise;
-    }
-  }
-
-  return {
-    initialize,
-    setConnected,
-    recordTaskResult,
-    setPending,
-    markStopped,
-    flush,
-  };
 }
 
 function validateOptions(options) {
@@ -573,7 +173,6 @@ function validateOptions(options) {
 export async function createBridge(options) {
   const { workspace, allowedOpenId } = validateOptions(options);
   const {
-    config: _config,
     feishu,
     copilot,
     files,
@@ -590,14 +189,17 @@ export async function createBridge(options) {
   if (
     !Number.isFinite(dedupeTtlMs) ||
     dedupeTtlMs <= 0 ||
-    !Number.isInteger(maxDedupeEntries) ||
+    !Number.isSafeInteger(maxDedupeEntries) ||
     maxDedupeEntries <= 0 ||
-    !Number.isInteger(maxQueueSize) ||
+    !Number.isSafeInteger(maxQueueSize) ||
     maxQueueSize <= 0 ||
-    !Number.isInteger(maxContentChars) ||
+    !Number.isSafeInteger(maxContentChars) ||
     maxContentChars <= 0
   ) {
     throw fixedError('invalid_bridge_limits');
+  }
+  if (statePath !== null && (typeof statePath !== 'string' || !path.isAbsolute(statePath))) {
+    throw fixedError('invalid_state_path');
   }
   if (
     statusPath !== null &&
@@ -606,18 +208,23 @@ export async function createBridge(options) {
     throw fixedError('invalid_status_path');
   }
 
+  if (statePath && statusPath && path.resolve(statePath) === path.resolve(statusPath)) {
+    throw fixedError('conflicting_state_paths');
+  }
+
+  const warn = (event) => emit(logger, 'warn', event);
   const dedupe = createDedupeStore({
     statePath,
     ttlMs: dedupeTtlMs,
     maxEntries: maxDedupeEntries,
     now: clock,
-    logger,
+    warn,
   });
   await dedupe.load();
   const runtimeStatus = createRuntimeStatusStore({
     statusPath,
     now: clock,
-    logger,
+    warn,
   });
   await runtimeStatus.initialize();
 
@@ -629,8 +236,8 @@ export async function createBridge(options) {
   let currentTaskFailure = null;
   let workerPromise = Promise.resolve();
   let stopPromise = null;
-  let feishuStopPromise = null;
-  let copilotStopPromise = null;
+  const stopFeishuOnce = stopOnce(feishu, 'feishu_stop_failed');
+  const stopCopilotOnce = stopOnce(copilot, 'copilot_stop_failed');
 
   function pendingCount() {
     return queue.length + (activeTask ? 1 : 0);
@@ -698,7 +305,12 @@ export async function createBridge(options) {
     }
   }
 
-  async function respondWithCopilot(chatId, prompt) {
+  async function respondWithCopilot(task, text, attachments = [], caption = text) {
+    const { chatId, messageType } = task;
+    const prompt = JSON.stringify({ message_type: messageType, text, attachments });
+    const sendFile = requestsDelivery(caption)
+      ? (relativePath, isActive) => deliverFile(chatId, relativePath, isActive)
+      : undefined;
     let reply = null;
     try {
       const candidate = feishu.createReply(chatId);
@@ -716,8 +328,9 @@ export async function createBridge(options) {
     }
 
     let accumulated = '';
-    let latest = '';
-    let sent = '';
+    // 一次只允许一条卡片更新在途。积压的增量合并成下一份完整快照，
+    // 结束前等待在途更新，避免晚到的局部内容覆盖最终答复。
+    let sentLength = 0;
     let pumpPromise = null;
     let streamClosed = false;
     let updateFailed = false;
@@ -728,7 +341,7 @@ export async function createBridge(options) {
         !reply ||
         streamClosed ||
         updateFailed ||
-        latest.length <= sent.length
+        accumulated.length <= sentLength
       ) {
         return pumpPromise ?? Promise.resolve();
       }
@@ -738,12 +351,12 @@ export async function createBridge(options) {
           while (
             !streamClosed &&
             !updateFailed &&
-            latest.length > sent.length
+            accumulated.length > sentLength
           ) {
-            const snapshot = latest;
+            const snapshot = accumulated;
             try {
               await reply.update(snapshot);
-              sent = snapshot;
+              sentLength = snapshot.length;
             } catch {
               updateFailed = true;
               emit(logger, 'warn', 'reply_update_failed', {
@@ -764,25 +377,26 @@ export async function createBridge(options) {
         return;
       }
       accumulated += delta;
-      latest = accumulated;
       if (reply && !updateFailed) {
         void startPump();
       }
     };
 
+    async function closeStream() {
+      streamClosed = true;
+      if (pumpPromise) await pumpPromise;
+    }
+
     let finalText;
     try {
-      const result = await copilot.ask(prompt, onDelta);
+      const result = await copilot.ask(prompt, onDelta, sendFile);
       if (typeof result === 'string' && result.length > 0) {
         finalText = result;
       } else if (accumulated.length > 0) {
         finalText = accumulated;
       }
     } catch (error) {
-      streamClosed = true;
-      if (pumpPromise) {
-        await pumpPromise;
-      }
+      await closeStream();
       emit(logger, 'warn', 'copilot_ask_failed');
       if (forceStopping) {
         return;
@@ -806,10 +420,7 @@ export async function createBridge(options) {
       return;
     }
 
-    streamClosed = true;
-    if (pumpPromise) {
-      await pumpPromise;
-    }
+    await closeStream();
     if (forceStopping) {
       return;
     }
@@ -850,7 +461,9 @@ export async function createBridge(options) {
     }
   }
 
-  async function handleSend(chatId, relativePath) {
+  async function deliverFile(chatId, relativePath, isActive = () => true) {
+    if (!isSendPath(relativePath)) return 'invalid_path';
+    if (forceStopping || !isActive()) return 'cancelled';
     let outgoing;
     try {
       outgoing = await files.readOutgoing(workspace, relativePath);
@@ -866,16 +479,17 @@ export async function createBridge(options) {
     } catch {
       emit(logger, 'warn', 'outgoing_read_failed');
       markTaskFailure('send_read_failed');
-      await sendPlainText(chatId, MESSAGES.sendReadFailed, 'command');
-      return;
+      return 'unavailable';
     }
 
+    if (forceStopping || !isActive()) return 'cancelled';
     try {
       await feishu.sendFile(chatId, outgoing.fileName, outgoing.data);
+      return 'sent';
     } catch {
       emit(logger, 'warn', 'outgoing_send_failed');
       markTaskFailure('send_transport_failed');
-      await sendPlainText(chatId, MESSAGES.sendFailed, 'command');
+      return 'delivery_unknown';
     }
   }
 
@@ -883,13 +497,8 @@ export async function createBridge(options) {
     let parsed;
     try {
       parsed = parseJsonObject(task.content);
+      if (typeof parsed.text !== 'string') throw fixedError('invalid_content');
     } catch {
-      markTaskFailure('invalid_message');
-      await sendPlainText(task.chatId, MESSAGES.invalidContent, 'message');
-      return;
-    }
-
-    if (typeof parsed.text !== 'string') {
       markTaskFailure('invalid_message');
       await sendPlainText(task.chatId, MESSAGES.invalidContent, 'message');
       return;
@@ -908,53 +517,67 @@ export async function createBridge(options) {
         await sendPlainText(task.chatId, MESSAGES.sendUsage, 'command');
         return;
       }
-      await handleSend(task.chatId, sendCommand.relativePath);
+      const status = await deliverFile(task.chatId, sendCommand.relativePath);
+      if (status !== 'sent' && status !== 'cancelled') {
+        await sendPlainText(task.chatId, status === 'delivery_unknown'
+          ? MESSAGES.sendFailed : MESSAGES.sendReadFailed, 'command');
+      }
       return;
     }
 
-    await respondWithCopilot(task.chatId, parsed.text);
+    await respondWithCopilot(task, parsed.text);
   }
 
-  async function handleAttachment(task) {
-    let parsed;
+  async function handleAttachments(task) {
+    let text = '';
+    let caption = '';
+    let resources;
     try {
-      parsed = parseJsonObject(task.content);
+      const parsed = parseJsonObject(task.content);
+      if (task.messageType === 'post') {
+        ({ text, caption, resources } = parseFeishuPost(parsed));
+      } else {
+        if (parsed.is_folder) throw fixedError('unsupported_folder');
+        const image = task.messageType === 'image';
+        resources = [{
+          type: task.messageType,
+          key: image ? parsed.image_key : parsed.file_key,
+          name: image ? undefined : parsed.file_name,
+        }];
+      }
+      if ((!text && !resources.length) || resources.some(({ key }) => !isSafeResourceKey(key))) {
+        throw fixedError('invalid_content');
+      }
     } catch {
       markTaskFailure('invalid_message');
-      await sendPlainText(task.chatId, MESSAGES.invalidContent, 'message');
+      await sendPlainText(task.chatId, task.messageType === 'post'
+        ? MESSAGES.unsupportedPost : MESSAGES.invalidContent, 'message');
+      return;
+    }
+    if (resources.length > MAX_ATTACHMENTS) {
+      markTaskFailure('too_many_attachments');
+      await sendPlainText(task.chatId, MESSAGES.tooManyAttachments, 'message');
       return;
     }
 
-    let resourceKey;
-    let resourceType;
-    let fileName;
-    if (task.messageType === 'image') {
-      resourceKey = parsed.image_key;
-      resourceType = 'image';
-      fileName = `image-${task.messageId}`;
-    } else {
-      resourceKey = parsed.file_key;
-      resourceType = 'file';
-      fileName =
-        typeof parsed.file_name === 'string' && parsed.file_name.trim().length > 0
-          ? parsed.file_name
-          : `file-${task.messageId}`;
+    const attachments = [];
+    for (const resource of resources) {
+      if (forceStopping) return;
+      const attachment = await receiveResource(task, resource);
+      if (!attachment) return;
+      attachments.push(attachment);
     }
-
-    if (!isSafeResourceKey(resourceKey)) {
-      markTaskFailure('invalid_message');
-      await sendPlainText(task.chatId, MESSAGES.invalidContent, 'message');
-      return;
+    if (!forceStopping) {
+      await respondWithCopilot(task, text, attachments, caption);
     }
+  }
 
+  async function receiveResource(task, { type, key, name }) {
+    const fileName = typeof name === 'string' && name.trim() ? name : type;
     let stream;
     let localPath;
     try {
-      stream = await feishu.download(
-        task.messageId,
-        resourceKey,
-        resourceType,
-      );
+      stream = await feishu.download(task.messageId, key, type);
       if (
         !stream ||
         (typeof stream.pipe !== 'function' &&
@@ -980,8 +603,9 @@ export async function createBridge(options) {
       return;
     }
 
+    let relativePath;
     try {
-      const relativePath = await inboxRelativePath(workspace, localPath);
+      relativePath = await inboxRelativePath(workspace, localPath);
       await sendPlainText(
         task.chatId,
         `回传此文件请发送：\n/send ${relativePath}`,
@@ -991,11 +615,12 @@ export async function createBridge(options) {
       emit(logger, 'warn', 'incoming_receipt_rejected');
     }
 
-    const kindLabel = resourceType === 'image' ? '图片' : '文件';
-    await respondWithCopilot(
-      task.chatId,
-      `${kindLabel}已保存到本地路径：${localPath}`,
-    );
+    return {
+      type,
+      name: path.basename(localPath),
+      relative_path: relativePath,
+      local_path: localPath,
+    };
   }
 
   async function processTask(task) {
@@ -1004,6 +629,7 @@ export async function createBridge(options) {
     }
 
     const persisted = await task.persisted;
+    if (forceStopping) return;
     if (!persisted) {
       markTaskFailure('state_persist_failed');
       await sendTargetText(
@@ -1015,16 +641,12 @@ export async function createBridge(options) {
       );
       return;
     }
-    if (forceStopping) {
-      return;
-    }
-
     switch (task.kind) {
       case 'text':
         await handleText(task);
         break;
       case 'attachment':
-        await handleAttachment(task);
+        await handleAttachments(task);
         break;
       case 'menu_reset':
         await handleReset(ownerTarget());
@@ -1091,99 +713,36 @@ export async function createBridge(options) {
     }
   }
 
-  function stopFeishuOnce() {
-    if (!feishuStopPromise) {
-      feishuStopPromise = Promise.resolve()
-        .then(() => feishu.stop())
-        .catch(() => {
-          emit(logger, 'warn', 'feishu_stop_failed');
-        });
-    }
-    return feishuStopPromise;
+  function stopOnce(adapter, failureEvent) {
+    let operation;
+    return () => {
+      operation ??= Promise.resolve()
+        .then(() => adapter.stop())
+        .catch(() => warn(failureEvent));
+      return operation;
+    };
   }
 
-  function stopCopilotOnce() {
-    if (!copilotStopPromise) {
-      copilotStopPromise = Promise.resolve()
-        .then(() => copilot.stop())
-        .catch(() => {
-          emit(logger, 'warn', 'copilot_stop_failed');
-        });
-    }
-    return copilotStopPromise;
-  }
-
-  function menuOperatorOpenId(rawEvent) {
-    const operator = rawEvent.operator;
-    if (!operator || typeof operator !== 'object') {
-      return null;
-    }
-    const operatorId = operator.operator_id;
-    if (
-      !operatorId ||
-      typeof operatorId !== 'object' ||
-      Array.isArray(operatorId) ||
-      typeof operatorId.open_id !== 'string'
-    ) {
-      return null;
-    }
-    if (
-      Object.prototype.hasOwnProperty.call(operator, 'open_id') &&
-      operator.open_id !== operatorId.open_id
-    ) {
-      return null;
-    }
-    return operatorId.open_id;
-  }
-
-  function onMenuEvent(rawEvent) {
+  // 两种入口共享同一条串行队列。队满时不能提前标记去重，否则重投也会被丢弃。
+  function acceptEvent(rawEvent, classify, ignoredEvent) {
+    if (!accepting || !rawEvent || typeof rawEvent !== 'object') return;
     try {
-      if (!accepting || !rawEvent || typeof rawEvent !== 'object') {
+      const result = classify(rawEvent, allowedOpenId, maxContentChars);
+      if (result.reason) {
+        emit(logger, 'info', ignoredEvent, result);
         return;
       }
-      if (rawEvent.event_key !== 'new_session') {
-        emit(logger, 'info', 'menu_event_ignored', {
-          reason: 'unsupported_key',
-        });
-        return;
-      }
-
-      const eventId = rawEvent.event_id;
-      if (!isSafeEventId(eventId)) {
-        emit(logger, 'info', 'menu_event_ignored', { reason: 'invalid' });
-        return;
-      }
-
-      const operatorOpenId = menuOperatorOpenId(rawEvent);
-      if (
-        typeof operatorOpenId !== 'string' ||
-        operatorOpenId !== allowedOpenId
-      ) {
-        emit(logger, 'info', 'menu_event_ignored', {
-          reason: 'unauthorized',
-        });
-        return;
-      }
-
       if (queue.length >= maxQueueSize) {
-        emit(logger, 'warn', 'menu_event_ignored', {
-          reason: 'queue_full',
-        });
+        emit(logger, 'warn', ignoredEvent, { reason: 'queue_full' });
         return;
       }
 
-      const dedupeResult = dedupe.checkAndMark(`menu:${eventId}`);
-      if (dedupeResult.duplicate) {
-        emit(logger, 'info', 'menu_event_ignored', {
-          reason: 'duplicate',
-        });
+      const { duplicate, persisted } = dedupe.checkAndMark(result.id);
+      if (duplicate) {
+        emit(logger, 'info', ignoredEvent, { reason: 'duplicate' });
         return;
       }
-
-      queue.push({
-        kind: 'menu_reset',
-        persisted: dedupeResult.persisted,
-      });
+      queue.push({ ...result.task, persisted });
       emit(logger, 'info', 'event_queued', { queueLength: queue.length });
       void runtimeStatus.setPending(pendingCount());
       kickWorker();
@@ -1192,103 +751,12 @@ export async function createBridge(options) {
     }
   }
 
-  function onEvent(rawEvent) {
-    try {
-      if (!accepting || !rawEvent || typeof rawEvent !== 'object') {
-        return;
-      }
+  function onMenuEvent(event) {
+    acceptEvent(event, classifyMenu, 'menu_event_ignored');
+  }
 
-      const sender = rawEvent.sender;
-      const message = rawEvent.message;
-      if (!sender || typeof sender !== 'object') {
-        emit(logger, 'info', 'event_ignored', { reason: 'invalid' });
-        return;
-      }
-      if (sender.sender_type !== 'user') {
-        emit(logger, 'info', 'event_ignored', { reason: 'unauthorized' });
-        return;
-      }
-
-      const senderOpenId = sender.sender_id?.open_id;
-      if (typeof senderOpenId !== 'string' || senderOpenId !== allowedOpenId) {
-        emit(logger, 'info', 'event_ignored', { reason: 'unauthorized' });
-        return;
-      }
-
-      if (
-        !message ||
-        typeof message !== 'object' ||
-        message.chat_type !== 'p2p'
-      ) {
-        emit(logger, 'info', 'event_ignored', { reason: 'unauthorized' });
-        return;
-      }
-
-      const messageId = message.message_id;
-      const chatId = message.chat_id;
-      if (!isSafeIdentifier(messageId) || !isSafeIdentifier(chatId)) {
-        emit(logger, 'info', 'event_ignored', { reason: 'invalid' });
-        return;
-      }
-
-      if (queue.length >= maxQueueSize) {
-        emit(logger, 'warn', 'event_ignored', { reason: 'queue_full' });
-        return;
-      }
-
-      const messageType = message.message_type;
-      const content = message.content;
-      let task;
-      if (!SUPPORTED_MESSAGE_TYPES.has(messageType)) {
-        task = {
-          kind: 'reject',
-          chatId,
-          reason: 'unsupported',
-        };
-      } else if (typeof content !== 'string') {
-        task = {
-          kind: 'reject',
-          chatId,
-          reason: 'invalid',
-        };
-      } else if (content.length > maxContentChars) {
-        task = {
-          kind: 'reject',
-          chatId,
-          reason: 'too_large',
-        };
-      } else if (messageType === 'text') {
-        task = {
-          kind: 'text',
-          chatId,
-          messageId,
-          messageType,
-          content,
-        };
-      } else {
-        task = {
-          kind: 'attachment',
-          chatId,
-          messageId,
-          messageType,
-          content,
-        };
-      }
-
-      const dedupeResult = dedupe.checkAndMark(messageId);
-      if (dedupeResult.duplicate) {
-        emit(logger, 'info', 'event_ignored', { reason: 'duplicate' });
-        return;
-      }
-
-      task.persisted = dedupeResult.persisted;
-      queue.push(task);
-      emit(logger, 'info', 'event_queued', { queueLength: queue.length });
-      void runtimeStatus.setPending(pendingCount());
-      kickWorker();
-    } catch {
-      emit(logger, 'error', 'event_processing_failed');
-    }
+  function onEvent(event) {
+    acceptEvent(event, classifyMessage, 'event_ignored');
   }
 
   async function flush() {
@@ -1320,12 +788,8 @@ export async function createBridge(options) {
         } else {
           await stopFeishuOnce();
           await waitForDrain();
-          if (forceStopping) {
-            await stopCopilotOnce();
-            await workerPromise;
-          } else {
-            await stopCopilotOnce();
-          }
+          await stopCopilotOnce();
+          if (forceStopping) await workerPromise;
         }
 
         await dedupe.flush();

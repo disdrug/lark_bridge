@@ -1,13 +1,14 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import {
-  COPILOT_TOOL_NAMES,
-  COPILOT_TOOL_NAME_SET,
-  createWorkspaceTools,
-} from './copilot-tools.js';
+  createSessionConfigFactory,
+  isRequiredCopilotModel,
+  isRequiredCurrentModel,
+} from './copilot-policy.js';
+import { checkStateDirectory, readSmallFile, writePrivateJson } from './private-files.js';
 
 export const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_AUTH_TIMEOUT_MS = 30 * 1000;
@@ -17,11 +18,6 @@ const SESSION_SETUP_TIMEOUT_MS = 30 * 1000;
 const MAX_SESSION_STATE_BYTES = 4096;
 const EXPECTED_PROTOCOL_VERSION = 4;
 const NEW_SESSION_REPLY = 'Started a new Copilot session.';
-const PERMISSION_REJECTION = 'This operation is not allowed by LarkBridge.';
-const COPILOT_MODEL_ID = 'claude-sonnet-5.5';
-const COPILOT_CONTEXT_TIER = 'default';
-const COPILOT_REASONING_EFFORT = 'high';
-const COPILOT_DEFAULT_PROMPT_TOKEN_BUDGET = 200_000;
 
 // The SDK already supplies its own versioned server arguments. Session-level
 // filters and permission guards below enforce the bridge restrictions without
@@ -49,26 +45,6 @@ const SAFE_RUNTIME_ENV_KEYS = Object.freeze([
   'SECURITYSESSIONID',
   '__CF_USER_TEXT_ENCODING',
   'COMMAND_MODE',
-  'USERPROFILE',
-  'APPDATA',
-  'LOCALAPPDATA',
-  'HOMEDRIVE',
-  'HOMEPATH',
-  'SystemRoot',
-  'SYSTEMROOT',
-  'WINDIR',
-  'COMSPEC',
-  'PATHEXT',
-  'PROGRAMFILES',
-  'ProgramFiles',
-  'PROGRAMFILES(X86)',
-  'PROGRAMDATA',
-  'USERNAME',
-  'USERDOMAIN',
-  'NUMBER_OF_PROCESSORS',
-  'PROCESSOR_ARCHITECTURE',
-  'OS',
-  'SystemDrive',
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'ALL_PROXY',
@@ -188,35 +164,6 @@ function modelUnavailableError() {
   return bridgeError(
     'COPILOT_MODEL_UNAVAILABLE',
     'Required Copilot model configuration is unavailable.',
-  );
-}
-
-function isRequiredCopilotModel(model) {
-  if (!model || typeof model !== 'object') {
-    return false;
-  }
-  const supports = model.capabilities?.supports;
-  const supportedContextTiers = model.supportedContextTiers;
-  return (
-    model.id === COPILOT_MODEL_ID &&
-    supports?.toolCalls === true &&
-    supports?.reasoningEffort === true &&
-    Array.isArray(model.supportedReasoningEfforts) &&
-    model.supportedReasoningEfforts.includes(COPILOT_REASONING_EFFORT) &&
-    (!Array.isArray(supportedContextTiers) ||
-      supportedContextTiers.includes(COPILOT_CONTEXT_TIER)) &&
-    model.billing?.tokenPrices?.maxPromptTokens ===
-      COPILOT_DEFAULT_PROMPT_TOKEN_BUDGET
-  );
-}
-
-function isRequiredCurrentModel(model) {
-  return (
-    model &&
-    typeof model === 'object' &&
-    model.modelId === COPILOT_MODEL_ID &&
-    model.reasoningEffort === COPILOT_REASONING_EFFORT &&
-    model.contextTier === COPILOT_CONTEXT_TIER
   );
 }
 
@@ -350,7 +297,8 @@ export function createFileSessionStore(
     async load() {
       let content;
       try {
-        content = await fsApi.readFile(statePath, 'utf8');
+        await checkStateDirectory(stateDirectory, fsApi);
+        content = await readSmallFile(statePath, MAX_SESSION_STATE_BYTES, { fsApi });
       } catch (error) {
         if (error && typeof error === 'object' && error.code === 'ENOENT') {
           return null;
@@ -359,9 +307,6 @@ export function createFileSessionStore(
           'COPILOT_SESSION_STATE_READ_FAILED',
           'Unable to read Copilot session state.',
         );
-      }
-      if (Buffer.byteLength(content, 'utf8') > MAX_SESSION_STATE_BYTES) {
-        throw bridgeError('COPILOT_SESSION_STATE_INVALID', 'Copilot session state is invalid.');
       }
       let parsed;
       try {
@@ -374,26 +319,12 @@ export function createFileSessionStore(
 
     async save(record) {
       const valid = validateSessionRecord(record);
+      // 写入前也执行读取时的容量限制，避免一次保存让后续续聊无法启动。
+      if (Buffer.byteLength(JSON.stringify(valid)) > MAX_SESSION_STATE_BYTES) {
+        throw bridgeError('COPILOT_SESSION_STATE_INVALID', 'Copilot session state is invalid.');
+      }
       try {
-        await fsApi.mkdir(stateDirectory, { recursive: true, mode: 0o700 });
-        if (typeof fsApi.chmod === 'function') {
-          await fsApi.chmod(stateDirectory, 0o700).catch(() => {});
-        }
-        const tempPath = path.join(
-          stateDirectory,
-          `session-${appIdHash}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
-        );
-        try {
-          await fsApi.writeFile(
-            tempPath,
-            JSON.stringify(valid),
-            { encoding: 'utf8', mode: 0o600, flag: 'wx' },
-          );
-          await fsApi.rename(tempPath, statePath);
-        } catch {
-          await fsApi.unlink(tempPath).catch(() => {});
-          throw new Error('state write failed');
-        }
+        await writePrivateJson(statePath, valid, fsApi);
       } catch {
         throw bridgeError(
           'COPILOT_SESSION_STATE_WRITE_FAILED',
@@ -404,6 +335,7 @@ export function createFileSessionStore(
 
     async clear() {
       try {
+        await checkStateDirectory(stateDirectory, fsApi);
         await fsApi.unlink(statePath);
       } catch (error) {
         if (error && typeof error === 'object' && error.code === 'ENOENT') {
@@ -741,116 +673,6 @@ export async function createCopilotAdapter(config, deps) {
   const sessionStore =
     deps.sessionStore ??
     createFileSessionStore(stateDirectory, appIdHash);
-  const toolDefinitions = createWorkspaceTools({
-    workspace: canonicalWorkspace,
-    resolveWorkspacePath: deps.resolveWorkspacePath,
-    fsApi: deps.fsApi,
-    limits: deps.toolLimits,
-  });
-  const tools = toolDefinitions.map((tool) =>
-    deps.defineTool(tool.name, {
-      description: tool.description,
-      parameters: tool.parameters,
-      handler: tool.handler,
-      defer: 'never',
-      ...(tool.idempotent ? { idempotent: true } : {}),
-    }),
-  );
-
-  const availableTools = new deps.ToolSet();
-  for (const name of COPILOT_TOOL_NAMES) {
-    availableTools.addCustom(name);
-  }
-  const excludedTools = new deps.ToolSet();
-  excludedTools.addBuiltIn('*');
-  excludedTools.addMcp('*');
-
-  const onPermissionRequest = (request) => {
-    if (!request || typeof request !== 'object') {
-      return { kind: 'reject', feedback: PERMISSION_REJECTION };
-    }
-    if (request.managedApprovalRequired === true) {
-      return { kind: 'user-not-available' };
-    }
-    if (
-      request.kind === 'custom-tool' &&
-      COPILOT_TOOL_NAME_SET.has(request.toolName)
-    ) {
-      return { kind: 'approve-once' };
-    }
-    return { kind: 'reject', feedback: PERMISSION_REJECTION };
-  };
-
-  const makeSessionConfig = () => ({
-    model: COPILOT_MODEL_ID,
-    workingDirectory: canonicalWorkspace,
-    inference: {
-      allowMultipleToolCalls: false,
-      reasoningEffort: COPILOT_REASONING_EFFORT,
-      contextTier: COPILOT_CONTEXT_TIER,
-    },
-    tools: {
-      definitions: tools,
-      availableTools,
-      excludedTools,
-    },
-    permissions: {
-      mode: 'manual',
-      onRequest: onPermissionRequest,
-    },
-    events: {
-      streaming: true,
-      includeSubAgentStreamingEvents: false,
-    },
-    agents: {
-      definitions: [],
-      includedBuiltinAgents: [],
-    },
-    skills: {
-      enabled: false,
-      directories: [],
-      includedBuiltinSkills: [],
-    },
-    mcp: {
-      servers: {},
-      oauthTokenStorage: 'in-memory',
-    },
-    instructions: {
-      skipCustomInstructions: true,
-      onDemandDiscovery: false,
-      directories: [],
-    },
-    filesystem: {
-      additionalDirectories: [],
-    },
-    hooks: {
-      directories: [],
-      enableRepositoryHooks: false,
-      enableHostHooks: false,
-    },
-    plugins: {
-      directories: [],
-    },
-    git: {
-      coauthorEnabled: false,
-      enableHostGitOperations: false,
-    },
-    state: {
-      enableCrossSessionStore: false,
-      memory: { enabled: false },
-      skipEmbeddingRetrieval: true,
-      embeddingCacheStorage: 'in-memory',
-    },
-    github: {
-      telemetryEnabled: false,
-      interactiveUser: false,
-    },
-    experiments: {
-      enableExperimentalMode: false,
-    },
-    enableConfigDiscovery: false,
-  });
-
   const runtimeEnv = buildCopilotRuntimeEnv(deps.sourceEnv ?? process.env);
   let runtimeConnection;
   try {
@@ -877,12 +699,18 @@ export async function createCopilotAdapter(config, deps) {
   let client = null;
   let clientStarted = false;
   let activeSession = null;
-  let activeAttempt = null;
   let sessionCleanupPromise = null;
   let modelValidationPromise = null;
   let queueTail = Promise.resolve();
   let stopped = false;
   let stopPromise = null;
+
+  let activeAttempt = null;
+  const makeSessionConfig = createSessionConfigFactory(
+    canonicalWorkspace,
+    deps,
+    () => stopped ? null : activeAttempt,
+  );
 
   const stoppedError = () =>
     bridgeError('COPILOT_STOPPED', 'Copilot adapter has been stopped.');
@@ -1075,110 +903,64 @@ export async function createCopilotAdapter(config, deps) {
       throw stoppedError();
     }
 
-    if (record) {
-      if (record.workspace !== canonicalWorkspace) {
-        throw bridgeError(
-          'COPILOT_SESSION_STATE_INVALID',
-          'Copilot session state does not match this workspace.',
-        );
-      }
-      let resumed;
-      try {
-        resumed = await withTimeout(
-          Promise.resolve().then(() =>
-            client.resumeSession(record.sessionId, makeSessionConfig()),
-          ),
-          sessionTimeoutMs,
-          bridgeError('COPILOT_SESSION_TIMEOUT', 'Copilot session resume timed out.'),
-        );
-      } catch (error) {
-        if (stopped) {
-          throw stoppedError();
-        }
-        if (error instanceof CopilotBridgeError) {
-          throw error;
-        }
-        throw bridgeError(
-          'COPILOT_SESSION_RESUME_FAILED',
-          'Unable to resume the existing Copilot session.',
-        );
-      }
-      if (stopped) {
-        await disconnectBestEffort(resumed);
-        throw stoppedError();
-      }
-      try {
-        await verifyCurrentModel(resumed);
-      } catch (error) {
-        await disconnectBestEffort(resumed);
-        throw error;
-      }
-      activeSession = resumed;
-      return resumed;
+    if (record && record.workspace !== canonicalWorkspace) {
+      throw bridgeError(
+        'COPILOT_SESSION_STATE_INVALID',
+        'Copilot session state does not match this workspace.',
+      );
     }
 
-    let created;
+    // 恢复失败不能静默新建，否则下一条私聊会丢掉上文。
+    const session = await openSession(record);
     try {
-      created = await withTimeout(
-        Promise.resolve().then(() =>
-          client.createSession(makeSessionConfig()),
-        ),
-        sessionTimeoutMs,
-        bridgeError('COPILOT_SESSION_TIMEOUT', 'Copilot session creation timed out.'),
-      );
-    } catch (error) {
-      if (stopped) {
-        throw stoppedError();
+      if (stopped) throw stoppedError();
+      const sessionId = session?.sessionId;
+      if (record && sessionId !== record.sessionId) {
+        throw bridgeError('COPILOT_SESSION_RESUME_FAILED', 'Unexpected Copilot session.');
       }
-      if (error instanceof CopilotBridgeError) {
-        throw error;
+      if (!isSafeNonEmptyString(sessionId, 200)) {
+        throw bridgeError(
+          'COPILOT_SESSION_CREATE_FAILED',
+          'Copilot did not return a usable session identifier.',
+        );
       }
-      throw bridgeError(
-        'COPILOT_SESSION_CREATE_FAILED',
-        'Unable to create a Copilot session.',
-      );
-    }
-    if (stopped) {
-      await disconnectBestEffort(created);
-      throw stoppedError();
-    }
-    try {
-      await verifyCurrentModel(created);
+      await verifyCurrentModel(session);
+      if (!record) {
+        try {
+          await sessionStore.save({ version: 1, sessionId, workspace: canonicalWorkspace });
+        } catch (error) {
+          throw mapError(
+            error,
+            'COPILOT_SESSION_STATE_WRITE_FAILED',
+            'Unable to save Copilot session state.',
+          );
+        }
+      }
+      if (stopped) throw stoppedError();
+      activeSession = session;
+      return session;
     } catch (error) {
-      await disconnectBestEffort(created);
+      await disconnectBestEffort(session);
       throw error;
     }
+  }
 
-    const sessionId = created && created.sessionId;
-    if (!isSafeNonEmptyString(sessionId, 200)) {
-      await disconnectBestEffort(created);
-      throw bridgeError(
-        'COPILOT_SESSION_CREATE_FAILED',
-        'Copilot did not return a usable session identifier.',
-      );
-    }
-
+  async function openSession(record) {
+    const timeout = bridgeError('COPILOT_SESSION_TIMEOUT', 'Copilot session setup timed out.');
+    const pending = Promise.resolve().then(() => record
+      ? client.resumeSession(record.sessionId, makeSessionConfig())
+      : client.createSession(makeSessionConfig()));
     try {
-      await sessionStore.save({
-        version: 1,
-        sessionId,
-        workspace: canonicalWorkspace,
-      });
+      return await withTimeout(pending, sessionTimeoutMs, timeout);
     } catch (error) {
-      await disconnectBestEffort(created);
-      throw mapError(
-        error,
-        'COPILOT_SESSION_STATE_WRITE_FAILED',
-        'Unable to save Copilot session state.',
-      );
+      // 超时只结束等待。SDK 稍后若返回会话，仍要断开，避免留下未受管的连接。
+      if (error === timeout) void pending.then(disconnectBestEffort, () => {});
+      if (stopped) throw stoppedError();
+      if (record) {
+        throw mapError(error, 'COPILOT_SESSION_RESUME_FAILED', 'Unable to resume the existing Copilot session.');
+      }
+      throw mapError(error, 'COPILOT_SESSION_CREATE_FAILED', 'Unable to create a Copilot session.');
     }
-    if (stopped) {
-      await disconnectBestEffort(created);
-      throw stoppedError();
-    }
-
-    activeSession = created;
-    return created;
   }
 
   async function clearStoredSession() {
@@ -1198,7 +980,7 @@ export async function createCopilotAdapter(config, deps) {
     await clearStoredSession();
   }
 
-  function runTurn(session, prompt, onDelta) {
+  function runTurn(session, prompt, onDelta, sendFile) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let unsubscribe = null;
@@ -1241,6 +1023,8 @@ export async function createCopilotAdapter(config, deps) {
       };
 
       const attempt = {
+        sessionId: session.sessionId,
+        sendFile,
         cancel(code = 'COPILOT_STOPPED', message = 'Copilot request was stopped.') {
           settleReject(bridgeError(code, message));
         },
@@ -1309,7 +1093,7 @@ export async function createCopilotAdapter(config, deps) {
     });
   }
 
-  async function runAsk(prompt, onDelta) {
+  async function runAsk(prompt, onDelta, sendFile) {
     if (prompt.trim() === '/new') {
       await resetInternal();
       return NEW_SESSION_REPLY;
@@ -1319,7 +1103,7 @@ export async function createCopilotAdapter(config, deps) {
       await ensureClientStarted();
       await ensureModelAvailable();
       const session = await ensureSession();
-      return await runTurn(session, prompt, onDelta);
+      return await runTurn(session, prompt, onDelta, sendFile);
     } catch (error) {
       const safeError = mapError(
         error,
@@ -1342,7 +1126,7 @@ export async function createCopilotAdapter(config, deps) {
     }
   }
 
-  function ask(prompt, onDelta) {
+  function ask(prompt, onDelta, sendFile) {
     if (
       typeof prompt !== 'string' ||
       prompt.length === 0 ||
@@ -1354,12 +1138,13 @@ export async function createCopilotAdapter(config, deps) {
         bridgeError('COPILOT_PROMPT_INVALID', 'A non-empty prompt string is required.'),
       );
     }
-    if (onDelta !== undefined && typeof onDelta !== 'function') {
+    if ((onDelta !== undefined && typeof onDelta !== 'function') ||
+        (sendFile !== undefined && typeof sendFile !== 'function')) {
       return Promise.reject(
         bridgeError('COPILOT_CALLBACK_INVALID', 'onDelta must be a function.'),
       );
     }
-    return enqueue(() => runAsk(prompt, onDelta));
+    return enqueue(() => runAsk(prompt, onDelta, sendFile));
   }
 
   function reset() {

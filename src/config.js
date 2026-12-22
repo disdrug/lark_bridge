@@ -2,6 +2,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { readSmallFile } from "./private-files.js";
+
 const CONFIG_KEYS = new Set([
   "appId",
   "appSecret",
@@ -106,7 +108,7 @@ function assertAbsolutePath(pathImpl, field, value, options = {}) {
     value.length > MAX_FIELD_LENGTH ||
     value.trim() !== value ||
     CONTROL_CHAR_PATTERN.test(value) ||
-    (pathImpl.sep === "/" && value.includes("\\")) ||
+    value.includes("\\") ||
     value.includes("<") ||
     value.includes(">") ||
     isPlaceholder(value)
@@ -161,31 +163,13 @@ function getDirectories(homeDir, options = {}) {
   return { homeDir: home, appSupportDir, logsDir };
 }
 
-function defaultHomeForValidation(pathImpl, candidateWorkspace) {
-  const hostHome = os.homedir();
-  const hostHomeMatches =
-    pathImpl.sep === "/"
-      ? hostHome.startsWith("/")
-      : /^[A-Za-z]:[\\/]/.test(hostHome);
-  if (hostHomeMatches && pathImpl.isAbsolute(hostHome)) {
-    return hostHome;
-  }
-  if (pathImpl.sep === "/" && typeof candidateWorkspace === "string") {
-    const parts = pathImpl.normalize(candidateWorkspace).split("/").filter(Boolean);
-    if ((parts[0] === "Users" || parts[0] === "home") && parts.length >= 2) {
-      return `/${parts[0]}/${parts[1]}`;
-    }
-  }
-  return pathImpl.sep === "/" ? "/Users/larkbridge" : hostHome;
-}
-
 export function getBridgeDirectories(homeDir = os.homedir(), options = {}) {
   return getDirectories(homeDir, options);
 }
 
 function validateWorkspacePath(rawWorkspace, pathImpl, options) {
   const directories = getDirectories(
-    options.homeDir ?? defaultHomeForValidation(pathImpl, rawWorkspace),
+    options.homeDir ?? os.homedir(),
     options,
   );
   const workspace = assertAbsolutePath(
@@ -196,17 +180,9 @@ function validateWorkspacePath(rawWorkspace, pathImpl, options) {
   );
 
   if (isSameOrWithin(pathImpl, workspace, directories.homeDir)) {
-    if (workspace === directories.homeDir) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_HOME",
-        "workspace must not be the home directory",
-      );
-    }
-  }
-  if (isSameOrWithin(pathImpl, workspace, directories.homeDir)) {
     throw new ConfigError(
       "CONFIG_WORKSPACE_HOME",
-      "workspace must not contain the home directory",
+      "workspace must not equal or contain the home directory",
     );
   }
   for (const [name, protectedPath] of [
@@ -244,20 +220,18 @@ function validateWorkspacePath(rawWorkspace, pathImpl, options) {
     );
   }
 
-  if (pathImpl.sep === "/") {
-    const forbiddenRoots = Array.isArray(options.posixForbiddenWorkspaceRoots)
-      ? options.posixForbiddenWorkspaceRoots
-      : POSIX_FORBIDDEN_WORKSPACES;
-    for (const forbidden of forbiddenRoots) {
-      if (typeof forbidden !== "string") {
-        continue;
-      }
-      if (isSameOrWithin(pathImpl, forbidden, workspace)) {
-        throw new ConfigError(
-          "CONFIG_WORKSPACE_SYSTEM",
-          "workspace must not be under a system or shared directory",
-        );
-      }
+  const forbiddenRoots = Array.isArray(options.posixForbiddenWorkspaceRoots)
+    ? options.posixForbiddenWorkspaceRoots
+    : POSIX_FORBIDDEN_WORKSPACES;
+  for (const forbidden of forbiddenRoots) {
+    if (typeof forbidden !== "string") {
+      continue;
+    }
+    if (isSameOrWithin(pathImpl, forbidden, workspace)) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_SYSTEM",
+        "workspace must not be under a system or shared directory",
+      );
     }
   }
   return workspace;
@@ -348,19 +322,17 @@ export async function loadConfig(configPath, options = {}) {
   } catch {
     throw new ConfigError("CONFIG_NOT_FOUND", "config file is not readable");
   }
-  if (stats.isSymbolicLink() || !stats.isFile()) {
+  if (!stats.isFile() || stats.nlink !== 1) {
     throw new ConfigError(
       "CONFIG_FILE_TYPE",
-      "config file must be a regular non-symlink file",
+      "config file must be a single-link regular file",
     );
   }
   if (stats.size > MAX_CONFIG_BYTES) {
     throw new ConfigError("CONFIG_TOO_LARGE", "config file is too large");
   }
 
-  const enforcePermissions =
-    options.enforcePermissions ?? process.platform !== "win32";
-  if (enforcePermissions) {
+  if (options.enforcePermissions !== false) {
     if (options.checkParentPermissions !== false) {
       let parentStats;
       try {
@@ -414,7 +386,7 @@ export async function loadConfig(configPath, options = {}) {
 
   let text;
   try {
-    text = await fs.readFile(normalizedConfigPath, "utf8");
+    text = await readSmallFile(normalizedConfigPath, MAX_CONFIG_BYTES, { expected: stats });
   } catch {
     throw new ConfigError("CONFIG_READ", "unable to read config file");
   }

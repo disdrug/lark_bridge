@@ -15,7 +15,6 @@ import {
 } from "../scripts/lib/installer.js";
 import { collectStatus } from "../scripts/lib/status.js";
 
-const P = process.platform === "win32" ? path.win32 : path.posix;
 const SECRET = "OFFLINE_SENTINEL_SECRET_7f31";
 const AUTH_ERROR = "AUTH_ERROR_SENTINEL_2c8d";
 
@@ -70,14 +69,14 @@ async function makeFixture(t) {
     fsp.mkdir(workspace, { recursive: true }),
   ]);
 
-  const fakeNpm = path.join(base, "npm.cmd");
-  const fakeCopilot = path.join(base, "copilot.cmd");
+  const fakeNpm = path.join(base, "npm");
+  const fakeCopilot = path.join(base, "copilot");
   await fsp.writeFile(fakeNpm, "fixture npm launcher\n");
   await fsp.writeFile(fakeCopilot, "fixture copilot launcher\n");
   await fsp.chmod(fakeNpm, 0o700);
   await fsp.chmod(fakeCopilot, 0o700);
 
-  const layout = createLayout(home, { pathImpl: P });
+  const layout = createLayout(home);
   const rawConfig = {
     appId: "cli_unit_valid",
     appSecret: SECRET,
@@ -130,9 +129,8 @@ async function makeFixture(t) {
     verifyCli: async () => true,
     runNpm: fixture.runNpm,
     launchctl,
-    posixSecurity: false,
     posixForbiddenWorkspaceRoots: [],
-    uid: 501,
+    uid: process.geteuid(),
     now: () => "2026-12-22T00:00:00.000Z",
     ...overrides,
   });
@@ -258,9 +256,8 @@ test("install copies only runtime files, checks auth in staging, updates, report
     repoRoot: fixture.repo,
     env: { PATH: path.dirname(process.execPath), HOME: fixture.home },
     launchctl,
-    posixSecurity: false,
     posixForbiddenWorkspaceRoots: [],
-    uid: 501,
+    uid: process.geteuid(),
     countInstances: () => 1,
     readCopilotVersion: async () => "1.2.3",
   };
@@ -270,7 +267,7 @@ test("install copies only runtime files, checks auth in staging, updates, report
   assert.equal(missingRuntime.runtimeState, "missing");
   assert.equal(missingRuntime.runtime.connected, null);
 
-  await fsp.mkdir(fixture.layout.stateDir, { recursive: true });
+  await fsp.mkdir(fixture.layout.stateDir, { recursive: true, mode: 0o700 });
   const statusFile = path.join(fixture.layout.stateDir, "status.json");
   await fsp.writeFile(
     statusFile,
@@ -284,6 +281,7 @@ test("install copies only runtime files, checks auth in staging, updates, report
       lastErrorCategory: "none",
       ignoredSecretField: SECRET,
     }),
+    { mode: 0o600 },
   );
   const status = await collectStatus(statusOptions);
   assert.equal(status.status, "healthy");
@@ -459,8 +457,7 @@ test("status reports not_installed with a distinct exit code", async (t) => {
   const status = await collectStatus({
     layout: fixture.layout,
     launchctl,
-    posixSecurity: false,
-    uid: 501,
+    uid: process.geteuid(),
   });
   assert.equal(status.status, "not_installed");
   assert.equal(status.exitCode, 3);
@@ -526,7 +523,7 @@ test("interrupted transaction recovery restores backups and committed markers on
   launchctl.state.loaded = true;
   const rollback = await recoverInterruptedInstall(layout, {
     launchctl,
-    uid: 501,
+    uid: process.geteuid(),
   });
   assert.deepEqual(rollback, { recovered: true, cleanedCommitted: false });
   assert.equal(
@@ -552,7 +549,7 @@ test("interrupted transaction recovery restores backups and committed markers on
   const callsBeforeCleanup = launchctl.state.calls.length;
   const cleanup = await recoverInterruptedInstall(layout, {
     launchctl,
-    uid: 501,
+    uid: process.geteuid(),
   });
   assert.deepEqual(cleanup, { recovered: false, cleanedCommitted: true });
   assert.equal(
@@ -589,9 +586,7 @@ test("install creates the default empty workspace under the temporary home", asy
   const workspaceStats = await fsp.stat(defaultWorkspace);
   assert.equal(workspaceStats.isDirectory(), true);
   assert.deepEqual(await fsp.readdir(defaultWorkspace), []);
-  if (process.platform !== "win32") {
-    assert.equal(workspaceStats.mode & 0o777, 0o700);
-  }
+  assert.equal(workspaceStats.mode & 0o777, 0o700);
   const installedConfig = JSON.parse(
     await fsp.readFile(fixture.layout.configPath, "utf8"),
   );
@@ -613,7 +608,7 @@ test("preconfigured install creates a missing dedicated workspace only after sta
     null,
     2,
   )}\n`;
-  await fsp.writeFile(sourceConfigPath, sourceText, "utf8");
+  await fsp.writeFile(sourceConfigPath, sourceText, { mode: 0o600 });
 
   await writeSourceVersion(fixture, "0.1.0", "v1", true);
   await assert.rejects(
@@ -639,9 +634,7 @@ test("preconfigured install creates a missing dedicated workspace only after sta
   const workspaceStats = await fsp.stat(newWorkspace);
   assert.equal(workspaceStats.isDirectory(), true);
   assert.deepEqual(await fsp.readdir(newWorkspace), []);
-  if (process.platform !== "win32") {
-    assert.equal(workspaceStats.mode & 0o777, 0o700);
-  }
+  assert.equal(workspaceStats.mode & 0o777, 0o700);
   assert.equal(await fsp.readFile(sourceConfigPath, "utf8"), sourceText);
   assert.equal(launchctl.state.loaded, true);
 });

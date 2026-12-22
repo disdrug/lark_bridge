@@ -350,6 +350,50 @@ test('start forwards flattened and wrapped menu events without losing header.eve
   await feishu.stop();
 });
 
+test('concurrent starts cannot open two sockets or dispatch stale events after restart', async () => {
+  const { client } = createClient();
+  const { sdk, calls } = createFakeSdk();
+  const feishu = createFeishu(baseConfig(), { sdk, client });
+  const seen = [];
+  const first = feishu.start(() => seen.push('first'));
+  await assert.rejects(feishu.start(() => {}), { code: 'feishu_config_error' });
+  await first;
+  const stale = calls.events;
+  await feishu.stop();
+
+  await feishu.start(() => seen.push('second'));
+  const raw = { sender: {}, message: {} };
+  stale['im.message.receive_v1'](raw);
+  calls.events['im.message.receive_v1'](raw);
+  assert.deepEqual(seen, ['second']);
+  await feishu.stop();
+  assert.equal(calls.wsClosed.length, 2);
+});
+
+test('stop interrupts a pending handshake and the next start can succeed', async () => {
+  const { client } = createClient();
+  const { sdk, calls } = createFakeSdk();
+  const started = Promise.withResolvers();
+  const original = sdk.WSClient;
+  sdk.WSClient = class extends original {
+    start() {
+      started.resolve();
+      return new Promise(() => {});
+    }
+  };
+  const feishu = createFeishu(baseConfig(), { sdk, client });
+  const pending = feishu.start(() => {});
+  await started.promise;
+  await feishu.stop();
+  sdk.WSClient = original;
+  const next = feishu.start(() => {});
+  await assert.rejects(pending, { code: 'feishu_transport_error' });
+  await next;
+  assert.equal(calls.wsClosed.length, 1);
+  await feishu.stop();
+  assert.equal(calls.wsClosed.length, 2);
+});
+
 test('start reports a WebSocket handshake timeout without waiting forever', async () => {
   const { client } = createClient();
   const closeCalls = [];
@@ -529,7 +573,7 @@ test('sendFile uploads a Buffer as an ordinary file before creating the message'
   const feishu = createFeishu(baseConfig(), { client });
   const data = Buffer.from('file-data');
 
-  await feishu.sendFile('oc_private', 'C:\\reports\\quarterly.pdf', data);
+  await feishu.sendFile('oc_private', '/reports/quarterly.pdf', data);
   assert.deepEqual(events, ['upload', 'send']);
   assert.equal(calls.fileCreate[0].data.file_type, 'pdf');
   assert.equal(calls.fileCreate[0].data.file_name, 'quarterly.pdf');

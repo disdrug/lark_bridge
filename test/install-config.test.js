@@ -208,3 +208,20 @@ test("config.example.json contains placeholders only and is rejected until repla
     throwsCode("CONFIG_PLACEHOLDER"),
   );
 });
+
+test("loadConfig rejects linked files and checks private permissions by default", async (t) => {
+  const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-config-links-"));
+  t.after(() => fsp.rm(base, { recursive: true, force: true }));
+  const target = path.join(base, "config.json");
+  await fsp.writeFile(target, JSON.stringify(validConfig()), { mode: 0o600 });
+  const loaded = await loadConfig(target, OPTIONS);
+  assert.equal(loaded.workspace, validConfig().workspace);
+  await fsp.chmod(target, 0o644);
+  await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_PERMISSIONS"));
+  await fsp.chmod(target, 0o600);
+  const alias = path.join(base, "link");
+  await fsp.symlink(target, alias);
+  await assert.rejects(loadConfig(alias, OPTIONS), throwsCode("CONFIG_FILE_TYPE"));
+  await fsp.link(target, path.join(base, "another"));
+  await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_FILE_TYPE"));
+});

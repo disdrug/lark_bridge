@@ -5,6 +5,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -532,7 +533,7 @@ test('checkCopilotAuthWithDeps force-stops a client whose graceful stop hangs', 
 
 test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated state, and strict session config', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
-  const copilotPath = path.join(root, 'bin', 'copilot.exe');
+  const copilotPath = path.join(root, 'bin', 'copilot');
   const harness = createHarness({
     stateDirectory: runtime,
     sourceEnv: {
@@ -583,6 +584,9 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.equal(harness.state.listModelsCalls, 1);
   assert.equal(harness.state.currentModelCalls, 1);
   assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+  assert.equal(sessionConfig.systemMessage.mode, 'append');
+  assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
+  assert.match(sessionConfig.systemMessage.content, /attachments/);
   assert.equal(sessionConfig.workingDirectory, await realpath(workspace));
   assert.equal(sessionConfig.inference.allowMultipleToolCalls, false);
   assert.equal(sessionConfig.inference.reasoningEffort, 'high');
@@ -619,6 +623,7 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
     'custom:workspace_list',
     'custom:workspace_read_text',
     'custom:workspace_write_text',
+    'custom:send_file_to_chat',
   ]);
   assert.deepEqual(sessionConfig.tools.excludedTools.items, [
     'builtin:*',
@@ -626,7 +631,7 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   ]);
   assert.deepEqual(
     sessionConfig.tools.definitions.map((tool) => tool.name),
-    ['workspace_list', 'workspace_read_text', 'workspace_write_text'],
+    ['workspace_list', 'workspace_read_text', 'workspace_write_text', 'send_file_to_chat'],
   );
   assert.ok(
     sessionConfig.tools.definitions.every(
@@ -666,7 +671,7 @@ test('permission guard rejects shell, built-in file operations, MCP, URLs, and u
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({ stateDirectory: runtime });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
   await adapter.ask('hello');
@@ -679,6 +684,7 @@ test('permission guard rejects shell, built-in file operations, MCP, URLs, and u
     { kind: 'url', url: 'https://example.com' },
     { kind: 'mcp', serverName: 'external', toolName: 'send' },
     { kind: 'custom-tool', toolName: 'other_tool' },
+    { kind: 'custom-tool', toolName: 'send_file_to_chat' },
     { kind: 'memory', fact: 'x' },
     null,
   ]) {
@@ -698,11 +704,50 @@ test('permission guard rejects shell, built-in file operations, MCP, URLs, and u
   await adapter.stop();
 });
 
+test('delivery tool is scoped to the active owner request and consumed before the first send', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const { state, deps } = createHarness({ stateDirectory: runtime });
+  const adapter = await createCopilotAdapter(baseConfig(workspace, path.join(root, 'copilot')), deps);
+  t.after(() => adapter.stop());
+  const attempts = [];
+  let handler;
+  let context;
+  let checkActive;
+  const args = { relativePath: '演示.pptx' };
+  state.onTurn = async (session) => {
+    const config = state.sessionConfigs[0];
+    handler = config.tools.definitions.find((tool) => tool.name === 'send_file_to_chat').handler;
+    context = { sessionId: session.sessionId };
+    const check = () => config.permissions.onRequest({ kind: 'custom-tool', toolName: 'send_file_to_chat' }).kind;
+    attempts.push(check());
+    attempts.push((await handler(args, { sessionId: 'other' })).status);
+    attempts.push((await handler(args, { ...context, agentId: 'sub' })).status);
+    attempts.push((await handler({ ...args, chatId: 'other' }, context)).status);
+    const first = handler(args, context);
+    attempts.push((await handler(args, context)).status);
+    attempts.push((await first).status);
+    attempts.push(check());
+    return { data: { content: 'done' } };
+  };
+  const sends = [];
+  await adapter.ask('发给我', undefined, async (file, active) => {
+    checkActive = active;
+    sends.push([file, active()]);
+    return 'sent';
+  });
+  assert.deepEqual(sends, [['演示.pptx', true]]);
+  assert.equal(checkActive(), false);
+  assert.deepEqual(attempts, [
+    'approve-once', 'not_requested', 'not_requested', 'invalid_path', 'not_requested', 'sent', 'reject',
+  ]);
+  assert.deepEqual(await handler(args, context), { status: 'not_requested' });
+});
+
 test('adapter continues one session and serializes concurrent asks without delta cross-talk', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({ stateDirectory: runtime });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -756,7 +801,7 @@ test('onDelta callback failures do not abort or corrupt the final response', asy
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({ stateDirectory: runtime });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -771,7 +816,7 @@ test('reset and /new rotate to fresh sessions without sending /new to the model'
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({ stateDirectory: runtime });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -795,6 +840,7 @@ test('reset and /new rotate to fresh sessions without sending /new to the model'
   assert.equal(harness.state.currentModelCalls, 2);
   for (const sessionConfig of harness.state.sessionConfigs) {
     assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+    assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
     assert.equal(sessionConfig.inference.reasoningEffort, 'high');
     assert.equal(sessionConfig.inference.contextTier, 'default');
   }
@@ -808,7 +854,7 @@ test('ask timeout aborts and disconnects, ignores late events, and resumes witho
     timeoutMs: 25,
   });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -844,6 +890,7 @@ test('ask timeout aborts and disconnects, ignores late events, and resumes witho
   assert.equal(harness.state.currentModelCalls, 2);
   for (const sessionConfig of harness.state.sessionConfigs) {
     assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+    assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
     assert.equal(sessionConfig.inference.reasoningEffort, 'high');
     assert.equal(sessionConfig.inference.contextTier, 'default');
   }
@@ -897,7 +944,7 @@ test('unsupported model catalog entries fail ask before session creation without
     const harness = createHarness({ stateDirectory: runtime });
     variant.configure(harness.state);
     const adapter = await createCopilotAdapter(
-      baseConfig(workspace, path.join(runtime, 'copilot.exe')),
+      baseConfig(workspace, path.join(runtime, 'copilot')),
       harness.deps,
     );
 
@@ -946,7 +993,7 @@ test('unsupported model prevents resuming a persisted session without replacing 
     },
   ];
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(runtime, 'copilot.exe')),
+    baseConfig(workspace, path.join(runtime, 'copilot')),
     harness.deps,
   );
 
@@ -972,7 +1019,7 @@ test('runtime model mismatch fails ask and never silently proceeds or saves a se
     },
   });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(runtime, 'copilot.exe')),
+    baseConfig(workspace, path.join(runtime, 'copilot')),
     harness.deps,
   );
 
@@ -1010,7 +1057,7 @@ test('resume failure is explicit and never silently creates a new session', asyn
     throw new Error('raw resume failure secret');
   };
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -1025,6 +1072,44 @@ test('resume failure is explicit and never silently creates a new session', asyn
   await adapter.stop();
 });
 
+test('a mismatched resumed session is disconnected before sending any prompt', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const store = createMemoryStore({
+    version: 1,
+    sessionId: 'expected',
+    workspace: await realpath(workspace),
+  });
+  const { deps, state } = createHarness({ stateDirectory: runtime, sessionStore: store });
+  let disconnected = 0;
+  state.resumeImpl = async () => ({
+    sessionId: 'different',
+    async disconnect() { disconnected += 1; },
+  });
+  const adapter = await createCopilotAdapter(baseConfig(workspace, path.join(root, 'copilot')), deps);
+  t.after(() => adapter.stop());
+
+  await assert.rejects(adapter.ask('resume'), { code: 'COPILOT_SESSION_RESUME_FAILED' });
+  assert.equal(disconnected, 1);
+  assert.equal(state.currentModelCalls, 0);
+  assert.equal(state.createSessionCalls, 0);
+  assert.equal(store.peek().sessionId, 'expected');
+});
+
+test('a session returned after setup timeout is disconnected and never persisted', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const { state, deps, sessionStore } = createHarness({ stateDirectory: runtime, sessionTimeoutMs: 20 });
+  const late = Promise.withResolvers();
+  let disconnected = 0;
+  state.createSessionImpl = () => late.promise;
+  const adapter = await createCopilotAdapter(baseConfig(workspace, path.join(root, 'copilot')), deps);
+  t.after(() => adapter.stop());
+
+  await assert.rejects(adapter.ask('wait'), { code: 'COPILOT_SESSION_TIMEOUT' });
+  late.resolve({ sessionId: 'late', async disconnect() { disconnected += 1; } });
+  await waitFor(() => disconnected === 1);
+  assert.equal(sessionStore.peek(), null);
+});
+
 test('stop cancels active and queued asks, disconnects, and is idempotent', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({
@@ -1033,7 +1118,7 @@ test('stop cancels active and queued asks, disconnects, and is idempotent', asyn
   });
   harness.state.onTurn = () => new Promise(() => {});
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -1072,7 +1157,7 @@ test('stop during session creation disconnects the late session and rejects the 
       resolveSession = () => resolve(lateSession);
     });
   const adapter = await createCopilotAdapter(
-    baseConfig(workspace, path.join(root, 'bin', 'copilot.exe')),
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
@@ -1125,4 +1210,32 @@ test('file session store persists only session metadata outside the workspace an
     store.load(),
     (error) => error.code === 'COPILOT_SESSION_STATE_INVALID',
   );
+});
+
+test('session metadata cannot exceed its own read limit or overwrite a good record', async (t) => {
+  const { runtime, workspace } = await createTestDirs(t);
+  const store = createFileSessionStore(runtime, '0123456789abcdef');
+  const record = { version: 1, workspace, sessionId: 'previous' };
+  await store.save(record);
+  await assert.rejects(
+    store.save({ ...record, workspace: '/' + '长'.repeat(1500) }),
+    { code: 'COPILOT_SESSION_STATE_INVALID' },
+  );
+  assert.deepEqual(await store.load(), record);
+});
+
+test('session operations refuse a redirected state directory without touching its target', async (t) => {
+  const { workspace, runtime } = await createTestDirs(t);
+  const hash = '1234567890abcdef';
+  const store = createFileSessionStore(runtime, hash);
+  const record = { version: 1, workspace, sessionId: 'original' };
+  const target = path.join(workspace, 'session-' + hash + '.json');
+  await writeFile(target, JSON.stringify(record));
+  await symlink(workspace, path.join(runtime, 'bridge-state'));
+  await assert.rejects(store.load(), { code: 'COPILOT_SESSION_STATE_READ_FAILED' });
+  await assert.rejects(store.save({ ...record, sessionId: 'new' }), {
+    code: 'COPILOT_SESSION_STATE_WRITE_FAILED',
+  });
+  await assert.rejects(store.clear(), { code: 'COPILOT_SESSION_STATE_CLEAR_FAILED' });
+  assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), record);
 });

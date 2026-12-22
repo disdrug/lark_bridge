@@ -14,7 +14,8 @@ export const COPILOT_TOOL_NAME_SET = new Set(COPILOT_TOOL_NAMES);
 const DEFAULT_MAX_LIST_ENTRIES = 200;
 const DEFAULT_MAX_TEXT_READ_BYTES = 512 * 1024;
 const DEFAULT_MAX_TEXT_WRITE_BYTES = 512 * 1024;
-const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+// 文件在路径校验后仍可能被换成管道，打开时不能阻塞等待写入端。
+const READ_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const BLOCKED_WRITE_SEGMENTS = new Set([
@@ -22,6 +23,7 @@ const BLOCKED_WRITE_SEGMENTS = new Set([
   'node_modules',
 ]);
 
+// 工作区可能含有从其他设备传来的二进制文件，禁止文本工具覆盖它们。
 const BLOCKED_WRITE_EXTENSIONS = new Set([
   '.7z',
   '.avi',
@@ -139,19 +141,16 @@ function validateRelativePath(value, { optional = false } = {}) {
     typeof value !== 'string' ||
     value.length === 0 ||
     value.length > 4096 ||
+    value.includes('\\') ||
     hasUnsafeControl(value)
   ) {
     throw toolError('INVALID_PATH', 'A valid workspace-relative path is required.');
   }
-  return value.replaceAll('\\', '/');
-}
-
-function toPosixRelative(value) {
-  return value.split(path.sep).join('/');
+  return value;
 }
 
 function normalizeDisplayPath(value) {
-  const normalized = value.replaceAll('\\', '/').replace(/\/+$/u, '');
+  const normalized = value.replace(/\/+$/u, '');
   return normalized.length === 0 ? '.' : normalized;
 }
 
@@ -215,7 +214,7 @@ function requireSingleLinkFile(info, nonFileCode, nonFilePathMessage) {
 async function readBoundedText(fsApi, resolvedPath, maxBytes) {
   let handle;
   try {
-    handle = await fsApi.open(resolvedPath, fsConstants.O_RDONLY | NO_FOLLOW);
+    handle = await fsApi.open(resolvedPath, READ_FLAGS);
   } catch {
     throw toolError('FILE_READ_FAILED', 'Unable to read the requested file.');
   }
@@ -277,7 +276,7 @@ async function readBoundedText(fsApi, resolvedPath, maxBytes) {
 async function verifyExistingWritableTarget(fsApi, resolvedPath) {
   let handle;
   try {
-    handle = await fsApi.open(resolvedPath, fsConstants.O_RDONLY | NO_FOLLOW);
+    handle = await fsApi.open(resolvedPath, READ_FLAGS);
   } catch (error) {
     if (hasErrorCode(error, 'ENOENT')) {
       return;
@@ -314,6 +313,7 @@ async function writeTextAtomically(fsApi, resolvedPath, bytes) {
     `.larkbridge-write-${process.pid}-${randomBytes(8).toString('hex')}.tmp`,
   );
   let handle = null;
+  let created = false;
   let renamed = false;
 
   try {
@@ -323,6 +323,7 @@ async function writeTextAtomically(fsApi, resolvedPath, bytes) {
         fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
         0o600,
       );
+      created = true;
       await handle.writeFile(bytes);
       if (typeof handle.sync === 'function') {
         await handle.sync();
@@ -342,11 +343,11 @@ async function writeTextAtomically(fsApi, resolvedPath, bytes) {
         // Best-effort cleanup.
       }
     }
-    if (!renamed) {
+    if (created && !renamed) {
       try {
         await fsApi.unlink(tempPath);
       } catch {
-        // The temporary file may not have been created.
+        // Keep the original write failure if cleanup also fails.
       }
     }
   }
@@ -425,6 +426,7 @@ export function createWorkspaceTools({
     }
     entries.sort((left, right) => left.name.localeCompare(right.name, 'en'));
 
+    const displayParent = normalizeDisplayPath(relativePath);
     const resultEntries = [];
     let truncated = false;
     for (const entry of entries) {
@@ -441,7 +443,6 @@ export function createWorkspaceTools({
         continue;
       }
 
-      const displayParent = normalizeDisplayPath(relativePath);
       const childRelative = displayParent === '.'
         ? entry.name
         : `${displayParent}/${entry.name}`;
@@ -468,12 +469,12 @@ export function createWorkspaceTools({
       }
       if (info.isDirectory()) {
         resultEntries.push({
-          path: toPosixRelative(childRelative),
+          path: childRelative,
           type: 'directory',
         });
       } else if (info.isFile()) {
         resultEntries.push({
-          path: toPosixRelative(childRelative),
+          path: childRelative,
           type: 'file',
           size: info.size,
         });
@@ -497,7 +498,7 @@ export function createWorkspaceTools({
     });
     const result = await readBoundedText(fsApi, resolvedPath, maxTextReadBytes);
     return {
-      path: toPosixRelative(normalizeDisplayPath(relativePath)),
+      path: normalizeDisplayPath(relativePath),
       content: result.text,
       bytes: result.bytes,
     };
@@ -516,7 +517,7 @@ export function createWorkspaceTools({
     });
     await writeTextAtomically(fsApi, resolvedPath, bytes);
     return {
-      path: toPosixRelative(normalizeDisplayPath(relativePath)),
+      path: normalizeDisplayPath(relativePath),
       bytes: bytes.length,
     };
   }

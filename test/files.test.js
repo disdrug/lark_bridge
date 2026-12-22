@@ -44,10 +44,8 @@ function streamOf(...chunks) {
 }
 
 async function maybeSymlink(t, target, linkPath, type) {
-  const linkType =
-    process.platform === 'win32' && type === 'dir' ? 'junction' : type;
   try {
-    await symlink(target, linkPath, linkType);
+    await symlink(target, linkPath, type);
     return true;
   } catch (error) {
     if (['EPERM', 'EACCES', 'ENOSYS'].includes(error?.code)) {
@@ -79,9 +77,9 @@ test('resolveWorkspacePath supports workspace root listing and nested non-hidden
     'reports/季度 报告.xlsx',
   );
   assert.equal(nested, await realpath(nestedPath));
-  assert.equal(
-    await resolveWorkspacePath(workspace, 'reports\\季度 报告.xlsx'),
-    nested,
+  await assert.rejects(
+    resolveWorkspacePath(workspace, 'reports\\季度 报告.xlsx'),
+    /traversal/iu,
   );
 
   const nestedDirectory = await resolveWorkspacePath(workspace, 'reports', {
@@ -248,7 +246,7 @@ test('resolveWorkspacePath rejects traversal, hidden paths, encoded bypasses and
     ['%252e%252e%255coutside.txt', /traversal/iu],
     ['~/.ssh/id_rsa', /relative/iu],
     ['/etc/passwd', /relative/iu],
-    ['C:\\Windows\\win.ini', /relative/iu],
+    ['file:///private/example.txt', /relative/iu],
     ['safe/\u0000bad', /Invalid path/iu],
   ];
 

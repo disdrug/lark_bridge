@@ -135,12 +135,12 @@ async function createHarness(t, { modelHandler } = {}) {
   });
 
   const copilot = createStrictMock('copilot', {
-    async ask(prompt, onDelta) {
+    async ask(prompt, onDelta, sendFile) {
       assert.equal(typeof prompt, 'string');
       assert.equal(typeof onDelta, 'function');
       calls.modelPrompts.push(prompt);
       if (modelHandler) {
-        return modelHandler(prompt, onDelta, calls);
+        return modelHandler(prompt, onDelta, calls, sendFile);
       }
       return '已处理';
     },
@@ -185,9 +185,11 @@ async function createHarness(t, { modelHandler } = {}) {
   };
 }
 
-function extractPromptPath(prompt, prefix) {
-  assert.ok(prompt.startsWith(prefix), `unexpected prompt: ${prompt}`);
-  const localPath = prompt.slice(prefix.length);
+function extractPromptPath(prompt, type) {
+  const message = JSON.parse(prompt);
+  assert.equal(message.message_type, type);
+  assert.equal(message.attachments.length, 1);
+  const localPath = message.attachments[0].local_path;
   assert.ok(path.isAbsolute(localPath), `path must be absolute: ${localPath}`);
   return localPath;
 }
@@ -198,7 +200,6 @@ function extractReceiptPath(send) {
   assert.ok(send.text.startsWith(prefix), `unexpected receipt: ${send.text}`);
   const relativePath = send.text.slice(prefix.length);
   assert.equal(path.posix.isAbsolute(relativePath), false);
-  assert.equal(path.win32.isAbsolute(relativePath), false);
   assert.equal(relativePath.includes('\\'), false);
   return relativePath;
 }
@@ -280,11 +281,11 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
 
   const imagePath = extractPromptPath(
     harness.calls.modelPrompts[0],
-    '图片已保存到本地路径：',
+    'image',
   );
   const excelPath = extractPromptPath(
     harness.calls.modelPrompts[1],
-    '文件已保存到本地路径：',
+    'file',
   );
   const resolvedImagePath = await realpath(imagePath);
   const resolvedExcelPath = await realpath(excelPath);
@@ -314,7 +315,7 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
   const excelReceipt = extractReceiptPath(harness.calls.textSends[1]);
   assert.equal(imageReceipt, imageRelative);
   assert.equal(excelReceipt, excelRelative);
-  assert.match(imageReceipt, /^inbox\/msg-[^/]+\/image-om_integration_image$/u);
+  assert.match(imageReceipt, /^inbox\/msg-[^/]+\/image$/u);
   assert.match(
     excelReceipt,
     /^inbox\/msg-[^/]+\/2026 中文季度报表\.xlsx$/u,
@@ -323,7 +324,6 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
     assert.equal(receipt.text.includes(harness.canonicalWorkspace), false);
     const receiptPath = extractReceiptPath(receipt);
     assert.equal(path.posix.isAbsolute(receiptPath), false);
-    assert.equal(path.win32.isAbsolute(receiptPath), false);
   }
 
   assert.deepEqual(await readFile(imagePath), imageBytes);
@@ -354,6 +354,102 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
   assert.equal(harness.calls.textSends.length, 2);
 });
 
+test('飞书 post 把正文、PPT 和行内图片合并到同一轮，资源与消息均去重', async (t) => {
+  const h = await createHarness(t);
+  const text = '你看看这个 ppt 在讲什么？';
+  const file = { file_key: 'file_sample', file_name: '流程图.pptx', is_folder: false };
+  const image = { tag: 'img', image_key: 'img_sample' };
+  const bytes = Buffer.from('synthetic file');
+  h.registerDownload('om_post', file.file_key, 'file', [bytes]);
+  h.registerDownload('om_post', image.image_key, 'image', [Buffer.from('image')]);
+  const event = privateMessageEvent({
+    messageId: 'om_post', messageType: 'post',
+    content: JSON.stringify({
+      title: '',
+      content: [[{ tag: 'text', text }], [image, image]],
+      content_v2: [[{ tag: 'text', text }]],
+      files: [file, file],
+    }),
+  });
+  h.bridge.onEvent(event);
+  h.bridge.onEvent(event);
+  await h.bridge.flush();
+  const { downloads, modelPrompts, textSends, fileSends } = h.calls;
+  assert.deepEqual(downloads, [
+    { messageId: 'om_post', resourceKey: file.file_key, resourceType: 'file' },
+    { messageId: 'om_post', resourceKey: image.image_key, resourceType: 'image' },
+  ]);
+  assert.equal(modelPrompts.length, 1);
+  const message = JSON.parse(modelPrompts[0]);
+  assert.equal(message.text, text);
+  assert.equal(message.message_type, 'post');
+  assert.equal(message.attachments.length, 2);
+  assert.equal(message.attachments[0].name, file.file_name);
+  assert.deepEqual(await readFile(message.attachments[0].local_path), bytes);
+  assert.deepEqual(message.attachments.map((a) => a.relative_path), textSends.map(extractReceiptPath));
+  for (const value of [OWNER_CHAT_ID, OWNER_OPEN_ID, 'om_post', file.file_key, image.image_key]) {
+    assert.equal(modelPrompts[0].includes(value), false);
+  }
+  assert.equal(fileSends.length, 0);
+});
+
+test('只有本轮本人自然语言索要文件时才提供回传，使用原私聊和同一套路径校验', async (t) => {
+  const name = '演示 文稿.pptx';
+  const bytes = Buffer.from('synthetic attachment');
+  const grants = [];
+  const outcomes = [];
+  const h = await createHarness(t, {
+    async modelHandler(prompt, _onDelta, _calls, sendFile) {
+      const message = JSON.parse(prompt);
+      grants.push(Boolean(sendFile));
+      if (sendFile) {
+        outcomes.push(await sendFile(name, () => true));
+      }
+      return message.text;
+    },
+  });
+  await writeFile(path.join(h.workspace, name), bytes);
+  const texts = [
+    '有 PPT 吗？', '不要发给我', '“发过来”是什么意思？',
+    '再看看，如果有ppt，发过来', '看看这个文件里写了什么', '能不能把刚才的演示发给我？',
+  ];
+  for (const [i, text] of texts.entries()) {
+    h.bridge.onEvent(privateMessageEvent({
+      messageId: `om_req_${i}`, messageType: 'text', content: JSON.stringify({ text }),
+    }));
+  }
+  await h.bridge.flush();
+  assert.deepEqual(grants, [false, false, false, true, false, true]);
+  assert.deepEqual(outcomes, ['sent', 'sent']);
+  assert.deepEqual(h.calls.modelPrompts.map((p) => JSON.parse(p).text), texts);
+  const expected = { chatId: OWNER_CHAT_ID, fileName: name, data: bytes };
+  assert.deepEqual(h.calls.fileSends, [expected, expected]);
+});
+
+test('自然语言回传不能越界、读取敏感文件或在取消后发送', async (t) => {
+  const outcomes = [];
+  const h = await createHarness(t, {
+    async modelHandler(_prompt, _onDelta, _calls, sendFile) {
+      for (const target of ['../outside.txt', '/etc/hosts', 'config.json', '.env', 'folder']) {
+        outcomes.push(await sendFile(target, () => true));
+      }
+      outcomes.push(await sendFile('ok.txt', () => false));
+      return '未发送';
+    },
+  });
+  await mkdir(path.join(h.workspace, 'folder'));
+  await writeFile(path.join(h.workspace, 'ok.txt'), 'test');
+  h.bridge.onEvent(privateMessageEvent({
+    messageId: 'om_safe_delivery', messageType: 'text',
+    content: JSON.stringify({ text: '把那个文件发给我' }),
+  }));
+  await h.bridge.flush();
+  assert.deepEqual(outcomes, [
+    'invalid_path', 'invalid_path', 'invalid_path', 'invalid_path', 'unavailable', 'cancelled',
+  ]);
+  assert.equal(h.calls.fileSends.length, 0);
+});
+
 test('非白名单私聊不能下载资源、访问文件、调用模型或回传文件', async (t) => {
   const harness = await createHarness(t);
   await writeFile(
@@ -375,6 +471,17 @@ test('非白名单私聊不能下载资源、访问文件、调用模型或回�
       content: JSON.stringify({ text: '/send 不可回传.txt' }),
       openId: 'ou_not_allowed',
       chatId: 'oc_not_allowed',
+    }),
+  );
+  harness.bridge.onEvent(
+    privateMessageEvent({
+      messageId: 'om_unauthorized_post',
+      messageType: 'post',
+      openId: 'ou_not_allowed',
+      content: JSON.stringify({
+        content: [[{ tag: 'text', text: '把文件发过来' }]],
+        files: [{ file_key: 'file_blocked', file_name: 'test.pptx' }],
+      }),
     }),
   );
   harness.bridge.onEvent(

@@ -80,7 +80,7 @@ export async function ensureOwnedDirectory(
   {
     pathImpl = path,
     mode = 0o700,
-    posixSecurity = process.platform !== "win32",
+    posixSecurity = true,
     uid = typeof process.geteuid === "function" ? process.geteuid() : null,
     chmodExisting = true,
   } = {},
@@ -320,7 +320,6 @@ function runNpmCiDefault({ npmPath, stageDir, env }) {
     env,
     stdio: "ignore",
     timeout: 15 * 60 * 1000,
-    windowsHide: true,
   });
   if (result.error || result.status !== 0) {
     throw new InstallerError(
@@ -988,8 +987,7 @@ export async function install(options) {
     );
   }
   const pathImpl = layout.pathImpl;
-  const posixSecurity =
-    options.posixSecurity ?? process.platform !== "win32";
+  const posixSecurity = options.posixSecurity ?? true;
   const uid =
     options.uid ??
     (typeof process.geteuid === "function" ? process.geteuid() : null);

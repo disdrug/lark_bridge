@@ -108,22 +108,20 @@ export function buildLaunchPath({
   if (copilotPath) {
     add(pathImpl.dirname(copilotPath));
   }
-  if (pathImpl.sep === "/") {
-    if (homeDir) {
-      add(pathImpl.join(homeDir, ".local", "bin"));
-    }
-    for (const fallback of [
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      "/usr/bin",
-      "/bin",
-      "/usr/sbin",
-      "/sbin",
-    ]) {
-      add(fallback);
-    }
+  if (homeDir) {
+    add(pathImpl.join(homeDir, ".local", "bin"));
   }
-  const existingPath = env?.PATH ?? env?.Path ?? "";
+  for (const fallback of [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ]) {
+    add(fallback);
+  }
+  const existingPath = env?.PATH ?? "";
   for (const entry of existingPath.split(pathImpl.delimiter)) {
     add(entry);
   }
@@ -173,7 +171,7 @@ export function createChildEnv({
       child[key] = env[key];
     }
   }
-  if (!child.TMPDIR && pathImpl.sep === "/") {
+  if (!child.TMPDIR) {
     child.TMPDIR = layout.runtimeDir;
   }
   return child;
@@ -189,7 +187,7 @@ export function createServiceEnv({
   const userName =
     env.USER ||
     env.LOGNAME ||
-    (pathImpl.sep === "/" ? pathImpl.basename(layout.homeDir) : env.USERNAME) ||
+    pathImpl.basename(layout.homeDir) ||
     "user";
   return {
     HOME: layout.homeDir,
@@ -277,7 +275,7 @@ function findOnPath(name, directories, pathImpl) {
 }
 
 export function resolveNodeExecutable(nodePath = process.execPath) {
-  return resolveExecutable(nodePath, process.platform === "win32" ? path.win32 : path.posix);
+  return resolveExecutable(nodePath, path.posix);
 }
 
 export function resolveNpmExecutable({
@@ -287,10 +285,8 @@ export function resolveNpmExecutable({
   layout,
 }) {
   const preferred = [pathImpl.dirname(nodePath)];
-  if (pathImpl.sep === "/") {
-    preferred.push("/opt/homebrew/bin", "/usr/local/bin");
-  }
-  const envPath = env.PATH ?? env.Path ?? "";
+  preferred.push("/opt/homebrew/bin", "/usr/local/bin");
+  const envPath = env.PATH ?? "";
   const found = findOnPath(
     "npm",
     [...preferred, ...envPath.split(pathImpl.delimiter)],
@@ -318,11 +314,9 @@ export function resolveCopilotExecutable({
   if (layout) {
     search.push(pathImpl.join(layout.homeDir, ".local", "bin"));
   }
-  const envPath = env.PATH ?? env.Path ?? "";
+  const envPath = env.PATH ?? "";
   search.push(...envPath.split(pathImpl.delimiter));
-  if (pathImpl.sep === "/") {
-    search.push("/opt/homebrew/bin", "/usr/local/bin");
-  }
+  search.push("/opt/homebrew/bin", "/usr/local/bin");
   const found = findOnPath("copilot", search, pathImpl);
   if (!found) {
     throw new InstallerError(
@@ -342,7 +336,6 @@ export function verifyExecutableRuns(
     env,
     stdio: "ignore",
     timeout,
-    windowsHide: true,
   });
   if (result.error || result.status !== 0) {
     throw new InstallerError(
@@ -368,7 +361,6 @@ export function createLaunchctl({
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 15_000,
-      windowsHide: true,
     });
   const requireSuccess = (result, code, message) => {
     if (result.error || result.status !== 0) {

@@ -93,7 +93,8 @@ async function setupHarness(t, options = {}) {
     async stop() {},
   };
   const copilot = {
-    async ask(prompt, onDelta) {
+    async ask(payload, onDelta) {
+      const prompt = JSON.parse(payload).text;
       calls.prompts.push(prompt);
       if (options.ask) {
         return options.ask({ prompt, onDelta });
@@ -130,7 +131,7 @@ async function setupHarness(t, options = {}) {
 
   t.after(async () => {
     await bridge.stop({ drain: false });
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
 
   return {
@@ -177,12 +178,10 @@ test('writes the initial unknown-free status privately and records verified conn
     failedCount: 0,
   });
 
-  if (process.platform !== 'win32') {
-    const directoryStats = await stat(harness.stateDirectory);
-    const fileStats = await stat(harness.statusPath);
-    assert.equal(directoryStats.mode & 0o777, 0o700);
-    assert.equal(fileStats.mode & 0o777, 0o600);
-  }
+  const directoryStats = await stat(harness.stateDirectory);
+  const fileStats = await stat(harness.statusPath);
+  assert.equal(directoryStats.mode & 0o777, 0o700);
+  assert.equal(fileStats.mode & 0o777, 0o600);
 
   await harness.bridge.setConnected(true);
   const connected = await readStatus(harness.statusPath);

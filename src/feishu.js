@@ -356,9 +356,7 @@ export function createFeishu(config, dependencies = {}) {
 
   let sdk = dependencies.sdk ? sdkNamespace(dependencies.sdk) : null;
   let client = dependencies.client || null;
-  let wsClient = null;
-  let dispatcher = null;
-  let started = false;
+  let connection = null;
 
   async function ensureSdk() {
     if (sdk) return sdk;
@@ -831,18 +829,42 @@ export function createFeishu(config, dependencies = {}) {
     if (onMenu !== undefined && typeof onMenu !== 'function') {
       throw new FeishuAdapterError('feishu_input_error');
     }
-    if (started) {
-      throw new FeishuAdapterError('feishu_config_error');
+    if (connection) throw new FeishuAdapterError('feishu_config_error');
+
+    // 在第一个 await 前占用连接。旧连接的超时和迟到事件不能影响新实例。
+    const current = { socket: null, cancelled: Promise.withResolvers() };
+    connection = current;
+    try {
+      await withTimeout(
+        () => Promise.race([connect(current, onEvent, onMenu), current.cancelled.promise]),
+        requestTimeoutMs,
+      );
+      if (connection !== current) throw new FeishuAdapterError('feishu_transport_error');
+    } catch (error) {
+      if (connection === current) {
+        connection = null;
+        try {
+          current.socket?.close({ force: true });
+        } catch {
+          // 保留首次握手的失败原因。
+        }
+      }
+      throw normalizeError(error);
     }
+  }
+
+  async function connect(current, onEvent, onMenu) {
     const activeSdk = await ensureSdk();
     await ensureClient();
+    if (connection !== current) return;
 
-    dispatcher = new activeSdk.EventDispatcher({
+    const dispatcher = new activeSdk.EventDispatcher({
       logger: SILENT_LOGGER,
       loggerLevel: loggerLevelValue(),
     });
     const registered = dispatcher.register({
       'im.message.receive_v1': (data) => {
+        if (connection !== current) return;
         const event =
           data && typeof data === 'object' && data.sender && data.message
             ? data
@@ -851,7 +873,7 @@ export function createFeishu(config, dependencies = {}) {
         invokeFireAndForget(onEvent, event);
       },
       'application.bot.menu_v6': (data) => {
-        if (typeof onMenu !== 'function') return;
+        if (connection !== current || typeof onMenu !== 'function') return;
         const event = flattenMenuEvent(data);
         if (
           !event ||
@@ -863,26 +885,11 @@ export function createFeishu(config, dependencies = {}) {
         invokeFireAndForget(onMenu, event);
       },
     });
-    if (registered) dispatcher = registered;
 
-    let settleReady;
-    let rejectReady;
-    let readySettled = false;
-    const readyPromise = new Promise((resolve, reject) => {
-      settleReady = () => {
-        if (readySettled) return;
-        readySettled = true;
-        resolve();
-      };
-      rejectReady = () => {
-        if (readySettled) return;
-        readySettled = true;
-        reject(new FeishuAdapterError('feishu_transport_error'));
-      };
-    });
-    readyPromise.catch(() => {});
-
-    wsClient = new activeSdk.WSClient({
+    // 部分 SDK 会在 start 返回前报告错误，先注册拒绝处理器。
+    const ready = Promise.withResolvers();
+    ready.promise.catch(() => {});
+    const socket = new activeSdk.WSClient({
       appId: normalizedConfig.appId,
       appSecret: normalizedConfig.appSecret,
       domain: domainValue(),
@@ -891,44 +898,22 @@ export function createFeishu(config, dependencies = {}) {
       loggerLevel: loggerLevelValue(),
       autoReconnect: true,
       handshakeTimeoutMs: requestTimeoutMs,
-      onReady: settleReady,
-      onError: rejectReady,
+      onReady: () => ready.resolve(),
+      onError: () => ready.reject(new FeishuAdapterError('feishu_transport_error')),
     });
-    started = true;
-    try {
-      await withTimeout(
-        async () => {
-          await Promise.resolve(wsClient.start({ eventDispatcher: dispatcher }));
-          if (typeof wsClient.getConnectionStatus !== 'function') return;
-          if (wsClient.getConnectionStatus()?.state === 'connected') return;
-          await readyPromise;
-        },
-        requestTimeoutMs,
-      );
-    } catch (error) {
-      started = false;
-      try {
-        wsClient.close({ force: true });
-      } catch {
-        // Best-effort cleanup after startup failure.
-      }
-      wsClient = null;
-      dispatcher = null;
-      throw normalizeError(error);
-    }
+    current.socket = socket;
+    await socket.start({ eventDispatcher: registered || dispatcher });
+    if (connection !== current || typeof socket.getConnectionStatus !== 'function') return;
+    if (socket.getConnectionStatus()?.state !== 'connected') await ready.promise;
   }
 
   async function stop() {
-    if (!wsClient) {
-      started = false;
-      return;
-    }
-    const current = wsClient;
-    wsClient = null;
-    dispatcher = null;
-    started = false;
+    if (!connection) return;
+    const current = connection;
+    connection = null;
+    current.cancelled.resolve();
     try {
-      current.close({ force: true });
+      current.socket?.close({ force: true });
     } catch (error) {
       throw normalizeError(error);
     }

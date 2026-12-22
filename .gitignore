@@ -2,6 +2,7 @@
 config.json
 config.local.json
 config.*.local.json
+docs/*.local.md
 credentials.json
 secrets.json
 credentials/
@@ -63,9 +64,6 @@ playwright-report/
 .AppleDouble
 .LSOverride
 ._*
-Thumbs.db
-Desktop.ini
-$RECYCLE.BIN/
 .idea/
 *.swp
 *.swo

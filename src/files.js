@@ -112,13 +112,6 @@ function isInside(root, candidate) {
   );
 }
 
-function isWindowsReservedName(name) {
-  const stem = name.split('.')[0].replace(/[ .]+$/u, '').toUpperCase();
-  return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$/u.test(
-    stem,
-  );
-}
-
 function isSensitiveSegment(segment) {
   const lower = segment.toLowerCase();
 
@@ -166,13 +159,16 @@ function parseSegments(
   if (
     rawPath.startsWith('~') ||
     path.posix.isAbsolute(rawPath) ||
-    path.win32.isAbsolute(rawPath) ||
-    /^[A-Za-z]:/u.test(rawPath)
+    rawPath.includes(':')
   ) {
     throw safeError('Path must be relative to the workspace');
   }
 
-  let normalized = rawPath.replaceAll('\\', '/');
+  // 拒绝歧义分隔符，不能把一个文件名悄悄改成另一条目录路径。
+  if (rawPath.includes('\\')) {
+    throw safeError('Path traversal is not allowed');
+  }
+  let normalized = rawPath;
 
   if (normalized === '.' || normalized === './') {
     return { segments: [], directoryHint: true };
@@ -203,7 +199,6 @@ function parseSegments(
       segment.startsWith('.') ||
       /[<>:"|?*]/u.test(segment) ||
       /[. ]$/u.test(segment) ||
-      isWindowsReservedName(segment) ||
       Buffer.byteLength(segment, 'utf8') > 255
     ) {
       throw safeError('Unsafe path segment');
@@ -237,6 +232,21 @@ function parseSegments(
   }
 
   return { segments, directoryHint };
+}
+
+// 命令和模型工具共用同一套词法规则。这里不访问磁盘，真正读取时仍要
+// 重新验证目录链、链接数、文件类型和大小，避免把预检结果当成读权限。
+export function isSendPath(value) {
+  if (typeof value !== 'string' || value.length > 1024 || value.trim() !== value) {
+    return false;
+  }
+  try {
+    const { segments, directoryHint } = parseSegments(value);
+    return !directoryHint && segments.length > 0;
+  } catch (error) {
+    if (error instanceof SafeFileError) return false;
+    throw error;
+  }
 }
 
 async function getWorkspaceRoot(workspace) {
@@ -507,10 +517,6 @@ function sanitizeIncomingName(fileName) {
     name = 'file';
   }
 
-  if (isWindowsReservedName(name)) {
-    name = `_${name}`;
-  }
-
   if (Buffer.byteLength(name, 'utf8') <= MAX_FILE_NAME_BYTES) {
     return name;
   }
@@ -521,10 +527,6 @@ function sanitizeIncomingName(fileName) {
   let shortened = truncateUtf8(base, baseBudget).replace(/[. ]+$/gu, '');
   if (shortened.length === 0) {
     shortened = 'file';
-  }
-
-  if (isWindowsReservedName(`${shortened}${extension}`)) {
-    shortened = `_${truncateUtf8(shortened, Math.max(1, baseBudget - 1))}`;
   }
 
   return `${shortened}${extension}`;
@@ -942,7 +944,7 @@ export async function readOutgoing(workspace, relativePath) {
   try {
     handle = await open(
       resolved.requestedPath,
-      fsConstants.O_RDONLY | NO_FOLLOW,
+      fsConstants.O_RDONLY | NO_FOLLOW | fsConstants.O_NONBLOCK,
     );
   } catch (error) {
     if (hasErrorCode(error, 'ENOENT')) {

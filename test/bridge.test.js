@@ -156,10 +156,12 @@ function createCopilotStub(handlers = {}) {
   return {
     calls,
     copilot: {
-      async ask(prompt, onDelta) {
+      async ask(payload, onDelta, sendFile) {
+        const message = JSON.parse(payload);
+        const prompt = message.text;
         calls.prompts.push(prompt);
         if (handlers.ask) {
-          return handlers.ask({ prompt, onDelta, calls });
+          return handlers.ask({ prompt, message, onDelta, sendFile, calls });
         }
         return `reply:${prompt}`;
       },
@@ -306,6 +308,7 @@ async function createHarness(t, options = {}) {
     copilot: copilotStub.copilot,
     files: filesStub.files,
     statePath: options.statePath,
+    statusPath: options.statusPath,
     logger: log.logger,
     clock: options.clock,
     dedupeTtlMs: options.dedupeTtlMs,
@@ -336,6 +339,37 @@ function assertNoCanary(value, canaries) {
     );
   }
 }
+
+test('rejected events explain the failed check without logging IDs or forwarding content', async (t) => {
+  const harness = await createHarness(t);
+  t.after(() => harness.bridge.stop());
+  const missingId = rawEvent();
+  delete missingId.sender.sender_id;
+  harness.bridge.onEvent(rawEvent({ senderType: 'bot' }));
+  harness.bridge.onEvent(rawEvent({ chatType: 'group', openId: OTHER_OPEN_ID }));
+  harness.bridge.onEvent(missingId);
+  harness.bridge.onEvent(rawEvent({ openId: OTHER_OPEN_ID }));
+  harness.bridge.onMenuEvent(menuEvent({ openId: OTHER_OPEN_ID }));
+  harness.bridge.onMenuEvent(menuEvent({ directOpenId: OTHER_OPEN_ID }));
+  await harness.bridge.flush();
+
+  const rejected = harness.logs.filter((entry) => entry.reason === 'unauthorized');
+  assert.deepEqual(rejected.map((entry) => entry.stage), [
+    'not_user',
+    'not_private_chat',
+    'open_id_missing',
+    'open_id_mismatch',
+    'open_id_mismatch',
+    'operator_id_invalid',
+  ]);
+  assertNoCanary(harness.logs, [
+    OWNER_OPEN_ID, OTHER_OPEN_ID, RAW_EVENT_CANARY, 'om_message_1', 'oc_chat_1', 'hello',
+  ]);
+  assert.deepEqual(harness.calls.copilot.prompts, []);
+  assert.equal(harness.calls.copilot.resets, 0);
+  assert.deepEqual(harness.calls.feishu.texts, []);
+  assert.deepEqual(harness.calls.feishu.openIdTexts, []);
+});
 
 test('authenticates owner p2p first, queues quickly, deduplicates, and serializes one session', async (t) => {
   const firstStarted = deferred();
@@ -713,7 +747,7 @@ test('copilot failure after partial output and empty output produce sanitized te
   });
 });
 
-test('downloads image and office files through message identifiers and gives copilot only local paths', async (t) => {
+test('downloads image and office files and gives Copilot paths without Feishu identifiers', async (t) => {
   const workspace = await createTempDirectory(t);
   const operations = [];
   const prompts = [];
@@ -749,9 +783,9 @@ test('downloads image and office files through message identifiers and gives cop
       },
     },
     copilotHandlers: {
-      async ask({ prompt }) {
+      async ask({ message }) {
         operations.push('ask');
-        prompts.push(prompt);
+        prompts.push(message);
         return '已处理的附件';
       },
     },
@@ -780,18 +814,18 @@ test('downloads image and office files through message identifiers and gives cop
     workspace,
     'inbox',
     'msg-image',
-    'image-om_image',
+    'image',
   );
   const xlsxPath = path.join(workspace, 'inbox', 'msg-file', excelName);
   const imageBytes = Buffer.byteLength('content-for-om_image');
   const xlsxBytes = Buffer.byteLength('content-for-om_xlsx');
   const imageReceipt =
-    '回传此文件请发送：\n/send inbox/msg-image/image-om_image';
+    '回传此文件请发送：\n/send inbox/msg-image/image';
   const xlsxReceipt =
     `回传此文件请发送：\n/send inbox/msg-file/${excelName}`;
   assert.deepEqual(operations, [
     'download:om_image:img_v3_canary:image',
-    `save:image-om_image:${imageBytes}`,
+    `save:image:${imageBytes}`,
     `receipt:${imageReceipt}`,
     'ask',
     'download:om_xlsx:file_v3_canary:file',
@@ -800,21 +834,25 @@ test('downloads image and office files through message identifiers and gives cop
     'ask',
   ]);
   assert.deepEqual(prompts, [
-    `图片已保存到本地路径：${imagePath}`,
-    `文件已保存到本地路径：${xlsxPath}`,
+    {
+      message_type: 'image', text: '',
+      attachments: [{ type: 'image', name: 'image', local_path: imagePath, relative_path: 'inbox/msg-image/image' }],
+    },
+    {
+      message_type: 'file', text: '',
+      attachments: [{ type: 'file', name: excelName, local_path: xlsxPath, relative_path: `inbox/msg-file/${excelName}` }],
+    },
   ]);
   assert.deepEqual(harness.calls.feishu.texts, [
     { chatId: 'oc_chat_1', text: imageReceipt },
     { chatId: 'oc_chat_1', text: xlsxReceipt },
   ]);
-  assert.equal(prompts[0].includes('img_v3_canary'), false);
-  assert.equal(prompts[1].includes('file_v3_canary'), false);
+  assertNoCanary(prompts, ['om_image', 'om_xlsx', 'img_v3_canary', 'file_v3_canary']);
   for (const receipt of harness.calls.feishu.texts) {
     const match = /^回传此文件请发送：\n\/send (.+)$/u.exec(receipt.text);
     assert.ok(match);
     const receiptPath = match[1];
     assert.equal(path.posix.isAbsolute(receiptPath), false);
-    assert.equal(path.win32.isAbsolute(receiptPath), false);
     assert.equal(receiptPath.includes(workspace), false);
     assert.equal(
       /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(receiptPath),
@@ -849,9 +887,9 @@ test('receipt failures or unsafe receipt paths never block the Copilot prompt', 
         },
       },
       copilotHandlers: {
-        async ask({ prompt }) {
-          assert.match(prompt, /^文件已保存到本地路径：/u);
-          assert.ok(path.isAbsolute(prompt.slice('文件已保存到本地路径：'.length)));
+        async ask({ message }) {
+          assert.equal(message.message_type, 'file');
+          assert.ok(path.isAbsolute(message.attachments[0].local_path));
           return '模型仍正常完成';
         },
       },
@@ -891,8 +929,9 @@ test('receipt failures or unsafe receipt paths never block the Copilot prompt', 
     const unsafeName = 'report\u2028injected.xlsx';
     const harness = await createHarness(st, {
       copilotHandlers: {
-        async ask({ prompt }) {
-          assert.ok(prompt.endsWith(unsafeName));
+        async ask({ message }) {
+          assert.ok(message.attachments[0].local_path.endsWith(unsafeName));
+          assert.equal(message.attachments[0].relative_path, undefined);
           return '模型忽略回执异常并完成';
         },
       },
@@ -922,6 +961,105 @@ test('receipt failures or unsafe receipt paths never block the Copilot prompt', 
     );
     await harness.bridge.stop();
   });
+});
+
+test('localized posts preserve captions; file names and formatted commands never grant delivery', async (t) => {
+  const turns = [];
+  const h = await createHarness(t, {
+    copilotHandlers: {
+      async ask({ message, sendFile }) {
+        turns.push({ message, sendFile });
+        return 'ok';
+      },
+    },
+  });
+  t.after(() => h.bridge.stop());
+  const file = { file_name: '请发给我.pptx', file_key: 'file_x' };
+  const zh_cn = { content: [[{ tag: 'text', text: '说明' }]] };
+  for (const [i, post] of [
+    { post: { zh_cn: { ...zh_cn, files: [file] } } },
+    { zh_cn, files: [file] },
+    { content: [[{ tag: 'text', text: '/send private.txt' }]] },
+    { files: [file] },
+  ].entries()) {
+    h.bridge.onEvent(rawEvent({
+      messageId: `om_post_${i}`, messageType: 'post', content: JSON.stringify(post),
+    }));
+  }
+  await h.bridge.flush();
+  assert.deepEqual(turns.map((turn) => turn.message.text), ['说明', '说明', '/send private.txt', '']);
+  assert.ok(turns.every((turn) => turn.sendFile === undefined));
+  assert.equal(h.calls.feishu.downloads.length, 3);
+  assert.equal(h.calls.files.reads.length, 0);
+  assert.equal(h.calls.feishu.files.length, 0);
+});
+
+test('post links, quotes and code are readable but cannot authorize a file transfer', async (t) => {
+  const turns = [];
+  const h = await createHarness(t, {
+    copilotHandlers: {
+      async ask({ message, sendFile }) {
+        turns.push([message.text, Boolean(sendFile)]);
+        return 'ok';
+      },
+    },
+  });
+  t.after(() => h.bridge.stop());
+  const cases = [
+    ['code_block', '发给我', false],
+    ['a', 'Download', false],
+    ['md', '> 把 PPT 发过来', false],
+    ['text', '‘把 PPT 发过来’是什么意思', false],
+    ['text', '无需给我发文件', false],
+    ['text', '请把这份演示发给我', true],
+  ];
+  for (const [i, [tag, text]] of cases.entries()) {
+    h.bridge.onEvent(rawEvent({
+      messageId: 'om_caption_' + i,
+      messageType: 'post',
+      content: JSON.stringify({ content: [[{ tag, text }]] }),
+    }));
+  }
+  await h.bridge.flush();
+  assert.deepEqual(turns, cases.map(([, text, grant]) => [text, grant]));
+});
+
+test('ambiguous post resources and folders fail before any download', async (t) => {
+  const h = await createHarness(t);
+  t.after(() => h.bridge.stop());
+  const file = { file_key: 'shared' };
+  for (const [i, [messageType, payload]] of [
+    ['post', { files: [file], content: [[{ tag: 'img', image_key: 'shared' }]] }],
+    ['post', { files: [file], content: {} }],
+    ['file', { ...file, is_folder: true }],
+  ].entries()) {
+    h.bridge.onEvent(rawEvent({
+      messageId: 'om_invalid_' + i, messageType, content: JSON.stringify(payload),
+    }));
+  }
+  await h.bridge.flush();
+  assert.equal(h.calls.feishu.texts.length, 3);
+  assert.equal(h.calls.feishu.downloads.length, 0);
+  assert.equal(h.calls.copilot.prompts.length, 0);
+});
+
+test('rejects incomplete post attachments before asking the model', async (t) => {
+  const h = await createHarness(t);
+  t.after(() => h.bridge.stop());
+  for (const [i, files] of [
+    [{ is_folder: true, file_key: 'folder' }],
+    [{ file_key: 'first' }, { file_key: '../invalid' }],
+    Array.from({ length: 6 }, (_, j) => ({ file_key: `file_${j}` })),
+  ].entries()) {
+    h.bridge.onEvent(rawEvent({
+      messageId: `om_bad_${i}`, messageType: 'post',
+      content: JSON.stringify({ files, content: [[{ tag: 'text', text: '看附件' }]] }),
+    }));
+  }
+  await h.bridge.flush();
+  assert.equal(h.calls.feishu.texts.length, 3);
+  assert.equal(h.calls.feishu.downloads.length, 0);
+  assert.equal(h.calls.copilot.prompts.length, 0);
 });
 
 test('attachment and invalid-path failures do not invoke copilot and clean streams', async (t) => {
@@ -1380,12 +1518,17 @@ test('/send works only for explicit owner commands, validates paths, and never f
   const invalidCommands = [
     '/send ../outside.txt',
     '/send /etc/passwd',
-    '/send C:\\secret.txt',
+    '/send folder\\secret.txt',
     '/send ~/secret.txt',
     '/send config.json',
     '/send .env',
     '/send credentials/token.txt',
     '/send keys/id.pem',
+    '/send logs/history.txt',
+    '/send %252e%252e/report.txt',
+    '/send subfolder/.hidden.txt',
+    '/send ./token.json',
+    '/send 遇到\u2028换行.txt',
     '/send ./a//b',
     '/send',
   ];
@@ -1498,10 +1641,8 @@ test('dedupe survives restart using hashed message ids and user-only state files
   assert.equal(stateText.includes(messageId), false);
   assert.equal(stateText.includes(OWNER_OPEN_ID), false);
   assert.equal(stateText.includes(APP_SECRET_CANARY), false);
-  if (process.platform !== 'win32') {
-    const fileStatus = await stat(statePath);
-    assert.equal(fileStatus.mode & 0o777, 0o600);
-  }
+  const fileStatus = await stat(statePath);
+  assert.equal(fileStatus.mode & 0o777, 0o600);
   await first.bridge.stop();
 
   const second = await createHarness(t, { workspace, statePath });
@@ -1712,4 +1853,45 @@ test('JSON logger allowlists fields and drops raw objects and invalid strings', 
   assert.equal(Object.hasOwn(second, 'reason'), false);
   assert.equal(second.stage, 'stream');
   assert.equal(lines.join('').includes(canary), false);
+});
+
+test('state rejects relative paths, status collisions and oversized snapshots', async (t) => {
+  const root = await createTempDirectory(t);
+  const statePath = path.join(root, 'state.json');
+  await assert.rejects(createHarness(t, { statePath: 'relative.json' }), /invalid_state_path/);
+  await assert.rejects(
+    createHarness(t, { statePath, statusPath: statePath }),
+    /conflicting_state_paths/,
+  );
+  await writeFile(statePath, ' '.repeat(2 * 1024 * 1024));
+  await assert.rejects(createHarness(t, { statePath }), /bridge_state_unreadable/);
+});
+
+test('failed state writes allow redelivery, with no duplicate model call after recovery', async (t) => {
+  const root = await createTempDirectory(t);
+  const statePath = path.join(root, 'dedupe.json');
+  const h = await createHarness(t, { statePath });
+  t.after(() => h.bridge.stop());
+
+  // 用同名目录模拟原子替换失败，避免依赖测试进程的权限。
+  await mkdir(statePath);
+  h.bridge.onEvent(rawEvent());
+  h.bridge.onEvent(rawEvent());
+  await h.bridge.flush();
+  assert.equal(h.calls.copilot.prompts.length, 0);
+  assert.equal(h.calls.feishu.texts.length, 1);
+  assert.match(h.calls.feishu.texts[0].text, /本地状态保存失败/);
+
+  await rm(statePath, { recursive: true });
+  h.bridge.onEvent(rawEvent());
+  h.bridge.onEvent(rawEvent());
+  await h.bridge.flush();
+  h.bridge.onEvent(rawEvent());
+  await h.bridge.flush();
+  assert.deepEqual(h.calls.copilot.prompts, ['hello']);
+  const restarted = await createHarness(t, { statePath });
+  t.after(() => restarted.bridge.stop());
+  restarted.bridge.onEvent(rawEvent());
+  await restarted.bridge.flush();
+  assert.deepEqual(restarted.calls.copilot.prompts, []);
 });

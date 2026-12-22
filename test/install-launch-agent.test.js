@@ -131,6 +131,8 @@ test("Node.js lower bound is 22.12.0", () => {
 
 test("CLI parser accepts only documented modes and never treats secrets as flags", () => {
   assert.deepEqual(parseCliArgs([]), { command: "install" });
+  assert.deepEqual(parseCliArgs(["reset"]), { command: "install", reset: true });
+  assert.throws(() => parseCliArgs(["reset", "--config", "/tmp/config.json"]));
   assert.deepEqual(parseCliArgs(["--status"]), { command: "status" });
   assert.deepEqual(parseCliArgs(["--uninstall"]), {
     command: "uninstall",

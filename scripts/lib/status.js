@@ -3,6 +3,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
+import { readSmallFile } from "../../src/private-files.js";
 import { loadConfig } from "../../src/config.js";
 import {
   LABEL,
@@ -77,7 +78,7 @@ async function readRuntimeStatus(stateDir, { posixSecurity, uid }) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(await fsp.readFile(file, "utf8"));
+    parsed = JSON.parse(await readSmallFile(file, MAX_STATUS_FILE_BYTES, { expected: stats }));
   } catch {
     return empty("invalid");
   }
@@ -120,7 +121,6 @@ function defaultCopilotVersion(executable, env) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 10_000,
-    windowsHide: true,
     maxBuffer: 16 * 1024,
   });
   if (result.error || result.status !== 0) {
@@ -139,7 +139,6 @@ function defaultCountInstances(layout) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 10_000,
-      windowsHide: true,
       maxBuffer: 1024 * 1024,
     },
   );
@@ -187,7 +186,7 @@ export async function collectStatus(options) {
     layout,
     env = process.env,
     repoRoot,
-    posixSecurity = process.platform !== "win32",
+    posixSecurity = true,
     posixForbiddenWorkspaceRoots,
     uid =
       typeof process.geteuid === "function" ? process.geteuid() : null,

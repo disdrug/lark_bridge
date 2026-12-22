@@ -30,6 +30,9 @@ export function parseCliArgs(args) {
   if (args.length === 0) {
     return { command: "install" };
   }
+  if (args.length === 1 && args[0] === "reset") {
+    return { command: "install", reset: true };
+  }
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
     return { command: "help" };
   }
@@ -72,6 +75,7 @@ function printHelp() {
     [
       "Usage:",
       "  ./scripts/install-mac.sh",
+      "  ./scripts/install-mac.sh reset",
       "  ./scripts/install-mac.sh --config <absolute-config-path>",
       "  ./scripts/install-mac.sh --status",
       "  ./scripts/install-mac.sh --uninstall [--purge]",
@@ -175,11 +179,16 @@ function expandHome(value, homeDir) {
   return value;
 }
 
-async function collectInteractiveConfig(layout) {
+export async function promptIdentity() {
   requireTerminal();
   const appId = (await askLine("Feishu/Lark app ID: ")).trim();
-  const appSecret = await askHidden("Feishu/Lark app secret (hidden): ");
   const allowedOpenId = (await askLine("Owner open_id (ou_...): ")).trim();
+  const appSecret = await askHidden("Feishu/Lark app secret (hidden): ");
+  return { appId, appSecret, allowedOpenIds: [allowedOpenId] };
+}
+
+async function collectInteractiveConfig(layout) {
+  const identity = await promptIdentity();
   const workspaceAnswer = (
     await askLine(`Dedicated workspace [${layout.defaultWorkspace}]: `)
   ).trim();
@@ -191,12 +200,7 @@ async function collectInteractiveConfig(layout) {
     await askLine("Copilot CLI absolute path (blank to auto-detect): ")
   ).trim();
 
-  const raw = {
-    appId,
-    appSecret,
-    allowedOpenIds: [allowedOpenId],
-    workspace,
-  };
+  const raw = { ...identity, workspace };
   if (copilotAnswer) {
     raw.copilotPath = expandHome(copilotAnswer, layout.homeDir);
   }
@@ -248,7 +252,7 @@ async function runMain(args) {
   let configMode;
   if (parsed.configPath) {
     configMode = { type: "file", path: parsed.configPath };
-  } else if (await lstatOrNull(layout.configPath)) {
+  } else if (!parsed.reset && await lstatOrNull(layout.configPath)) {
     configMode = { type: "preserve" };
   } else {
     const raw = await collectInteractiveConfig(layout);

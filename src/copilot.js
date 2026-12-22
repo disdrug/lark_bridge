@@ -32,30 +32,15 @@ async function verifyCopilotExecutable(copilotPath) {
     );
   }
 
-  let stats;
   try {
-    stats = await fs.stat(copilotPath);
+    const stats = await fs.stat(copilotPath);
+    if (!stats.isFile()) throw new Error('not a regular file');
+    await fs.access(copilotPath, fsConstants.X_OK);
   } catch {
     throw new CopilotBridgeError(
       'COPILOT_CLI_UNAVAILABLE',
       'Copilot CLI executable is unavailable.',
     );
-  }
-  if (!stats.isFile()) {
-    throw new CopilotBridgeError(
-      'COPILOT_CLI_UNAVAILABLE',
-      'Copilot CLI executable is unavailable.',
-    );
-  }
-  if (process.platform !== 'win32') {
-    try {
-      await fs.access(copilotPath, fsConstants.X_OK);
-    } catch {
-      throw new CopilotBridgeError(
-        'COPILOT_CLI_UNAVAILABLE',
-        'Copilot CLI executable is unavailable.',
-      );
-    }
   }
 }
 
