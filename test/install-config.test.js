@@ -39,7 +39,9 @@ test("validateConfig accepts the flat config and returns a detached flat object"
     appId: "cli_unit_valid",
     appSecret: "unit_secret_valid",
     allowedOpenIds: ["ou_owner"],
-    workspace: "/Users/alice/LarkBridgeWorkspace",
+    workspaceEnabled: true,
+    workingDirectory: "/Users/alice/LarkBridgeWorkspace",
+    workspace: "/Users/alice/LarkBridgeWorkspace/lark_file",
     copilotPath: "/opt/homebrew/bin/copilot",
   });
   assert.notEqual(result, input);
@@ -52,6 +54,11 @@ test("validateConfig rejects missing, malformed, placeholder and unknown fields 
     [{ ...validConfig(), appId: "<REPLACE_ME>" }, "CONFIG_PLACEHOLDER"],
     [{ ...validConfig(), appSecret: "REPLACE_WITH_SECRET" }, "CONFIG_PLACEHOLDER"],
     [{ ...validConfig(), appSecret: "secret with whitespace" }, "CONFIG_FIELD_INVALID"],
+    [{ ...validConfig(), workspaceEnabled: "no" }, "CONFIG_WORKSPACE_ENABLED_INVALID"],
+    [
+      { ...validConfig({ workspaceEnabled: false }) },
+      "CONFIG_WORKSPACE_UNEXPECTED",
+    ],
     [{ ...validConfig(), extra: "not-allowed" }, "CONFIG_UNKNOWN_FIELD"],
     [{ ...validConfig(), allowedOpenIds: [] }, "CONFIG_ALLOWED_IDS"],
     [{ ...validConfig(), allowedOpenIds: ["ou_owner", "ou_second"] }, "CONFIG_ALLOWED_IDS"],
@@ -113,14 +120,14 @@ test("validateConfig rejects unsafe or overlapping workspaces", () => {
       validConfig({ workspace: "/Users/alice/projects/LarkBridgeWorkspace" }),
       { ...OPTIONS, protectedPaths: ["/Users/alice/projects/lark_bridge_mac"] },
     ).workspace,
-    "/Users/alice/projects/LarkBridgeWorkspace",
+    "/Users/alice/projects/LarkBridgeWorkspace/lark_file",
   );
 });
 
 test("validateConfig parses the macOS fixture with a host-default home and rejects an explicit home", () => {
   assert.equal(
     validateConfig(validConfig()).workspace,
-    "/Users/alice/LarkBridgeWorkspace",
+    "/Users/alice/LarkBridgeWorkspace/lark_file",
   );
   assert.throws(
     () => validateConfig(validConfig({ workspace: HOME }), OPTIONS),
@@ -138,9 +145,38 @@ test("the test-only POSIX root injection does not change the production /tmp rej
     validateConfig(raw, {
       ...OPTIONS,
       posixForbiddenWorkspaceRoots: [],
-    }).workspace,
+    }).workingDirectory,
     "/tmp/lark-bridge-test-workspace",
   );
+});
+
+test("workspaceEnabled defaults to true and preserves the legacy configuration shape", () => {
+  const result = validateConfig(validConfig(), OPTIONS);
+  assert.equal(result.workspaceEnabled, true);
+  assert.equal(result.workingDirectory, "/Users/alice/LarkBridgeWorkspace");
+  assert.equal(result.workspace, "/Users/alice/LarkBridgeWorkspace/lark_file");
+});
+
+test("workspaceEnabled false derives a private managed directory without a workspace", () => {
+  const result = validateConfig(
+    {
+      appId: "cli_managed_workspace",
+      appSecret: "unit_secret_valid",
+      allowedOpenIds: ["ou_owner"],
+      workspaceEnabled: false,
+    },
+    OPTIONS,
+  );
+  assert.deepEqual(result, {
+    appId: "cli_managed_workspace",
+    appSecret: "unit_secret_valid",
+    allowedOpenIds: ["ou_owner"],
+    workspaceEnabled: false,
+    workingDirectory:
+      "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
+    workspace:
+      "/Users/alice/Library/Application Support/LarkBridgeMac/workspace/lark_file",
+  });
 });
 
 test("loadConfig reads a validated temp file and redacts malformed JSON", async (t) => {
@@ -163,7 +199,8 @@ test("loadConfig reads a validated temp file and redacts malformed JSON", async 
     posixForbiddenWorkspaceRoots: [],
   });
   assert.equal(loaded.appSecret, "unit_secret_valid");
-  assert.equal(loaded.workspace, path.normalize(workspace));
+  assert.equal(loaded.workingDirectory, path.normalize(workspace));
+  assert.equal(loaded.workspace, path.join(path.normalize(workspace), "lark_file"));
 
   const sentinel = "JSON_SENTINEL_MUST_NOT_APPEAR_987654";
   await fsp.writeFile(configPath, `{"appSecret":"${sentinel}"`, "utf8");
@@ -215,7 +252,11 @@ test("loadConfig rejects linked files and checks private permissions by default"
   const target = path.join(base, "config.json");
   await fsp.writeFile(target, JSON.stringify(validConfig()), { mode: 0o600 });
   const loaded = await loadConfig(target, OPTIONS);
-  assert.equal(loaded.workspace, validConfig().workspace);
+  assert.equal(loaded.workingDirectory, validConfig().workspace);
+  assert.equal(
+    loaded.workspace,
+    path.posix.join(validConfig().workspace, "lark_file"),
+  );
   await fsp.chmod(target, 0o644);
   await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_PERMISSIONS"));
   await fsp.chmod(target, 0o600);

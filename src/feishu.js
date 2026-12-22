@@ -8,10 +8,16 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_TRANSFER_TIMEOUT_MS = 120_000;
 const DEFAULT_STREAM_THROTTLE_MS = 200;
 const DEFAULT_STREAM_BATCH_CHARS = 400;
+const DEFAULT_LOADING_FRAME_INTERVAL_MS = 300;
+const DEFAULT_LOADING_FRAME_TIMEOUT_MS = 500;
+const DEFAULT_LOADING_ANIMATION_TIMEOUT_MS = 10 * 60 * 1000;
 const TEXT_CHUNK_CHARS = 3_500;
 const MAX_STREAM_CONTENT_BYTES = 24 * 1024;
 const MAX_STREAM_CARDS = 8;
 const STREAM_ELEMENT_ID = 'streaming_md';
+const LOADING_ELEMENT_ID = 'streaming_loading';
+const GENERATING_TEXT = '正在生成';
+const LOADING_FRAMES = Object.freeze(['◐', '◓', '◑', '◒']);
 
 const SILENT_LOGGER = Object.freeze({
   fatal() {},
@@ -152,6 +158,23 @@ function sanitizeText(value) {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
 }
 
+function hasVisibleText(value) {
+  for (const character of value) {
+    if (
+      !/[\s\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cs}\p{Co}\p{Cn}]/u.test(
+        character,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function loadingText(frameIndex = 0) {
+  return `${LOADING_FRAMES[frameIndex % LOADING_FRAMES.length]} ${GENERATING_TEXT}`;
+}
+
 function isHighSurrogate(code) {
   return code >= 0xd800 && code <= 0xdbff;
 }
@@ -215,6 +238,44 @@ function streamingCardJson(content = '') {
           element_id: STREAM_ELEMENT_ID,
         },
       ],
+    },
+  };
+}
+
+function streamingLoadingCardJson() {
+  return {
+    schema: '2.0',
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+      streaming_mode: true,
+      streaming_config: {
+        print_frequency_ms: { default: 70, android: 70, ios: 70, pc: 70 },
+        print_step: { default: 1, android: 1, ios: 1, pc: 1 },
+        print_strategy: 'fast',
+      },
+    },
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          element_id: LOADING_ELEMENT_ID,
+          content: loadingText(0),
+        },
+      ],
+    },
+  };
+}
+
+function settledEmptyCardJson() {
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      streaming_mode: false,
+    },
+    body: {
+      elements: [],
     },
   };
 }
@@ -348,6 +409,18 @@ export function createFeishu(config, dependencies = {}) {
   const streamBatchChars = positiveInteger(
     dependencies.streamBatchChars,
     DEFAULT_STREAM_BATCH_CHARS,
+  );
+  const loadingFrameIntervalMs = nonNegativeInteger(
+    dependencies.loadingFrameIntervalMs,
+    DEFAULT_LOADING_FRAME_INTERVAL_MS,
+  );
+  const loadingFrameTimeoutMs = positiveInteger(
+    dependencies.loadingFrameTimeoutMs,
+    Math.min(requestTimeoutMs, DEFAULT_LOADING_FRAME_TIMEOUT_MS),
+  );
+  const loadingAnimationTimeoutMs = positiveInteger(
+    dependencies.loadingAnimationTimeoutMs,
+    DEFAULT_LOADING_ANIMATION_TIMEOUT_MS,
   );
   const now = typeof dependencies.now === 'function' ? dependencies.now : () => Date.now();
   const makeUuid =
@@ -584,8 +657,14 @@ export function createFeishu(config, dependencies = {}) {
     let flushPromise = null;
     let degraded = false;
     let finishing = false;
+    let startPromise = null;
     let finishPromise = null;
+    let cancelPromise = null;
     let updateSeen = false;
+    let loadingAnimationControl = null;
+    let loadingAnimationTask = null;
+    let loadingExpiryTimer = null;
+    let loadingExpiryPromise = null;
     const cards = [];
     const waiters = [];
 
@@ -599,14 +678,23 @@ export function createFeishu(config, dependencies = {}) {
       }
     }
 
-    async function createStreamingCard() {
+    function enqueueCardOperation(card, operation) {
+      const result = card.operation.then(operation, operation);
+      card.operation = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result;
+    }
+
+    async function createCard(cardJson, content = '', loading = false) {
       const activeClient = await ensureClient();
       const createResponse = await withTimeout(
         () =>
           activeClient.cardkit.v1.card.create({
             data: {
               type: 'card_json',
-              data: JSON.stringify(streamingCardJson()),
+              data: JSON.stringify(cardJson),
             },
           }),
         requestTimeoutMs,
@@ -635,48 +723,208 @@ export function createFeishu(config, dependencies = {}) {
         throw new FeishuAdapterError('feishu_transport_error');
       }
 
-      return { cardId, sequence: 0, sentText: '', closed: false };
+      return {
+        cardId,
+        messageId: sendData.message_id,
+        sequence: 0,
+        sentText: content,
+        closed: false,
+        recalled: false,
+        state: loading ? 'loading' : 'content',
+        operation: Promise.resolve(),
+      };
+    }
+
+    async function createStreamingCard() {
+      return createCard(streamingCardJson(), '');
+    }
+
+    async function createLoadingCard() {
+      return createCard(streamingLoadingCardJson(), '', true);
+    }
+
+    async function replaceStreamingCard(card, content) {
+      await stopLoadingAnimation();
+      return enqueueCardOperation(card, async () => {
+        const activeClient = await ensureClient();
+        const sequence = card.sequence + 1;
+        const response = await withTimeout(
+          () =>
+            activeClient.cardkit.v1.card.update({
+              path: { card_id: card.cardId },
+              data: {
+                card: {
+                  type: 'card_json',
+                  data: JSON.stringify(streamingCardJson(content)),
+                },
+                uuid: `r_${card.cardId}_${sequence}`,
+                sequence,
+              },
+            }),
+          requestTimeoutMs,
+        );
+        assertApiResponse(response);
+        card.sequence = sequence;
+        card.sentText = content;
+        card.state = 'content';
+      });
+    }
+
+    async function updateLoadingFrame(card, frameIndex, timeoutMs) {
+      return enqueueCardOperation(card, async () => {
+        if (card.state !== 'loading' || card.recalled || card.closed) {
+          return false;
+        }
+        const activeClient = await ensureClient();
+        const sequence = card.sequence + 1;
+        // Reserve this sequence before awaiting so a timed-out request cannot
+        // arrive later with the same sequence as the first text replacement.
+        card.sequence = sequence;
+        const content = loadingText(frameIndex);
+        const response = await withTimeout(
+          () =>
+            activeClient.cardkit.v1.cardElement.content({
+              path: { card_id: card.cardId, element_id: LOADING_ELEMENT_ID },
+              data: {
+                uuid: `l_${card.cardId}_${sequence}`,
+                content,
+                sequence,
+              },
+            }),
+          timeoutMs,
+        );
+        assertApiResponse(response);
+        card.sentText = content;
+        return true;
+      });
     }
 
     async function updateStreamingCard(card, content) {
-      const activeClient = await ensureClient();
-      const sequence = card.sequence + 1;
-      const response = await withTimeout(
-        () =>
-          activeClient.cardkit.v1.cardElement.content({
-            path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
-            data: {
-              uuid: `c_${card.cardId}_${sequence}`,
-              content,
-              sequence,
-            },
-          }),
-        requestTimeoutMs,
-      );
-      assertApiResponse(response);
-      card.sequence = sequence;
-      card.sentText = content;
+      return enqueueCardOperation(card, async () => {
+        const activeClient = await ensureClient();
+        const sequence = card.sequence + 1;
+        const response = await withTimeout(
+          () =>
+            activeClient.cardkit.v1.cardElement.content({
+              path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
+              data: {
+                uuid: `c_${card.cardId}_${sequence}`,
+                content,
+                sequence,
+              },
+            }),
+          requestTimeoutMs,
+        );
+        assertApiResponse(response);
+        card.sequence = sequence;
+        card.sentText = content;
+      });
     }
 
     async function closeStreamingCard(card) {
       if (card.closed) return;
-      const activeClient = await ensureClient();
-      const sequence = card.sequence + 1;
-      const response = await withTimeout(
-        () =>
-          activeClient.cardkit.v1.card.settings({
-            path: { card_id: card.cardId },
-            data: {
-              settings: JSON.stringify({ config: { streaming_mode: false } }),
-              uuid: `s_${card.cardId}_${sequence}`,
-              sequence,
+      return enqueueCardOperation(card, async () => {
+        if (card.closed) return;
+        const activeClient = await ensureClient();
+        const sequence = card.sequence + 1;
+        const response = await withTimeout(
+          () =>
+            activeClient.cardkit.v1.card.settings({
+              path: { card_id: card.cardId },
+              data: {
+                settings: JSON.stringify({ config: { streaming_mode: false } }),
+                uuid: `s_${card.cardId}_${sequence}`,
+                sequence,
+              },
+            }),
+          requestTimeoutMs,
+        );
+        assertApiResponse(response);
+        card.sequence = sequence;
+        card.closed = true;
+      });
+    }
+
+    async function recallStreamingCard(card) {
+      if (card.recalled) return true;
+      return enqueueCardOperation(card, async () => {
+        if (card.recalled) return true;
+        const activeClient = await ensureClient();
+        if (typeof activeClient.im?.v1?.message?.delete !== 'function') {
+          return false;
+        }
+        const response = await withTimeout(
+          () =>
+            activeClient.im.v1.message.delete({
+              path: { message_id: card.messageId },
+            }),
+          requestTimeoutMs,
+        );
+        assertApiResponse(response);
+        card.recalled = true;
+        return true;
+      });
+    }
+
+    async function settleLoadingCard(card) {
+      return enqueueCardOperation(card, async () => {
+        const activeClient = await ensureClient();
+        const sequence = card.sequence + 1;
+        const response = await withTimeout(
+          () =>
+            activeClient.cardkit.v1.card.update({
+              path: { card_id: card.cardId },
+              data: {
+                card: {
+                  type: 'card_json',
+                  data: JSON.stringify(settledEmptyCardJson()),
+                },
+                uuid: `e_${card.cardId}_${sequence}`,
+                sequence,
+              },
             },
-          }),
-        requestTimeoutMs,
-      );
-      assertApiResponse(response);
-      card.sequence = sequence;
-      card.closed = true;
+          ),
+          requestTimeoutMs,
+        );
+        assertApiResponse(response);
+        card.sequence = sequence;
+        card.sentText = '';
+        card.state = 'settled';
+        card.closed = true;
+      });
+    }
+
+    async function cleanupStreamingCards({ recallAll = false } = {}) {
+      for (const card of cards) {
+        if (card.recalled) continue;
+        if (recallAll) {
+          try {
+            if (await recallStreamingCard(card)) continue;
+          } catch {
+            // Fall through to the normal cleanup path.
+          }
+        }
+        if (card.state === 'loading') {
+          try {
+            if (await recallStreamingCard(card)) continue;
+          } catch {
+            // Fall through to a non-loading card when recall is unavailable.
+          }
+          try {
+            await settleLoadingCard(card);
+            continue;
+          } catch {
+            // Best-effort final attempt to disable streaming mode below.
+          }
+        }
+        if (!card.closed) {
+          try {
+            await closeStreamingCard(card);
+          } catch {
+            // Cleanup must not mask the original failure or cancellation.
+          }
+        }
+      }
     }
 
     async function applyStreamingText(text) {
@@ -688,7 +936,9 @@ export function createFeishu(config, dependencies = {}) {
         if (!cards[index]) {
           cards[index] = await createStreamingCard();
         }
-        if (cards[index].sentText !== chunks[index]) {
+        if (cards[index].state === 'loading') {
+          await replaceStreamingCard(cards[index], chunks[index]);
+        } else if (cards[index].sentText !== chunks[index]) {
           await updateStreamingCard(cards[index], chunks[index]);
         }
       }
@@ -696,8 +946,172 @@ export function createFeishu(config, dependencies = {}) {
 
     async function closeAllCards() {
       for (const card of cards) {
+        if (card.recalled) continue;
         await closeStreamingCard(card);
       }
+    }
+
+    function haltLoadingAnimation() {
+      const control = loadingAnimationControl;
+      if (!control) return;
+      control.stopped = true;
+      if (control.timer !== null) {
+        clearTimeout(control.timer);
+        control.timer = null;
+      }
+      if (control.wake) {
+        const wake = control.wake;
+        control.wake = null;
+        wake();
+      }
+    }
+
+    async function stopLoadingAnimation() {
+      haltLoadingAnimation();
+      if (loadingExpiryTimer !== null) {
+        clearTimeout(loadingExpiryTimer);
+        loadingExpiryTimer = null;
+      }
+      const task = loadingAnimationTask;
+      if (task) await task;
+      const expiry = loadingExpiryPromise;
+      if (expiry) await expiry;
+    }
+
+    function startLoadingWatchdog(card) {
+      if (
+        loadingExpiryTimer !== null ||
+        loadingExpiryPromise ||
+        finishing ||
+        degraded ||
+        card.state !== 'loading'
+      ) {
+        return;
+      }
+      loadingExpiryTimer = setTimeout(() => {
+        loadingExpiryTimer = null;
+        if (
+          finishing ||
+          degraded ||
+          card.state !== 'loading' ||
+          card.recalled
+        ) {
+          return;
+        }
+        haltLoadingAnimation();
+        degraded = true;
+        const run = (async () => {
+          const task = loadingAnimationTask;
+          if (task) await task;
+          await cleanupStreamingCards();
+        })();
+        let tracked;
+        tracked = run.finally(() => {
+          if (loadingExpiryPromise === tracked) {
+            loadingExpiryPromise = null;
+          }
+        });
+        loadingExpiryPromise = tracked;
+      }, loadingAnimationTimeoutMs);
+    }
+
+    function startLoadingAnimation(card) {
+      if (
+        loadingFrameIntervalMs === 0 ||
+        finishing ||
+        degraded ||
+        card.state !== 'loading' ||
+        loadingAnimationControl
+      ) {
+        return;
+      }
+      const control = {
+        stopped: false,
+        timer: null,
+        wake: null,
+      };
+      loadingAnimationControl = control;
+      let frameIndex = 0;
+
+      const waitFor = (delay) =>
+        new Promise((resolve) => {
+          control.wake = resolve;
+          control.timer = setTimeout(() => {
+            control.timer = null;
+            control.wake = null;
+            resolve();
+          }, Math.max(1, delay));
+        });
+
+      let task;
+      task = (async () => {
+        while (
+          !control.stopped &&
+          !finishing &&
+          !degraded &&
+          card.state === 'loading'
+        ) {
+          await waitFor(loadingFrameIntervalMs);
+          if (
+            control.stopped ||
+            finishing ||
+            degraded ||
+            card.state !== 'loading'
+          ) {
+            break;
+          }
+          frameIndex = (frameIndex + 1) % LOADING_FRAMES.length;
+          try {
+            const updated = await updateLoadingFrame(
+              card,
+              frameIndex,
+              loadingFrameTimeoutMs,
+            );
+            if (!updated) break;
+          } catch {
+            control.stopped = true;
+            break;
+          }
+        }
+      })()
+        .catch(() => {})
+        .finally(() => {
+          if (control.timer !== null) {
+            clearTimeout(control.timer);
+            control.timer = null;
+          }
+          if (control.wake) {
+            const wake = control.wake;
+            control.wake = null;
+            wake();
+          }
+          if (loadingAnimationControl === control) {
+            loadingAnimationControl = null;
+          }
+          if (loadingAnimationTask === task) {
+            loadingAnimationTask = null;
+          }
+        });
+      loadingAnimationTask = task;
+    }
+
+    async function start() {
+      if (finishing) {
+        throw new FeishuAdapterError('feishu_stream_closed');
+      }
+      if (startPromise) return startPromise;
+      startPromise = (async () => {
+        if (degraded) return;
+        try {
+          const card = await createLoadingCard();
+          cards.push(card);
+          startLoadingAnimation(card);
+          startLoadingWatchdog(card);
+        } catch {
+          degraded = true;
+        }
+      })();
+      return startPromise;
     }
 
     function startFlush() {
@@ -760,10 +1174,22 @@ export function createFeishu(config, dependencies = {}) {
       }
       const clean = sanitizeText(fullText);
       updateSeen = true;
+      if (startPromise) await startPromise;
+      if (finishing) {
+        throw new FeishuAdapterError('feishu_stream_closed');
+      }
       if (degraded) return;
 
       if (clean.length < targetText.length && targetText.startsWith(clean)) {
         return;
+      }
+      const hasDisplayedContent = cards.some((card) => card.state === 'content');
+      if (!hasDisplayedContent && !hasVisibleText(clean)) {
+        targetText = clean;
+        return;
+      }
+      if (!hasDisplayedContent) {
+        void stopLoadingAnimation();
       }
       if (clean === targetText && targetVersion > 0) {
         if (appliedVersion >= targetVersion) return;
@@ -781,10 +1207,13 @@ export function createFeishu(config, dependencies = {}) {
     }
 
     async function finish(finalValue) {
+      if (cancelPromise) return cancelPromise;
       if (finishPromise) return finishPromise;
       finishing = true;
       const clean = sanitizeText(finalValue);
       finishPromise = (async () => {
+        await stopLoadingAnimation();
+        if (startPromise) await startPromise;
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
@@ -792,23 +1221,37 @@ export function createFeishu(config, dependencies = {}) {
         if (flushPromise) await flushPromise;
         resolveWaiters(true);
 
-        const hasStream = updateSeen && (targetVersion > 0 || cards.length > 0);
-        if (!degraded && hasStream) {
-          targetText = clean;
+        const finalText = hasVisibleText(clean)
+          ? clean
+          : hasVisibleText(targetText)
+            ? targetText
+            : '';
+        const hasStream =
+          cards.length > 0 || (updateSeen && targetVersion > 0);
+        let deliveredOnCard = false;
+        if (!degraded && hasStream && finalText !== '') {
+          targetText = finalText;
           targetVersion += 1;
           try {
-            await applyStreamingText(clean);
-            appliedText = clean;
+            await applyStreamingText(finalText);
+            appliedText = finalText;
             appliedVersion = targetVersion;
             lastFlushAt = now();
             await closeAllCards();
+            deliveredOnCard = cards.some(
+              (card) =>
+                card.state === 'content' &&
+                !card.recalled &&
+                card.sentText.length > 0,
+            );
           } catch {
             degraded = true;
           }
         }
 
-        if (degraded || cards.length === 0) {
-          if (clean.length > 0) await sendPlainText(chatId, clean);
+        if (!deliveredOnCard) {
+          await cleanupStreamingCards();
+          if (hasVisibleText(clean)) await sendPlainText(chatId, clean);
         }
       })();
 
@@ -819,7 +1262,29 @@ export function createFeishu(config, dependencies = {}) {
       }
     }
 
-    return { update, finish };
+    async function cancel({ recall = false } = {}) {
+      if (!cancelPromise) {
+        if (finishPromise) return finishPromise;
+        finishing = true;
+        cancelPromise = (async () => {
+          await stopLoadingAnimation();
+          if (startPromise) await startPromise;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (flushPromise) await flushPromise;
+          resolveWaiters(true);
+          await cleanupStreamingCards({ recallAll: recall === true });
+        })();
+      }
+      await cancelPromise;
+      if (recall === true) {
+        await cleanupStreamingCards({ recallAll: true });
+      }
+    }
+
+    return { start, update, finish, cancel };
   }
 
   async function start(onEvent, onMenu) {

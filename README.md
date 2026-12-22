@@ -8,11 +8,11 @@ LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业
 
 - **一人一应用一 Mac 一实例**：每位员工使用独立的企业自建应用，只绑定本人唯一 `open_id`。不要向他人共享 `appId` 或 `appSecret`，也不要在多台 Mac 上同时运行同一个应用。
 - **仅本人私聊**：打开与机器人的私聊后直接发送文字即可转给 Copilot，正常对话不需要命令，也不需要 `@` 机器人。群聊、机器人消息、未知发送者和未授权会话不进入任务队列，不下载资源，也不调用 Copilot。
-- **唯一悬浮菜单**：0.1.0 只有一颗“新建会话”悬浮菜单，只在单聊展示；采用推送事件 `application.bot.menu_v6`，`event_key` 为 `new_session`。点击后执行与 `/new` 相同的逻辑，`/new` 文字命令仍可使用；不规划多菜单或其他命令。
+- **悬浮菜单**：单聊可通过推送事件 `application.bot.menu_v6` 配置“新建会话”和“帮助”，对应 `event_key` 为 `new_session` 与 `help`。前者执行与 `/new` 相同的逻辑，后者返回发送消息、附件和自然语言回传文件的说明；需在飞书后台配置并发布对应菜单键。
 - **无入站端口**：飞书事件通过出站长连接接收，Mac 不开放公网或局域网监听端口。
 - **无无人值守 shell**：桥接程序不提供自动命令执行入口，不自动批准 Copilot 的 shell、命令、工作区外路径或整机权限请求。遇到权限请求时应阻塞或安全失败，由本人回到 Mac 处理。
 - **文件回传到本人私聊**：可以直接说“把刚才那个 PPT 发给我”，也可以用 `/send <相对路径>`。两种方式共用文件检查，不能指定其他收件人。
-- **不解析 Office/图片**：收到的图片、`xlsx`、`pptx` 等只是附件。桥接只提供专用工作区的目录列表和文本读写能力，不承诺解析、生成或编辑二进制 Office/图片文件。
+- **不解析 Office/图片**：收到的图片、`xlsx`、`pptx` 等只是附件。桥接只提供 `lark_file` 文件根内的目录列表和文本读写能力，不承诺解析、生成或编辑二进制 Office/图片文件。
 - **凭证隔离**：`appSecret` 只供桥接进程读取，不放入命令行参数、环境变量、plist、日志或 Copilot 提示。桥接不读取、复制或输出 Copilot 的登录凭据。
 
 ## 运行前提
@@ -23,7 +23,7 @@ LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业
 4. 已通过正式 GitHub Copilot CLI 完成本机持久登录。不要依赖临时 `COPILOT_GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_TOKEN` 环境变量。
 5. 已有一个已配置机器人、事件订阅、所需权限和可用范围的飞书企业自建应用，并已安全取得该应用的 `appId` 与 `appSecret`。
 6. 已在该应用下取得本人的 `open_id`，且 `allowedOpenIds` 中只填写这一个值。
-7. 已准备一个当前用户可读写、路径稳定、专用于该桥接的绝对工作区路径。建议使用 `~/LarkBridgeWorkspace`，但配置中必须写解析后的绝对路径。
+7. 可准备一个当前用户可读写、路径稳定、专用于该桥接的绝对工作目录，建议使用 `~/LarkBridgeWorkspace`；也可在首次安装时对“使用指定的 Copilot 工作区？[Y/n]”回答 `n`，或在新配置中写 `workspaceEnabled: false`。
 
 模型基线：桥接在每次新建和恢复 Copilot 会话时显式要求本地 CLI 目录已核准的 `claude-sonnet-5.5`、标准档 200k 输入预算和 `high` 推理强度，不依赖 CLI 全局模型设置。账号无权使用该模型时应明确失败，不能静默换模型；真机验证状态见 [PILOT](docs/PILOT.md)。
 
@@ -71,7 +71,7 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
 ./scripts/install-mac.sh
 ```
 
-首次安装且规范配置不存在时，脚本会交互式询问应用信息、工作区及 Copilot CLI 路径；CLI 位于标准位置时可留空自动探测。秘密值应由员工直接在终端中输入，不要粘贴到智能体聊天、工单、群聊或仓库文件。规范配置已经存在时，默认保留，不会重新追问配置。
+首次安装且规范配置不存在时，脚本会交互式询问应用信息，并询问“使用指定的 Copilot 工作区？[Y/n]”。回车或 `Y` 继续询问专用工作目录；`n` 不追问路径，改用 `~/Library/Application Support/LarkBridgeMac/workspace` 下的私有目录。之后才询问 Copilot CLI 路径，CLI 位于标准位置时可留空自动探测。秘密值应由员工直接在终端中输入，不要粘贴到智能体聊天、工单、群聊或仓库文件。规范配置已经存在时，默认保留，不会重新追问配置。
 
 如果 IT 已通过安全渠道下发本地配置文件，可使用预配模式：
 
@@ -98,6 +98,7 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
   "appId": "<app-id>",
   "appSecret": "<app-secret>",
   "allowedOpenIds": ["ou_<same-app-owner-open-id>"],
+  "workspaceEnabled": true,
   "workspace": "/Users/<user>/LarkBridgeWorkspace",
   "copilotPath": "/Users/<user>/.local/bin/copilot"
 }
@@ -105,7 +106,10 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
 
 约束：
 
-- `appId`、`appSecret`、`allowedOpenIds`、`workspace` 必填，不接受未知字段或占位值；
+- `appId`、`appSecret`、`allowedOpenIds` 必填，不接受未知字段或占位值；
+- `workspaceEnabled` 是可选布尔值，旧配置不填时等同 `true`；
+- 开启工作区时 `workspace` 必填，表示用户选定的 Copilot 工作目录；附件、回传和受限工具只使用其下的 `lark_file` 子目录；
+- `workspaceEnabled: false` 时不得填写 `workspace`，运行时使用 `~/Library/Application Support/LarkBridgeMac/workspace`，实际文件根为该目录下的 `lark_file`；
 - `copilotPath` 是可选的非秘密绝对路径，仅在 Copilot CLI 不在自动探测位置时需要；
 - `allowedOpenIds` v0.1 只允许一个本人 `open_id`；
 - `workspace` 必须是非受保护目录的绝对路径，不能是主目录本身、桥接安装/状态/日志目录、仓库 `.git` 或共享可写目录；
@@ -123,8 +127,10 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
 | 锁和临时运行数据 | `~/Library/Application Support/LarkBridgeMac/runtime` |
 | 脱敏运维日志 | `~/Library/Logs/LarkBridgeMac` |
 | LaunchAgent | `~/Library/LaunchAgents/com.larkbridge.mac.plist` |
-| 建议工作区 | `~/LarkBridgeWorkspace` |
-| 入站附件 | `<workspace>/inbox/msg-<随机>/<原文件名>` |
+| 建议指定工作目录 | `~/LarkBridgeWorkspace` |
+| 关闭 `workspaceEnabled` 时的默认工作目录 | `~/Library/Application Support/LarkBridgeMac/workspace` |
+| 交互文件根 | `<工作目录>/lark_file` |
+| 入站附件 | `<工作目录>/lark_file/inbox/msg-<随机>/<原文件名>` |
 
 LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.larkbridge.mac.plist`。安装器会加载并启动它；以后当前用户登录 macOS 的 Aqua 桌面会话时会自动启动。配置为异常退出后节流重启，正常停止不会被重新拉起，且不向 plist 写入 `appSecret`。[PILOT](docs/PILOT.md) 和自动化验收仍须验证真实登录、重启与单实例行为。
 
@@ -134,13 +140,15 @@ LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.
 
 打开本人飞书私聊，直接发送普通文本，桥接就会把任务交给专用工作区中的 Copilot，不需要 `@`，也不需要额外命令。设计目标是以一条可更新的消息或卡片呈现流式结果；流式创建、增量更新或最终更新失败时，应降级为完整最终答复。真实平台限频、重投和卡片行为必须通过试点验证。
 
-`/new` 仍可用，用于开启新的话题上下文，不删除工作区中的文件。在飞书 `7.22+` 单聊中，也可点击唯一悬浮菜单“新建会话”；其事件 `event_key` 为 `new_session`，桥接鉴权后执行同样的新会话逻辑。
+`/new` 仍可用，用于开启新的话题上下文，不删除 `lark_file` 或原工作目录中的文件。在飞书 `7.22+` 单聊中，可配置“新建会话”悬浮菜单，其事件 `event_key` 为 `new_session`。还可配置“帮助”菜单，`event_key` 为 `help`；它只返回帮助文本，不调用 Copilot。
 
 ### 入站附件
 
-可以单独发图片、`xlsx`、`pptx` 等普通文件，也可以把说明和附件一起发送。富文本消息（`post`）每条最多 5 个附件，每个附件独立保存到 `<workspace>/inbox/msg-<随机>/<原文件名>`。全部保存后，Bridge 将正文与附件路径合并为一轮 JSON 消息交给 Copilot，不转发原始飞书事件、下载密钥或账号标识。桥接不会访问消息中的 URL，也不解析 Office 文件内容。
+可以单独发图片、`xlsx`、`pptx` 等普通文件，也可以把说明和附件一起发送。富文本消息（`post`）每条最多 5 个附件，每个附件独立保存到 `<工作目录>/lark_file/inbox/msg-<随机>/<原文件名>`。全部保存后，Bridge 将正文与附件路径合并为一轮 JSON 消息交给 Copilot，不转发原始飞书事件、下载密钥或账号标识。桥接不会访问消息中的 URL，也不解析 Office 文件内容。
 
-下载成功后，私聊会直接收到“回传此文件请发送：”以及一条可复制的 `/send ...` 命令。不要自行猜测 `msg-` 后的随机字符，也不要只根据原文件名拼接路径；需要回传时直接复制该条实际命令。
+原有 `<workspace>/inbox` 或工作目录中的其他文件不会被迁移、覆盖或删除。新的交互文件统一进入 `lark_file`。
+
+只有附件、没有文字时，桥接回复“已收到文件”并保留该附件引用，后续消息可继续说“把刚才的文件发给我”等任务，不会立即调用 Copilot。带文字说明的附件继续按当轮任务处理。
 
 本轮统一限制为：**双向单个普通文件均不得超过 20 MiB**。入站超过 20 MiB、文件名越界、符号链接、断流或磁盘写入失败时，该消息应安全失败并清理本次临时产物，不调用 Copilot。
 
@@ -148,25 +156,24 @@ LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.
 
 直接说“如果有 PPT，发过来”即可。Copilot 根据上下文选择一个文件，调用 `send_file_to_chat` 回传到当前私聊。指代不清时应先询问。每轮最多发送一个文件，不需要二次确认。图文消息中的链接标签和代码块可供模型阅读，不单独授予回传权限。
 
-已知路径时，也可以单独发以下命令，不经过模型：
+已知相对路径时，也可以单独发以下命令，不经过模型：
 
 ```text
-/send <workspace 内相对路径>
+/send <lark_file 内相对路径>
 ```
 
-例如，下载成功回执给出：
+例如：
 
 ```text
-回传此文件请发送：
 /send inbox/msg-<本次实际随机后缀>/周报 1.xlsx
 ```
 
-尖括号仅用于说明，不得原样输入；实际操作必须复制回执消息中的真实随机子目录和文件名。
+尖括号仅用于说明，不得原样输入。附件下载后不会显示或发送工作区路径，也没有旧的“回传此文件请发送”固定回执；通常直接用自然语言说明要取回的文件即可。
 
 规则：
 
-- 路径相对于配置的 `workspace`，用 `/` 分隔目录，允许普通空格，不接受反斜杠；
-- `/send` 应使用下载成功回执中的实际相对路径；不要猜测随机子目录，也不要假定仅凭原文件名即可定位；
+- 路径相对于 `<工作目录>/lark_file`，用 `/` 分隔目录，允许普通空格，不接受反斜杠；
+- 不要猜测随机子目录，也不要假定仅凭原文件名即可定位；
 - 拒绝绝对路径、`~`、空路径、`..` 越界、目录、符号链接、硬链接、特殊文件和非普通文件；
 - 拒绝配置、状态、日志、安装目录、`.git`、密钥、证书和 `.env*` 等受保护内容；
 - 双向单文件上限均为 `20 MiB`；
@@ -205,7 +212,7 @@ LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.
 ./scripts/uninstall-mac.sh --purge
 ```
 
-默认卸载和 `--purge` 都绝不删除 `workspace`、`workspace/inbox` 或用户的普通文件，也不修改源仓库、全局 npm 或其他 LaunchAgent。
+默认卸载和 `--purge` 都绝不删除 `<工作目录>/lark_file`、旧 `<workspace>/inbox` 或用户的普通文件，也不修改源仓库、全局 npm 或其他 LaunchAgent。
 
 按 PRD 的统一安装入口，也支持以下兼容调用形式：
 

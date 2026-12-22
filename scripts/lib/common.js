@@ -76,6 +76,7 @@ export function createLayout(homeDir = os.homedir(), options = {}) {
     stateDir: pathImpl.join(directories.appSupportDir, "state"),
     runtimeDir: pathImpl.join(directories.appSupportDir, "runtime"),
     defaultWorkspace: pathImpl.join(directories.homeDir, "LarkBridgeWorkspace"),
+    managedWorkingDirectory: directories.managedWorkingDirectory,
     logsDir: directories.logsDir,
     stdoutLogPath: pathImpl.join(directories.logsDir, "stdout.log"),
     stderrLogPath: pathImpl.join(directories.logsDir, "stderr.log"),

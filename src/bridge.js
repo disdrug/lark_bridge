@@ -3,6 +3,12 @@ import path from 'node:path';
 
 import { createDedupeStore, createRuntimeStatusStore } from './bridge-state.js';
 import { classifyMenu, classifyMessage } from './bridge-events.js';
+import { MENU_HELP_TEXT } from './bridge-menu.js';
+import {
+  ATTACHMENT_RECEIVED_TEXT,
+  createAttachmentContext,
+  isWaitingForFileReply,
+} from './attachment-context.js';
 import { isSendPath } from './files.js';
 import { parseSendCommand, requestsDelivery } from './delivery.js';
 import { parseFeishuPost } from './feishu-post.js';
@@ -13,7 +19,7 @@ const DEFAULT_MAX_QUEUE_SIZE = 1_000;
 const DEFAULT_MAX_CONTENT_CHARS = 256 * 1024;
 
 const MESSAGES = Object.freeze({
-  resetDone: '会话已重置。',
+  resetDone: '已新开对话，上下文已清空',
   resetFailed: '会话重置失败，请稍后重试。',
   sendUsage: '用法：/send <工作区相对路径>',
   sendReadFailed: '无法回传该文件，请确认它是工作区内的普通相对路径文件。',
@@ -229,10 +235,12 @@ export async function createBridge(options) {
   await runtimeStatus.initialize();
 
   const queue = [];
+  const attachmentContext = createAttachmentContext();
   let accepting = true;
   let forceStopping = false;
   let workerRunning = false;
   let activeTask = false;
+  let activeQueueTask = null;
   let currentTaskFailure = null;
   let workerPromise = Promise.resolve();
   let stopPromise = null;
@@ -305,13 +313,82 @@ export async function createBridge(options) {
     }
   }
 
-  async function respondWithCopilot(task, text, attachments = [], caption = text) {
+  async function cancelReply(reply) {
+    if (!reply || typeof reply.cancel !== 'function') return;
+    try {
+      await reply.cancel({ recall: true });
+    } catch {
+      emit(logger, 'warn', 'reply_cancel_failed');
+    }
+  }
+
+  async function respondWithCopilot(
+    task,
+    text,
+    attachments = [],
+    caption = text,
+    round = null,
+    allowFileContinuation = true,
+  ) {
     const { chatId, messageType } = task;
     const prompt = JSON.stringify({ message_type: messageType, text, attachments });
-    const sendFile = requestsDelivery(caption)
-      ? (relativePath, isActive) => deliverFile(chatId, relativePath, isActive)
-      : undefined;
+    const controller = round ? new AbortController() : null;
+    if (
+      round &&
+      !attachmentContext.setRoundController(round.id, controller)
+    ) {
+      return 'cancelled';
+    }
+
+    let onAbort = null;
+    try {
+    let accumulated = '';
+    // 一次只允许一条卡片更新在途。积压的增量合并成下一份完整快照，
+    // 结束前等待在途更新，避免晚到的局部内容覆盖最终答复。
+    let sentLength = 0;
+    let pumpPromise = null;
+    let streamClosed = false;
+    let updateFailed = false;
+    let cancelPromise = null;
     let reply = null;
+
+    function isCancelled() {
+      return Boolean(
+        forceStopping ||
+          controller?.signal.aborted ||
+          (round &&
+            !attachmentContext.isRoundRunning(round.id, controller)),
+      );
+    }
+
+    function cancelExchange() {
+      streamClosed = true;
+      if (!reply || typeof reply.cancel !== 'function') {
+        return Promise.resolve();
+      }
+      if (!cancelPromise) {
+        cancelPromise = (async () => {
+          if (pumpPromise) await pumpPromise;
+          await cancelReply(reply);
+        })();
+      }
+      return cancelPromise;
+    }
+
+    const sendFile = requestsDelivery(caption)
+      ? (relativePath, isActive) => {
+          const run = () =>
+            deliverFile(
+              chatId,
+              relativePath,
+              () => !isCancelled() && isActive(),
+            );
+          return round
+            ? attachmentContext.runDelivery(round.id, relativePath, run)
+            : run();
+        }
+      : undefined;
+
     try {
       const candidate = feishu.createReply(chatId);
       if (
@@ -327,19 +404,29 @@ export async function createBridge(options) {
       emit(logger, 'warn', 'reply_create_failed');
     }
 
-    let accumulated = '';
-    // 一次只允许一条卡片更新在途。积压的增量合并成下一份完整快照，
-    // 结束前等待在途更新，避免晚到的局部内容覆盖最终答复。
-    let sentLength = 0;
-    let pumpPromise = null;
-    let streamClosed = false;
-    let updateFailed = false;
+    onAbort = () => {
+      void cancelExchange();
+    };
+    controller?.signal.addEventListener('abort', onAbort, { once: true });
+
+    if (reply && typeof reply.start === 'function') {
+      try {
+        await reply.start();
+      } catch {
+        emit(logger, 'warn', 'reply_start_failed');
+      }
+      if (isCancelled()) {
+        await cancelExchange();
+        return 'cancelled';
+      }
+    }
 
     function startPump() {
       if (
         pumpPromise ||
         !reply ||
         streamClosed ||
+        isCancelled() ||
         updateFailed ||
         accumulated.length <= sentLength
       ) {
@@ -350,6 +437,7 @@ export async function createBridge(options) {
         try {
           while (
             !streamClosed &&
+            !isCancelled() &&
             !updateFailed &&
             accumulated.length > sentLength
           ) {
@@ -373,7 +461,12 @@ export async function createBridge(options) {
     }
 
     const onDelta = (delta) => {
-      if (streamClosed || typeof delta !== 'string' || delta.length === 0) {
+      if (
+        streamClosed ||
+        isCancelled() ||
+        typeof delta !== 'string' ||
+        delta.length === 0
+      ) {
         return;
       }
       accumulated += delta;
@@ -389,7 +482,11 @@ export async function createBridge(options) {
 
     let finalText;
     try {
-      const result = await copilot.ask(prompt, onDelta, sendFile);
+      const result = controller
+        ? await copilot.ask(prompt, onDelta, sendFile, {
+            signal: controller.signal,
+          })
+        : await copilot.ask(prompt, onDelta, sendFile);
       if (typeof result === 'string' && result.length > 0) {
         finalText = result;
       } else if (accumulated.length > 0) {
@@ -397,10 +494,11 @@ export async function createBridge(options) {
       }
     } catch (error) {
       await closeStream();
-      emit(logger, 'warn', 'copilot_ask_failed');
-      if (forceStopping) {
-        return;
+      if (isCancelled()) {
+        await cancelExchange();
+        return 'cancelled';
       }
+      emit(logger, 'warn', 'copilot_ask_failed');
       const modelUnavailable =
         copilotErrorCode(error) === 'COPILOT_MODEL_UNAVAILABLE';
       markTaskFailure(
@@ -417,22 +515,51 @@ export async function createBridge(options) {
           }`
         : failureMessage;
       await finishReply(reply, chatId, failureText, 'error');
-      return;
+      if (round && !isCancelled()) {
+        attachmentContext.completeRound(round.id);
+      }
+      return 'done';
     }
 
     await closeStream();
-    if (forceStopping) {
-      return;
+    if (isCancelled()) {
+      await cancelExchange();
+      return 'cancelled';
     }
 
     if (!finalText) {
       emit(logger, 'warn', 'copilot_empty_response');
       markTaskFailure('copilot_empty');
       await finishReply(reply, chatId, MESSAGES.copilotEmpty, 'error');
-      return;
+      if (round && !isCancelled()) {
+        attachmentContext.completeRound(round.id);
+      }
+      return 'done';
     }
 
     await finishReply(reply, chatId, finalText, 'final');
+    if (round && allowFileContinuation && !isCancelled()) {
+      attachmentContext.setAwaitingFile(
+        round.chatId,
+        isWaitingForFileReply(finalText)
+          ? {
+              text: round.text,
+              caption: round.caption,
+              messageType: round.messageType,
+            }
+          : null,
+      );
+    }
+    if (round && !isCancelled()) {
+      attachmentContext.completeRound(round.id);
+    }
+    return 'done';
+    } finally {
+      controller?.signal.removeEventListener('abort', onAbort);
+      if (round) {
+        attachmentContext.releaseRoundController(round.id, controller);
+      }
+    }
   }
 
   async function resetCopilotSession() {
@@ -447,6 +574,7 @@ export async function createBridge(options) {
   }
 
   async function handleReset(target) {
+    attachmentContext.clearAll();
     const reset = await resetCopilotSession();
     const stage = target.kind === 'owner' ? 'menu_command' : 'command';
     const delivered = await sendTargetText(
@@ -459,6 +587,16 @@ export async function createBridge(options) {
         reset ? 'reset_reply_failed' : 'reset_failure_reply_failed',
       );
     }
+  }
+
+  async function handleMenuHelp() {
+    if (forceStopping) return;
+    const delivered = await sendTargetText(
+      ownerTarget(),
+      MENU_HELP_TEXT,
+      'menu_command',
+    );
+    if (!delivered) markTaskFailure('menu_reply_failed');
   }
 
   async function deliverFile(chatId, relativePath, isActive = () => true) {
@@ -490,6 +628,80 @@ export async function createBridge(options) {
       emit(logger, 'warn', 'outgoing_send_failed');
       markTaskFailure('send_transport_failed');
       return 'delivery_unknown';
+    }
+  }
+
+  function parsedTextContent(task) {
+    if (task?.kind !== 'text') return null;
+    try {
+      const parsed = parseJsonObject(task.content);
+      return typeof parsed.text === 'string' ? parsed.text : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isOrdinaryTextTask(task) {
+    const text = parsedTextContent(task);
+    if (text === null) return false;
+    return text.trim() !== '/new' && parseSendCommand(text) === null;
+  }
+
+  function isPromptlessAttachment(task) {
+    if (task?.kind !== 'attachment') return false;
+    try {
+      const parsed = parseJsonObject(task.content);
+      let text;
+      let resources;
+      if (task.messageType === 'post') {
+        ({ text, resources } = parseFeishuPost(parsed));
+      } else {
+        if (parsed.is_folder) return false;
+        text = '';
+        const image = task.messageType === 'image';
+        resources = [{
+          key: image ? parsed.image_key : parsed.file_key,
+        }];
+      }
+      return (
+        text.trim().length === 0 &&
+        resources.length > 0 &&
+        resources.length <= MAX_ATTACHMENTS &&
+        resources.every(({ key }) => isSafeResourceKey(key))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function hasQueuedAttachmentForRound(chatId, roundId) {
+    return queue.some(
+      (queued) =>
+        queued.kind === 'attachment' &&
+        queued.chatId === chatId &&
+        queued.joinRoundId === roundId,
+    );
+  }
+
+  async function retryInterruptedRound(chatId) {
+    const available = attachmentContext.claimRetry(chatId);
+    if (!available) return;
+    const round = attachmentContext.startRetry(available.id);
+    if (!round) {
+      attachmentContext.releaseRetry(available.id);
+      return;
+    }
+    try {
+      await respondWithCopilot(
+        { chatId: round.chatId, messageType: round.messageType },
+        round.text,
+        round.attachments,
+        round.caption,
+        round,
+      );
+    } catch {
+      attachmentContext.dropRound(round.id);
+      throw fixedError('round_retry_failed');
     }
   }
 
@@ -525,7 +737,18 @@ export async function createBridge(options) {
       return;
     }
 
-    await respondWithCopilot(task, parsed.text);
+    const round = attachmentContext.beginRound(task.chatId, {
+      text: parsed.text,
+      caption: parsed.text,
+      messageType: 'text',
+    });
+    await respondWithCopilot(
+      task,
+      parsed.text,
+      round.attachments,
+      parsed.text,
+      round,
+    );
   }
 
   async function handleAttachments(task) {
@@ -564,12 +787,78 @@ export async function createBridge(options) {
     for (const resource of resources) {
       if (forceStopping) return;
       const attachment = await receiveResource(task, resource);
-      if (!attachment) return;
+      if (!attachment) {
+        if (task.joinRoundId) {
+          attachmentContext.dropRound(task.joinRoundId);
+        }
+        return;
+      }
       attachments.push(attachment);
     }
-    if (!forceStopping) {
-      await respondWithCopilot(task, text, attachments, caption);
+    if (forceStopping) return;
+
+    if (!text.trim()) {
+      if (task.joinRoundId) {
+        attachmentContext.attachToRound(task.joinRoundId, attachments);
+        if (!hasQueuedAttachmentForRound(task.chatId, task.joinRoundId)) {
+          await retryInterruptedRound(task.chatId);
+        }
+      } else {
+        attachmentContext.addPending(task.chatId, attachments);
+        const waitingContinuation =
+          task.awaitsContinuation &&
+          attachmentContext.hasAwaitingFile(task.chatId);
+        const queuedContinuation = waitingContinuation
+          ? queue.some(
+              (queued) =>
+                queued.kind === 'attachment' &&
+                queued.chatId === task.chatId &&
+                queued.awaitsContinuation,
+            )
+          : false;
+        if (waitingContinuation && !queuedContinuation) {
+          const continuation =
+            attachmentContext.claimAwaitingFile(task.chatId);
+          if (continuation) {
+            const round = attachmentContext.beginRound(task.chatId, {
+              text: continuation.text,
+              caption: continuation.caption,
+              messageType: continuation.messageType,
+            });
+            await respondWithCopilot(
+              task,
+              round.text,
+              round.attachments,
+              round.caption,
+              round,
+              false,
+            );
+            return;
+          }
+        }
+        if (
+          !waitingContinuation &&
+          !task.joinsPendingText
+        ) {
+          await sendPlainText(task.chatId, ATTACHMENT_RECEIVED_TEXT, 'message');
+        }
+      }
+      return;
     }
+
+    const round = attachmentContext.beginRound(task.chatId, {
+      text,
+      caption,
+      messageType: task.messageType,
+      attachments,
+    });
+    await respondWithCopilot(
+      task,
+      text,
+      round.attachments,
+      caption,
+      round,
+    );
   }
 
   async function receiveResource(task, { type, key, name }) {
@@ -606,13 +895,8 @@ export async function createBridge(options) {
     let relativePath;
     try {
       relativePath = await inboxRelativePath(workspace, localPath);
-      await sendPlainText(
-        task.chatId,
-        `回传此文件请发送：\n/send ${relativePath}`,
-        'receipt',
-      );
     } catch {
-      emit(logger, 'warn', 'incoming_receipt_rejected');
+      emit(logger, 'warn', 'incoming_relative_path_rejected');
     }
 
     return {
@@ -632,13 +916,24 @@ export async function createBridge(options) {
     if (forceStopping) return;
     if (!persisted) {
       markTaskFailure('state_persist_failed');
+      const isMenuTask =
+        task.kind === 'menu_reset' || task.kind === 'menu_help';
       await sendTargetText(
-        task.kind === 'menu_reset'
-          ? ownerTarget()
-          : messageTarget(task.chatId),
+        isMenuTask ? ownerTarget() : messageTarget(task.chatId),
         MESSAGES.statePersistFailed,
         'state',
       );
+      return;
+    }
+    if (
+      task.deferForAttachment &&
+      queue.some(
+        (queued) =>
+          queued.kind === 'attachment' && queued.chatId === task.chatId,
+      )
+    ) {
+      task.deferForAttachment = false;
+      queue.push(task);
       return;
     }
     switch (task.kind) {
@@ -650,6 +945,9 @@ export async function createBridge(options) {
         break;
       case 'menu_reset':
         await handleReset(ownerTarget());
+        break;
+      case 'menu_help':
+        await handleMenuHelp();
         break;
       case 'reject':
         markTaskFailure(
@@ -681,7 +979,19 @@ export async function createBridge(options) {
     workerPromise = (async () => {
       while (!forceStopping && queue.length > 0) {
         const task = queue.shift();
+        if (
+          task.deferForAttachment &&
+          queue.some(
+            (queued) =>
+              queued.kind === 'attachment' && queued.chatId === task.chatId,
+          )
+        ) {
+          task.deferForAttachment = false;
+          queue.push(task);
+          continue;
+        }
         activeTask = true;
+        activeQueueTask = task;
         currentTaskFailure = null;
         try {
           await processTask(task);
@@ -690,6 +1000,7 @@ export async function createBridge(options) {
           markTaskFailure('task_processing_failed');
         } finally {
           activeTask = false;
+          activeQueueTask = null;
           const failureCategory = currentTaskFailure;
           currentTaskFailure = null;
           void runtimeStatus.recordTaskResult(
@@ -742,7 +1053,48 @@ export async function createBridge(options) {
         emit(logger, 'info', ignoredEvent, { reason: 'duplicate' });
         return;
       }
-      queue.push({ ...result.task, persisted });
+      const task = { ...result.task, persisted };
+      if (
+        task.kind === 'attachment' &&
+        isPromptlessAttachment(task)
+      ) {
+        const roundId = attachmentContext.interruptRound(task.chatId);
+        if (roundId) {
+          task.joinRoundId = roundId;
+          task.joinsPendingText = true;
+        } else {
+          let queuedText = null;
+          for (const queued of queue) {
+            if (
+              queued.kind === 'text' &&
+              queued.chatId === task.chatId &&
+              isOrdinaryTextTask(queued)
+            ) {
+              queuedText = queued;
+            }
+          }
+          if (queuedText) {
+            queuedText.deferForAttachment = true;
+            task.joinsPendingText = true;
+          }
+          if (
+            activeQueueTask &&
+            activeQueueTask.kind === 'text' &&
+            activeQueueTask.chatId === task.chatId &&
+            isOrdinaryTextTask(activeQueueTask)
+          ) {
+            activeQueueTask.deferForAttachment = true;
+            task.joinsPendingText = true;
+          }
+          if (
+            !task.joinsPendingText &&
+            attachmentContext.hasAwaitingFile(task.chatId)
+          ) {
+            task.awaitsContinuation = true;
+          }
+        }
+      }
+      queue.push(task);
       emit(logger, 'info', 'event_queued', { queueLength: queue.length });
       void runtimeStatus.setPending(pendingCount());
       kickWorker();
@@ -776,6 +1128,7 @@ export async function createBridge(options) {
     accepting = false;
     if (!drain) {
       forceStopping = true;
+      attachmentContext.abortAll();
       queue.length = 0;
       void runtimeStatus.setPending(pendingCount());
     }

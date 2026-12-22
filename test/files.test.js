@@ -358,6 +358,78 @@ test('saveIncoming sanitizes unsafe names and never overwrites duplicate names',
   assert.equal(await readFile(second, 'utf8'), 'second');
 });
 
+test('saveIncoming under lark_file keeps legacy inbox and original files untouched', async (t) => {
+  const { workspace } = await createWorkspace(t);
+  const fileRoot = path.join(workspace, 'lark_file');
+  const legacyFile = path.join(workspace, 'inbox', 'msg-legacy', 'legacy.xlsx');
+  const originalFile = path.join(workspace, 'original.txt');
+  const existingUpload = path.join(
+    fileRoot,
+    'inbox',
+    'msg-existing',
+    'report.xlsx',
+  );
+  await mkdir(path.dirname(legacyFile), { recursive: true });
+  await mkdir(path.dirname(existingUpload), { recursive: true });
+  await writeFile(legacyFile, 'legacy bytes');
+  await writeFile(originalFile, 'original bytes');
+  await writeFile(existingUpload, 'existing upload bytes');
+
+  const first = await saveIncoming(
+    fileRoot,
+    'report.xlsx',
+    streamOf('first upload'),
+  );
+  const second = await saveIncoming(
+    fileRoot,
+    'report.xlsx',
+    streamOf('second upload'),
+  );
+
+  assert.notEqual(first, second);
+  assert.notEqual(first, existingUpload);
+  assert.notEqual(second, existingUpload);
+  for (const saved of [first, second]) {
+    assert.equal(path.dirname(path.dirname(saved)), path.join(fileRoot, 'inbox'));
+    assert.equal(path.basename(path.dirname(saved)).startsWith('msg-'), true);
+    assert.equal(path.basename(saved), 'report.xlsx');
+  }
+  assert.equal(await readFile(first, 'utf8'), 'first upload');
+  assert.equal(await readFile(second, 'utf8'), 'second upload');
+  assert.equal(await readFile(existingUpload, 'utf8'), 'existing upload bytes');
+  assert.equal(await readFile(legacyFile, 'utf8'), 'legacy bytes');
+  assert.equal(await readFile(originalFile, 'utf8'), 'original bytes');
+});
+
+test('file tools reject a symlink lark_file root without touching its target', async (t) => {
+  const { base, workspace } = await createWorkspace(t);
+  const outside = path.join(base, 'outside');
+  const symlinkRoot = path.join(workspace, 'lark_file');
+  await mkdir(outside);
+  await writeFile(path.join(outside, 'outside.txt'), 'outside sentinel');
+  if (!(await maybeSymlink(t, outside, symlinkRoot, 'dir'))) {
+    return;
+  }
+
+  await assert.rejects(
+    resolveWorkspacePath(symlinkRoot, '.', { allowDirectory: true }),
+    /Invalid workspace/u,
+  );
+  await assert.rejects(
+    saveIncoming(symlinkRoot, 'blocked.txt', streamOf('blocked')),
+    /Invalid workspace/u,
+  );
+  await assert.rejects(
+    readOutgoing(symlinkRoot, 'outside.txt'),
+    /Invalid workspace/u,
+  );
+  assert.deepEqual(await readdir(outside), ['outside.txt']);
+  assert.equal(
+    await readFile(path.join(outside, 'outside.txt'), 'utf8'),
+    'outside sentinel',
+  );
+});
+
 test('saveIncoming allows sensitive-looking names inside inbox while outgoing rejects them', async (t) => {
   const { workspace, canonicalWorkspace } = await createWorkspace(t);
   const saved = await saveIncoming(

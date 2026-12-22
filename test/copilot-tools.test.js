@@ -6,6 +6,7 @@ import {
   readFile,
   readdir,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -39,6 +40,19 @@ function createTools(workspace, limits = {}) {
     limits,
   });
   return Object.fromEntries(definitions.map((tool) => [tool.name, tool]));
+}
+
+async function maybeSymlink(t, target, linkPath, type) {
+  try {
+    await symlink(target, linkPath, type);
+    return true;
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOSYS'].includes(error?.code)) {
+      t.skip(`Symbolic links unavailable: ${error.code}`);
+      return false;
+    }
+    throw error;
+  }
 }
 
 test('exposes exactly three minimal workspace tools', async (t) => {
@@ -161,6 +175,84 @@ test('workspace_write_text creates and replaces ordinary text files atomically',
     'second text',
   );
   assert.deepEqual(await readdir(path.join(workspace, 'notes')), ['new.txt']);
+});
+
+test('restricted file tools stay under lark_file and leave parent files untouched', async (t) => {
+  const { workspace } = await createWorkspaceFixture(t);
+  const fileRoot = path.join(workspace, 'lark_file');
+  const legacyInbox = path.join(workspace, 'inbox');
+  const originalFile = path.join(workspace, 'original.txt');
+  await mkdir(path.join(fileRoot, 'notes'), { recursive: true });
+  await mkdir(legacyInbox);
+  await writeFile(path.join(legacyInbox, 'legacy.txt'), 'legacy bytes');
+  await writeFile(originalFile, 'original user bytes');
+  const tools = createTools(fileRoot);
+
+  const written = await tools.workspace_write_text.handler({
+    relativePath: 'notes/result.txt',
+    content: 'inside lark_file',
+  });
+  assert.deepEqual(written, { path: 'notes/result.txt', bytes: 16 });
+  assert.equal(
+    await readFile(path.join(fileRoot, 'notes', 'result.txt'), 'utf8'),
+    'inside lark_file',
+  );
+  assert.deepEqual(
+    (await tools.workspace_list.handler()).entries.map((entry) => entry.path),
+    ['notes'],
+  );
+
+  await assert.rejects(
+    tools.workspace_read_text.handler({ relativePath: '../original.txt' }),
+    (error) => error.code === 'PATH_REJECTED',
+  );
+  await assert.rejects(
+    tools.workspace_write_text.handler({
+      relativePath: '../original.txt',
+      content: 'must not replace',
+    }),
+    (error) =>
+      error.code === 'PATH_NOT_WRITABLE' ||
+      error.code === 'PATH_REJECTED',
+  );
+  assert.equal(await readFile(originalFile, 'utf8'), 'original user bytes');
+  assert.equal(
+    await readFile(path.join(legacyInbox, 'legacy.txt'), 'utf8'),
+    'legacy bytes',
+  );
+});
+
+test('restricted file tools reject a symlink lark_file root', async (t) => {
+  const { base, workspace } = await createWorkspaceFixture(t);
+  const outside = path.join(base, 'outside');
+  const fileRoot = path.join(workspace, 'lark_file');
+  await mkdir(outside);
+  await writeFile(path.join(outside, 'outside.txt'), 'outside sentinel');
+  if (!(await maybeSymlink(t, outside, fileRoot, 'dir'))) {
+    return;
+  }
+  const tools = createTools(fileRoot);
+
+  await assert.rejects(
+    tools.workspace_list.handler(),
+    (error) => error.code === 'PATH_REJECTED',
+  );
+  await assert.rejects(
+    tools.workspace_read_text.handler({ relativePath: 'outside.txt' }),
+    (error) => error.code === 'PATH_REJECTED',
+  );
+  await assert.rejects(
+    tools.workspace_write_text.handler({
+      relativePath: 'blocked.txt',
+      content: 'blocked',
+    }),
+    (error) => error.code === 'PATH_REJECTED',
+  );
+  assert.deepEqual(await readdir(outside), ['outside.txt']);
+  assert.equal(
+    await readFile(path.join(outside, 'outside.txt'), 'utf8'),
+    'outside sentinel',
+  );
 });
 
 test('workspace text tools reject hard-linked files without changing the outside target', async (t) => {

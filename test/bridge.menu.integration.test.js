@@ -138,7 +138,7 @@ test('B SDK menu event shape integrates with bridge reset and matches /new feedb
     assert.equal(calls.requests[0].data.receive_id, OWNER_OPEN_ID);
     assert.equal(
       calls.requests[0].data.content,
-      JSON.stringify({ text: '会话已重置。' }),
+      JSON.stringify({ text: '已新开对话，上下文已清空' }),
     );
 
     calls.events['application.bot.menu_v6'](ownerEvent);

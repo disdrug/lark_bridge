@@ -78,6 +78,8 @@ function createFeishuStub(handlers = {}) {
           chatId,
           updates: [],
           finishes: [],
+          starts: 0,
+          cancels: 0,
           replyId: ++replyNumber,
         };
         calls.replies.push(record);
@@ -87,6 +89,12 @@ function createFeishuStub(handlers = {}) {
         }
 
         return {
+          async start() {
+            record.starts += 1;
+            if (handlers.start) {
+              await handlers.start({ chatId, record, calls });
+            }
+          },
           async update(text) {
             record.updates.push(text);
             if (handlers.update) {
@@ -107,6 +115,12 @@ function createFeishuStub(handlers = {}) {
                 record,
                 calls,
               });
+            }
+          },
+          async cancel() {
+            record.cancels += 1;
+            if (handlers.cancel) {
+              await handlers.cancel({ chatId, record, calls });
             }
           },
         };
@@ -541,6 +555,45 @@ test('streams monotonic accumulated text and finishes once with the canonical an
   await harness.bridge.stop();
 });
 
+test('starts the streaming loading card before asking Copilot', async (t) => {
+  const order = [];
+  const harness = await createHarness(t, {
+    feishuHandlers: {
+      start() {
+        order.push('reply-start');
+      },
+      async finish({ text }) {
+        order.push(`reply-finish:${text}`);
+      },
+    },
+    copilotHandlers: {
+      async ask({ onDelta }) {
+        order.push('copilot-ask');
+        onDelta('答');
+        return '答';
+      },
+    },
+  });
+
+  harness.bridge.onEvent(
+    rawEvent({
+      messageId: 'om_loading_start',
+      content: JSON.stringify({ text: 'answer' }),
+    }),
+  );
+  await harness.bridge.flush();
+
+  const reply = harness.calls.feishu.replies[0];
+  assert.equal(reply.starts, 1);
+  assert.equal(reply.cancels, 0);
+  assert.deepEqual(reply.finishes, ['答']);
+  assert.ok(order.indexOf('reply-start') < order.indexOf('copilot-ask'));
+  assert.equal(order.at(-1), 'reply-finish:答');
+  assert.deepEqual(harness.calls.feishu.texts, []);
+
+  await harness.bridge.stop();
+});
+
 test('falls back to ordinary final text when reply creation, update, or finish fails', async (t) => {
   await t.test('reply creation failure uses sendText', async (st) => {
     const canary = 'CANARY_CREATE_REPLY_ERROR';
@@ -747,7 +800,7 @@ test('copilot failure after partial output and empty output produce sanitized te
   });
 });
 
-test('downloads image and office files and gives Copilot paths without Feishu identifiers', async (t) => {
+test('acknowledges image and office files once, then attaches accumulated references to the next turn', async (t) => {
   const workspace = await createTempDirectory(t);
   const operations = [];
   const prompts = [];
@@ -759,9 +812,6 @@ test('downloads image and office files and gives Copilot paths without Feishu id
       download({ messageId, key, type }) {
         operations.push(`download:${messageId}:${key}:${type}`);
         return Readable.from([Buffer.from(`content-for-${messageId}`)]);
-      },
-      sendText({ text }) {
-        operations.push(`receipt:${text}`);
       },
     },
     filesHandlers: {
@@ -809,6 +859,13 @@ test('downloads image and office files and gives Copilot paths without Feishu id
     }),
   );
   await harness.bridge.flush();
+  harness.bridge.onEvent(
+    rawEvent({
+      messageId: 'om_followup',
+      content: JSON.stringify({ text: '一起看看' }),
+    }),
+  );
+  await harness.bridge.flush();
 
   const imagePath = path.join(
     workspace,
@@ -819,45 +876,39 @@ test('downloads image and office files and gives Copilot paths without Feishu id
   const xlsxPath = path.join(workspace, 'inbox', 'msg-file', excelName);
   const imageBytes = Buffer.byteLength('content-for-om_image');
   const xlsxBytes = Buffer.byteLength('content-for-om_xlsx');
-  const imageReceipt =
-    '回传此文件请发送：\n/send inbox/msg-image/image';
-  const xlsxReceipt =
-    `回传此文件请发送：\n/send inbox/msg-file/${excelName}`;
   assert.deepEqual(operations, [
     'download:om_image:img_v3_canary:image',
     `save:image:${imageBytes}`,
-    `receipt:${imageReceipt}`,
-    'ask',
     'download:om_xlsx:file_v3_canary:file',
     `save:${excelName}:${xlsxBytes}`,
-    `receipt:${xlsxReceipt}`,
     'ask',
   ]);
   assert.deepEqual(prompts, [
     {
-      message_type: 'image', text: '',
-      attachments: [{ type: 'image', name: 'image', local_path: imagePath, relative_path: 'inbox/msg-image/image' }],
-    },
-    {
-      message_type: 'file', text: '',
-      attachments: [{ type: 'file', name: excelName, local_path: xlsxPath, relative_path: `inbox/msg-file/${excelName}` }],
+      message_type: 'text',
+      text: '一起看看',
+      attachments: [
+        { type: 'image', name: 'image', local_path: imagePath, relative_path: 'inbox/msg-image/image' },
+        { type: 'file', name: excelName, local_path: xlsxPath, relative_path: `inbox/msg-file/${excelName}` },
+      ],
     },
   ]);
   assert.deepEqual(harness.calls.feishu.texts, [
-    { chatId: 'oc_chat_1', text: imageReceipt },
-    { chatId: 'oc_chat_1', text: xlsxReceipt },
+    { chatId: 'oc_chat_1', text: '已收到文件' },
+    { chatId: 'oc_chat_1', text: '已收到文件' },
   ]);
   assertNoCanary(prompts, ['om_image', 'om_xlsx', 'img_v3_canary', 'file_v3_canary']);
-  for (const receipt of harness.calls.feishu.texts) {
-    const match = /^回传此文件请发送：\n\/send (.+)$/u.exec(receipt.text);
-    assert.ok(match);
-    const receiptPath = match[1];
-    assert.equal(path.posix.isAbsolute(receiptPath), false);
-    assert.equal(receiptPath.includes(workspace), false);
-    assert.equal(
-      /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(receiptPath),
-      false,
-    );
+  for (const message of prompts) {
+    for (const attachment of message.attachments) {
+      assert.equal(path.posix.isAbsolute(attachment.relative_path), false);
+      assert.equal(attachment.relative_path.includes(workspace), false);
+      assert.equal(
+        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(
+          attachment.relative_path,
+        ),
+        false,
+      );
+    }
   }
   assertNoCanary(
     {
@@ -875,92 +926,50 @@ test('downloads image and office files and gives Copilot paths without Feishu id
   await harness.bridge.stop();
 });
 
-test('receipt failures or unsafe receipt paths never block the Copilot prompt', async (t) => {
-  await t.test('sendText failure is isolated from model delivery', async (st) => {
-    const canary = 'CANARY_RECEIPT_DELIVERY';
-    const harness = await createHarness(st, {
-      feishuHandlers: {
-        async sendText({ text }) {
-          if (text.startsWith('回传此文件请发送：\n/send ')) {
-            throw new Error(canary);
-          }
-        },
+test('unsafe relative paths are omitted while the attachment and Copilot turn still run', async (t) => {
+  const unsafeName = 'report\u2028injected.xlsx';
+  const harness = await createHarness(t, {
+    copilotHandlers: {
+      async ask({ message }) {
+        assert.ok(message.attachments[0].local_path.endsWith(unsafeName));
+        assert.equal(message.attachments[0].relative_path, undefined);
+        return '模型正常完成';
       },
-      copilotHandlers: {
-        async ask({ message }) {
-          assert.equal(message.message_type, 'file');
-          assert.ok(path.isAbsolute(message.attachments[0].local_path));
-          return '模型仍正常完成';
-        },
-      },
-    });
-
-    harness.bridge.onEvent(
-      rawEvent({
-        messageId: 'om_receipt_failure',
-        messageType: 'file',
-        content: JSON.stringify({
-          file_key: 'file_v3_receipt_failure',
-          file_name: 'report.xlsx',
-        }),
-      }),
-    );
-    await harness.bridge.flush();
-
-    assert.equal(harness.calls.copilot.prompts.length, 1);
-    assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
-      '模型仍正常完成',
-    ]);
-    assert.ok(
-      harness.logs.some(
-        (entry) =>
-          entry.event === 'text_delivery_failed' &&
-          entry.stage === 'receipt',
-      ),
-    );
-    assertNoCanary(
-      { logs: harness.logs, texts: harness.calls.feishu.texts },
-      [canary],
-    );
-    await harness.bridge.stop();
+    },
   });
 
-  await t.test('line-break characters suppress only the receipt', async (st) => {
-    const unsafeName = 'report\u2028injected.xlsx';
-    const harness = await createHarness(st, {
-      copilotHandlers: {
-        async ask({ message }) {
-          assert.ok(message.attachments[0].local_path.endsWith(unsafeName));
-          assert.equal(message.attachments[0].relative_path, undefined);
-          return '模型忽略回执异常并完成';
-        },
-      },
-    });
-
-    harness.bridge.onEvent(
-      rawEvent({
-        messageId: 'om_receipt_unsafe_name',
-        messageType: 'file',
-        content: JSON.stringify({
-          file_key: 'file_v3_receipt_unsafe',
-          file_name: unsafeName,
-        }),
+  harness.bridge.onEvent(
+    rawEvent({
+      messageId: 'om_unsafe_relative_path',
+      messageType: 'file',
+      content: JSON.stringify({
+        file_key: 'file_v3_unsafe_relative',
+        file_name: unsafeName,
       }),
-    );
-    await harness.bridge.flush();
+    }),
+  );
+  await harness.bridge.flush();
+  harness.bridge.onEvent(
+    rawEvent({
+      messageId: 'om_unsafe_relative_followup',
+      content: JSON.stringify({ text: '继续处理' }),
+    }),
+  );
+  await harness.bridge.flush();
 
-    assert.deepEqual(harness.calls.feishu.texts, []);
-    assert.equal(harness.calls.copilot.prompts.length, 1);
-    assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
-      '模型忽略回执异常并完成',
-    ]);
-    assert.ok(
-      harness.logs.some(
-        (entry) => entry.event === 'incoming_receipt_rejected',
-      ),
-    );
-    await harness.bridge.stop();
-  });
+  assert.deepEqual(harness.calls.feishu.texts, [
+    { chatId: 'oc_chat_1', text: '已收到文件' },
+  ]);
+  assert.equal(harness.calls.copilot.prompts.length, 1);
+  assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
+    '模型正常完成',
+  ]);
+  assert.ok(
+    harness.logs.some(
+      (entry) => entry.event === 'incoming_relative_path_rejected',
+    ),
+  );
+  await harness.bridge.stop();
 });
 
 test('localized posts preserve captions; file names and formatted commands never grant delivery', async (t) => {
@@ -987,9 +996,12 @@ test('localized posts preserve captions; file names and formatted commands never
     }));
   }
   await h.bridge.flush();
-  assert.deepEqual(turns.map((turn) => turn.message.text), ['说明', '说明', '/send private.txt', '']);
+  assert.deepEqual(turns.map((turn) => turn.message.text), ['说明', '说明', '/send private.txt']);
   assert.ok(turns.every((turn) => turn.sendFile === undefined));
   assert.equal(h.calls.feishu.downloads.length, 3);
+  assert.deepEqual(h.calls.feishu.texts, [
+    { chatId: 'oc_chat_1', text: '已收到文件' },
+  ]);
   assert.equal(h.calls.files.reads.length, 0);
   assert.equal(h.calls.feishu.files.length, 0);
 });
@@ -1182,7 +1194,7 @@ test('/new is serialized with prompts and uses the single copilot session', asyn
   ]);
   assert.deepEqual(harness.calls.copilot.prompts, ['before', 'after']);
   assert.deepEqual(harness.calls.feishu.texts, [
-    { chatId: 'oc_chat_1', text: '会话已重置。' },
+    { chatId: 'oc_chat_1', text: '已新开对话，上下文已清空' },
   ]);
   await harness.bridge.stop();
 });
@@ -1287,13 +1299,13 @@ test('private menu new_session shares the /new queue and replies only to the con
     'before-start',
     'before-end',
     'reset',
-    'owner-reply:会话已重置。',
+    'owner-reply:已新开对话，上下文已清空',
     'ask:after',
   ]);
   assert.equal(harness.calls.copilot.resets, 1);
   assert.deepEqual(harness.calls.copilot.prompts, ['before', 'after']);
   assert.deepEqual(harness.calls.feishu.openIdTexts, [
-    { openId: OWNER_OPEN_ID, text: '会话已重置。' },
+    { openId: OWNER_OPEN_ID, text: '已新开对话，上下文已清空' },
   ]);
   assert.deepEqual(harness.calls.feishu.texts, []);
   assert.deepEqual(harness.calls.feishu.files, []);
@@ -1356,7 +1368,7 @@ test('menu handler accepts only official nested operator identity and rejects ma
 
   assert.equal(harness.calls.copilot.resets, 1);
   assert.deepEqual(harness.calls.feishu.openIdTexts, [
-    { openId: OWNER_OPEN_ID, text: '会话已重置。' },
+    { openId: OWNER_OPEN_ID, text: '已新开对话，上下文已清空' },
   ]);
   assertNoCanary(
     harness.logs,
@@ -1784,6 +1796,8 @@ test('forced stop aborts an active copilot request without leaking its error or 
     ]),
     [],
   );
+  assert.equal(harness.calls.feishu.replies[0].starts, 1);
+  assert.equal(harness.calls.feishu.replies[0].cancels, 1);
   assert.deepEqual(harness.calls.feishu.texts, []);
   assert.equal(harness.calls.copilot.stops, 1);
   assertNoCanary(harness.logs, [canary, APP_SECRET_CANARY, RAW_EVENT_CANARY]);

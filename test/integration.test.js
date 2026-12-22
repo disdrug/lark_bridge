@@ -185,23 +185,18 @@ async function createHarness(t, { modelHandler } = {}) {
   };
 }
 
-function extractPromptPath(prompt, type) {
+function extractPromptAttachment(prompt, type) {
   const message = JSON.parse(prompt);
-  assert.equal(message.message_type, type);
-  assert.equal(message.attachments.length, 1);
-  const localPath = message.attachments[0].local_path;
-  assert.ok(path.isAbsolute(localPath), `path must be absolute: ${localPath}`);
-  return localPath;
-}
-
-function extractReceiptPath(send) {
-  const prefix = '回传此文件请发送：\n/send ';
-  assert.equal(send.chatId, OWNER_CHAT_ID);
-  assert.ok(send.text.startsWith(prefix), `unexpected receipt: ${send.text}`);
-  const relativePath = send.text.slice(prefix.length);
+  const attachment = message.attachments.find((entry) => entry.type === type);
+  assert.ok(attachment, `missing ${type} attachment`);
+  assert.ok(
+    path.isAbsolute(attachment.local_path),
+    `path must be absolute: ${attachment.local_path}`,
+  );
+  const relativePath = attachment.relative_path;
   assert.equal(path.posix.isAbsolute(relativePath), false);
   assert.equal(relativePath.includes('\\'), false);
-  return relativePath;
+  return attachment;
 }
 
 function isWithin(root, candidate) {
@@ -214,7 +209,7 @@ function isWithin(root, candidate) {
   );
 }
 
-test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝对路径交给模型，并由同人原字节回传', async (t) => {
+test('私聊图片与中文 Excel 保存后把原话和文件引用交给模型，并由同人原字节回传', async (t) => {
   const harness = await createHarness(t, {
     modelHandler(_prompt, onDelta) {
       onDelta('已读取附件路径');
@@ -268,25 +263,36 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
     ['image', 'file'],
   );
   assert.equal(harness.calls.fileSaves.length, 2);
-  assert.equal(
-    harness.calls.textSends.length,
-    2,
-    'each successful download must send a deterministic /send receipt',
-  );
-  assert.equal(
-    harness.calls.modelPrompts.length,
-    2,
-    'saved absolute inbox paths must be forwarded to Copilot',
-  );
+  assert.deepEqual(harness.calls.textSends, [
+    { chatId: OWNER_CHAT_ID, text: '已收到文件' },
+    { chatId: OWNER_CHAT_ID, text: '已收到文件' },
+  ]);
+  assert.equal(harness.calls.modelPrompts.length, 0);
 
-  const imagePath = extractPromptPath(
+  harness.bridge.onEvent(
+    privateMessageEvent({
+      messageId: 'om_integration_followup',
+      messageType: 'text',
+      content: JSON.stringify({ text: '一起处理这两个附件' }),
+    }),
+  );
+  await harness.bridge.flush();
+  assert.equal(harness.calls.modelPrompts.length, 1);
+  const followupPrompt = JSON.parse(harness.calls.modelPrompts[0]);
+  assert.equal(followupPrompt.message_type, 'text');
+  assert.equal(followupPrompt.text, '一起处理这两个附件');
+  assert.equal(followupPrompt.attachments.length, 2);
+
+  const imageAttachment = extractPromptAttachment(
     harness.calls.modelPrompts[0],
     'image',
   );
-  const excelPath = extractPromptPath(
-    harness.calls.modelPrompts[1],
+  const excelAttachment = extractPromptAttachment(
+    harness.calls.modelPrompts[0],
     'file',
   );
+  const imagePath = imageAttachment.local_path;
+  const excelPath = excelAttachment.local_path;
   const resolvedImagePath = await realpath(imagePath);
   const resolvedExcelPath = await realpath(excelPath);
   assert.ok(isWithin(harness.canonicalWorkspace, resolvedImagePath));
@@ -311,31 +317,26 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
 
   const imageRelative = imageSegments.join('/');
   const excelRelative = excelSegments.join('/');
-  const imageReceipt = extractReceiptPath(harness.calls.textSends[0]);
-  const excelReceipt = extractReceiptPath(harness.calls.textSends[1]);
-  assert.equal(imageReceipt, imageRelative);
-  assert.equal(excelReceipt, excelRelative);
-  assert.match(imageReceipt, /^inbox\/msg-[^/]+\/image$/u);
+  assert.equal(imageAttachment.relative_path, imageRelative);
+  assert.equal(excelAttachment.relative_path, excelRelative);
+  assert.match(imageAttachment.relative_path, /^inbox\/msg-[^/]+\/image$/u);
   assert.match(
-    excelReceipt,
+    excelAttachment.relative_path,
     /^inbox\/msg-[^/]+\/2026 中文季度报表\.xlsx$/u,
   );
-  for (const receipt of harness.calls.textSends) {
-    assert.equal(receipt.text.includes(harness.canonicalWorkspace), false);
-    const receiptPath = extractReceiptPath(receipt);
-    assert.equal(path.posix.isAbsolute(receiptPath), false);
-  }
 
   assert.deepEqual(await readFile(imagePath), imageBytes);
   assert.deepEqual(await readFile(excelPath), excelBytes);
-  assert.equal(harness.calls.replies.length, 2);
+  assert.equal(harness.calls.replies.length, 1);
   assert.equal(harness.calls.fileSends.length, 0);
 
   harness.bridge.onEvent(
     privateMessageEvent({
       messageId: 'om_integration_send',
       messageType: 'text',
-      content: JSON.stringify({ text: `/send ${excelReceipt}` }),
+      content: JSON.stringify({
+        text: `/send ${excelAttachment.relative_path}`,
+      }),
     }),
   );
   await harness.bridge.flush();
@@ -343,15 +344,18 @@ test('私聊图片与中文 Excel 下载后发送确定性 /send 回执、把绝
   assert.equal(harness.calls.fileReads.length, 1);
   assert.equal(
     harness.calls.fileReads[0].relativePath,
-    excelReceipt,
+    excelAttachment.relative_path,
   );
   assert.equal(harness.calls.fileSends.length, 1);
   assert.equal(harness.calls.fileSends[0].chatId, OWNER_CHAT_ID);
   assert.equal(harness.calls.fileSends[0].fileName, excelName);
   assert.deepEqual(harness.calls.fileSends[0].data, excelBytes);
-  assert.equal(harness.calls.modelPrompts.length, 2);
-  assert.equal(harness.calls.replies.length, 2);
-  assert.equal(harness.calls.textSends.length, 2);
+  assert.equal(harness.calls.modelPrompts.length, 1);
+  assert.equal(harness.calls.replies.length, 1);
+  assert.deepEqual(harness.calls.textSends, [
+    { chatId: OWNER_CHAT_ID, text: '已收到文件' },
+    { chatId: OWNER_CHAT_ID, text: '已收到文件' },
+  ]);
 });
 
 test('飞书 post 把正文、PPT 和行内图片合并到同一轮，资源与消息均去重', async (t) => {
@@ -386,10 +390,18 @@ test('飞书 post 把正文、PPT 和行内图片合并到同一轮，资源与�
   assert.equal(message.attachments.length, 2);
   assert.equal(message.attachments[0].name, file.file_name);
   assert.deepEqual(await readFile(message.attachments[0].local_path), bytes);
-  assert.deepEqual(message.attachments.map((a) => a.relative_path), textSends.map(extractReceiptPath));
+  assert.deepEqual(
+    message.attachments.map((attachment) => attachment.relative_path),
+    message.attachments.map((attachment) =>
+      path.relative(h.canonicalWorkspace, attachment.local_path)
+        .split(path.sep)
+        .join('/'),
+    ),
+  );
   for (const value of [OWNER_CHAT_ID, OWNER_OPEN_ID, 'om_post', file.file_key, image.image_key]) {
     assert.equal(modelPrompts[0].includes(value), false);
   }
+  assert.equal(textSends.length, 0);
   assert.equal(fileSends.length, 0);
 });
 

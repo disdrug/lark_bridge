@@ -213,7 +213,13 @@ test("install copies only runtime files, checks auth in staging, updates, report
   const configBytes = await fsp.readFile(fixture.layout.configPath);
   const savedConfig = JSON.parse(configBytes.toString("utf8"));
   assert.equal(savedConfig.appSecret, SECRET);
+  assert.equal(savedConfig.workspaceEnabled, true);
   assert.equal(savedConfig.workspace, await fsp.realpath(fixture.workspace));
+  const filesRoot = path.join(fixture.workspace, "lark_file");
+  const filesRootStats = await fsp.stat(filesRoot);
+  assert.equal(filesRootStats.isDirectory(), true);
+  assert.equal(filesRootStats.mode & 0o777, 0o700);
+  assert.deepEqual(await fsp.readdir(filesRoot), []);
   const plist = await fsp.readFile(fixture.layout.plistPath, "utf8");
   assert.match(plist, /<string>com\.larkbridge\.mac<\/string>/u);
   assert.equal(plist.includes(SECRET), false);
@@ -585,8 +591,13 @@ test("install creates the default empty workspace under the temporary home", asy
   assert.equal(result.configUpdated, true);
   const workspaceStats = await fsp.stat(defaultWorkspace);
   assert.equal(workspaceStats.isDirectory(), true);
-  assert.deepEqual(await fsp.readdir(defaultWorkspace), []);
+  assert.deepEqual(await fsp.readdir(defaultWorkspace), ["lark_file"]);
   assert.equal(workspaceStats.mode & 0o777, 0o700);
+  const filesRoot = path.join(defaultWorkspace, "lark_file");
+  const filesRootStats = await fsp.stat(filesRoot);
+  assert.equal(filesRootStats.isDirectory(), true);
+  assert.equal(filesRootStats.mode & 0o777, 0o700);
+  assert.deepEqual(await fsp.readdir(filesRoot), []);
   const installedConfig = JSON.parse(
     await fsp.readFile(fixture.layout.configPath, "utf8"),
   );
@@ -633,8 +644,76 @@ test("preconfigured install creates a missing dedicated workspace only after sta
   assert.equal(installed.version, "0.1.0");
   const workspaceStats = await fsp.stat(newWorkspace);
   assert.equal(workspaceStats.isDirectory(), true);
-  assert.deepEqual(await fsp.readdir(newWorkspace), []);
+  assert.deepEqual(await fsp.readdir(newWorkspace), ["lark_file"]);
   assert.equal(workspaceStats.mode & 0o777, 0o700);
+  const filesRootStats = await fsp.stat(path.join(newWorkspace, "lark_file"));
+  assert.equal(filesRootStats.isDirectory(), true);
+  assert.equal(filesRootStats.mode & 0o777, 0o700);
   assert.equal(await fsp.readFile(sourceConfigPath, "utf8"), sourceText);
   assert.equal(launchctl.state.loaded, true);
+});
+
+test("workspaceEnabled false reuses a safe managed directory and keeps existing files through install and purge", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  const managed = fixture.layout.managedWorkingDirectory;
+  await fsp.mkdir(fixture.layout.appSupportDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(managed, { mode: 0o700 });
+  await fsp.mkdir(path.join(managed, "inbox"), { mode: 0o700 });
+  const existingFile = path.join(managed, "inbox", "already-received.txt");
+  await fsp.writeFile(existingFile, "keep existing data", { mode: 0o600 });
+  const oldWorkspaceFile = path.join(fixture.workspace, "original.txt");
+  await fsp.writeFile(oldWorkspaceFile, "keep original workspace");
+
+  const result = await install(
+    fixture.installOptions(launchctl, {
+      configMode: {
+        type: "object",
+        raw: {
+          appId: fixture.rawConfig.appId,
+          appSecret: fixture.rawConfig.appSecret,
+          allowedOpenIds: fixture.rawConfig.allowedOpenIds,
+          workspaceEnabled: false,
+          copilotPath: fixture.fakeCopilot,
+        },
+      },
+    }),
+  );
+  assert.equal(result.configUpdated, true);
+  const installedConfig = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(installedConfig.workspaceEnabled, false);
+  assert.equal("workspace" in installedConfig, false);
+
+  const filesRoot = path.join(managed, "lark_file");
+  const managedStats = await fsp.stat(managed);
+  const filesRootStats = await fsp.stat(filesRoot);
+  assert.equal(managedStats.mode & 0o777, 0o700);
+  assert.equal(filesRootStats.mode & 0o777, 0o700);
+  assert.deepEqual(await fsp.readdir(managed), ["inbox", "lark_file"]);
+  assert.equal(await fsp.readFile(existingFile, "utf8"), "keep existing data");
+  assert.equal(await fsp.readFile(oldWorkspaceFile, "utf8"), "keep original workspace");
+  await assert.rejects(fsp.lstat(path.join(fixture.workspace, "lark_file")));
+
+  await uninstall({ layout: fixture.layout, launchctl, purge: true });
+  assert.equal(await fsp.readFile(existingFile, "utf8"), "keep existing data");
+  assert.equal((await fsp.stat(filesRoot)).isDirectory(), true);
+  assert.equal(await fsp.readFile(oldWorkspaceFile, "utf8"), "keep original workspace");
+});
+
+test("installer rejects a symlinked lark_file root without writing through it", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  const outside = path.join(fixture.base, "outside");
+  const filesRoot = path.join(fixture.workspace, "lark_file");
+  await fsp.mkdir(outside, { mode: 0o700 });
+  await fsp.symlink(outside, filesRoot, "dir");
+
+  await assert.rejects(
+    install(fixture.installOptions(launchctl)),
+    (error) => error.code === "CONFIG_WORKSPACE_NOT_DIRECTORY",
+  );
+  assert.deepEqual(await fsp.readdir(outside), []);
+  assert.equal(launchctl.state.loaded, false);
 });

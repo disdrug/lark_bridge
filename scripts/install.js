@@ -82,6 +82,8 @@ function printHelp() {
       "",
       `Requires macOS and Node.js >=${MIN_NODE_VERSION}.`,
       "Secrets are accepted only through hidden interactive input or a config file path.",
+      "First install asks whether to use a specified Copilot working directory [Y/n].",
+      "Answer n to use the private Application Support workspace and its lark_file directory.",
       "",
     ].join("\n"),
   );
@@ -179,6 +181,30 @@ function expandHome(value, homeDir) {
   return value;
 }
 
+export function parseWorkspaceChoice(answer) {
+  if (typeof answer !== "string") return null;
+  const normalized = answer.trim().toLowerCase();
+  if (normalized === "" || normalized === "y" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "n" || normalized === "no") {
+    return false;
+  }
+  return null;
+}
+
+export async function promptWorkspaceEnabled(ask = askLine) {
+  let workspaceEnabled = null;
+  let prompt = "使用指定的 Copilot 工作区？[Y/n] ";
+  while (workspaceEnabled === null) {
+    workspaceEnabled = parseWorkspaceChoice(await ask(prompt));
+    if (workspaceEnabled === null) {
+      prompt = "请输入 Y 或 n: ";
+    }
+  }
+  return workspaceEnabled;
+}
+
 export async function promptIdentity() {
   requireTerminal();
   const appId = (await askLine("Feishu/Lark app ID: ")).trim();
@@ -189,18 +215,22 @@ export async function promptIdentity() {
 
 async function collectInteractiveConfig(layout) {
   const identity = await promptIdentity();
-  const workspaceAnswer = (
-    await askLine(`Dedicated workspace [${layout.defaultWorkspace}]: `)
-  ).trim();
-  const workspace = expandHome(
-    workspaceAnswer || layout.defaultWorkspace,
-    layout.homeDir,
-  );
+  const workspaceEnabled = await promptWorkspaceEnabled();
+
+  const raw = { ...identity, workspaceEnabled };
+  if (workspaceEnabled) {
+    const workspaceAnswer = (
+      await askLine(`Dedicated workspace [${layout.defaultWorkspace}]: `)
+    ).trim();
+    raw.workspace = expandHome(
+      workspaceAnswer || layout.defaultWorkspace,
+      layout.homeDir,
+    );
+  }
   const copilotAnswer = (
     await askLine("Copilot CLI absolute path (blank to auto-detect): ")
   ).trim();
 
-  const raw = { ...identity, workspace };
   if (copilotAnswer) {
     raw.copilotPath = expandHome(copilotAnswer, layout.homeDir);
   }

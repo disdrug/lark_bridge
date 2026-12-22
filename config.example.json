@@ -2,6 +2,7 @@
   "appId": "<REPLACE_WITH_FEISHU_APP_ID>",
   "appSecret": "<REPLACE_WITH_FEISHU_APP_SECRET>",
   "allowedOpenIds": ["<ou_REPLACE_WITH_OWNER_OPEN_ID>"],
+  "workspaceEnabled": true,
   "workspace": "/Users/<your-user>/LarkBridgeWorkspace",
   "copilotPath": "/Users/<your-user>/.local/bin/copilot"
 }

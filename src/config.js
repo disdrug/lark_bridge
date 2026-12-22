@@ -8,10 +8,13 @@ const CONFIG_KEYS = new Set([
   "appId",
   "appSecret",
   "allowedOpenIds",
+  "workspaceEnabled",
   "workspace",
   "copilotPath",
 ]);
 
+export const WORKSPACE_FILES_DIRECTORY = "lark_file";
+const MANAGED_WORKING_DIRECTORY_NAME = "workspace";
 const PLACEHOLDER_PATTERN =
   /^(?:<[^>]*>|(?:your|replace|change)[_-].*|placeholder(?:[_-].*)?|example(?:[_-].*)?|dummy(?:[_-].*)?|test(?:[_-].*)?|todo(?:[_-].*)?)$/i;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
@@ -160,7 +163,11 @@ function getDirectories(homeDir, options = {}) {
     pathImpl,
     options.logsDir ?? pathImpl.join(home, "Library", "Logs", "LarkBridgeMac"),
   );
-  return { homeDir: home, appSupportDir, logsDir };
+  const managedWorkingDirectory = canonicalPath(
+    pathImpl,
+    pathImpl.join(appSupportDir, MANAGED_WORKING_DIRECTORY_NAME),
+  );
+  return { homeDir: home, appSupportDir, logsDir, managedWorkingDirectory };
 }
 
 export function getBridgeDirectories(homeDir = os.homedir(), options = {}) {
@@ -289,11 +296,45 @@ export function validateConfig(raw, options = {}) {
     normalizedOpenIds.push(openId);
   }
 
-  const workspace = validateWorkspacePath(raw.workspace, pathImpl, options);
+  const workspaceEnabled = Object.prototype.hasOwnProperty.call(
+    raw,
+    "workspaceEnabled",
+  )
+    ? raw.workspaceEnabled
+    : true;
+  if (typeof workspaceEnabled !== "boolean") {
+    throw new ConfigError(
+      "CONFIG_WORKSPACE_ENABLED_INVALID",
+      "workspaceEnabled must be a boolean",
+    );
+  }
+
+  let workingDirectory;
+  if (workspaceEnabled) {
+    workingDirectory = validateWorkspacePath(raw.workspace, pathImpl, options);
+  } else {
+    if (Object.prototype.hasOwnProperty.call(raw, "workspace")) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_UNEXPECTED",
+        "workspace must be omitted when workspaceEnabled is false",
+      );
+    }
+    const directories = getDirectories(
+      options.homeDir ?? os.homedir(),
+      options,
+    );
+    workingDirectory = directories.managedWorkingDirectory;
+  }
+  const workspace = canonicalPath(
+    pathImpl,
+    pathImpl.join(workingDirectory, WORKSPACE_FILES_DIRECTORY),
+  );
   const result = {
     appId,
     appSecret,
     allowedOpenIds: normalizedOpenIds,
+    workspaceEnabled,
+    workingDirectory,
     workspace,
   };
   if (Object.prototype.hasOwnProperty.call(raw, "copilotPath")) {

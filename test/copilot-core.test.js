@@ -828,7 +828,7 @@ test('reset and /new rotate to fresh sessions without sending /new to the model'
   assert.equal(harness.sessionStore.peek(), null);
 
   const newReply = await adapter.ask('/new');
-  assert.equal(newReply, 'Started a new Copilot session.');
+  assert.equal(newReply, '已新开对话，上下文已清空');
   assert.equal(harness.state.sessions[0].sendCalls.length, 1);
   assert.equal(harness.state.createSessionCalls, 1);
 

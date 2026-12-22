@@ -8,6 +8,7 @@ import {
   isRequiredCopilotModel,
   isRequiredCurrentModel,
 } from './copilot-policy.js';
+import { MAX_FILE_BYTES, isSendPath } from './files.js';
 import { checkStateDirectory, readSmallFile, writePrivateJson } from './private-files.js';
 
 export const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -17,7 +18,11 @@ const CLEANUP_TIMEOUT_MS = 2 * 1000;
 const SESSION_SETUP_TIMEOUT_MS = 30 * 1000;
 const MAX_SESSION_STATE_BYTES = 4096;
 const EXPECTED_PROTOCOL_VERSION = 4;
-const NEW_SESSION_REPLY = 'Started a new Copilot session.';
+const NEW_SESSION_REPLY = '已新开对话，上下文已清空';
+const MAX_NATIVE_ATTACHMENTS = 5;
+const BRIDGE_MESSAGE_TYPES = new Set(['text', 'image', 'file', 'post']);
+const INBOX_MESSAGE_DIRECTORY = /^msg-[A-Za-z0-9._-]{1,64}$/u;
+const ABORTED_ERROR_MESSAGE = 'Copilot request was cancelled.';
 
 // The SDK already supplies its own versioned server arguments. Session-level
 // filters and permission guards below enforce the bridge restrictions without
@@ -167,6 +172,172 @@ function modelUnavailableError() {
   );
 }
 
+function isAbortSignal(value) {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      typeof value.aborted === 'boolean' &&
+      typeof value.addEventListener === 'function' &&
+      typeof value.removeEventListener === 'function',
+  );
+}
+
+function abortedError() {
+  return bridgeError('COPILOT_ABORTED', ABORTED_ERROR_MESSAGE);
+}
+
+function normalizeAskOptions(onDelta, sendFile, options) {
+  if (isPlainObject(onDelta)) {
+    if (sendFile !== undefined || options !== undefined) {
+      throw bridgeError(
+        'COPILOT_OPTIONS_INVALID',
+        'Invalid Copilot ask options.',
+      );
+    }
+    return {
+      onDelta: onDelta.onDelta,
+      sendFile: onDelta.sendFile,
+      signal: onDelta.signal,
+    };
+  }
+  if (isPlainObject(sendFile) && options === undefined) {
+    return {
+      onDelta,
+      sendFile: undefined,
+      signal: sendFile.signal,
+    };
+  }
+  if (options === undefined) {
+    return { onDelta, sendFile, signal: undefined };
+  }
+  if (!isPlainObject(options)) {
+    throw bridgeError(
+      'COPILOT_OPTIONS_INVALID',
+      'Invalid Copilot ask options.',
+    );
+  }
+  return { onDelta, sendFile, signal: options.signal };
+}
+
+function parseBridgeMessage(prompt) {
+  if (typeof prompt !== 'string' || !prompt.startsWith('{')) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(prompt);
+  } catch {
+    return null;
+  }
+  if (
+    !isPlainObject(parsed) ||
+    !BRIDGE_MESSAGE_TYPES.has(parsed.message_type) ||
+    typeof parsed.text !== 'string' ||
+    !Array.isArray(parsed.attachments)
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+async function resolveNativeAttachments(
+  canonicalWorkspace,
+  resolveWorkspacePath,
+  prompt,
+) {
+  const message = parseBridgeMessage(prompt);
+  if (
+    !message ||
+    message.attachments.length === 0 ||
+    message.attachments.length > MAX_NATIVE_ATTACHMENTS
+  ) {
+    return [];
+  }
+
+  const attachments = [];
+  for (const attachment of message.attachments) {
+    if (
+      !isPlainObject(attachment) ||
+      (attachment.type !== 'file' && attachment.type !== 'image') ||
+      typeof attachment.relative_path !== 'string'
+    ) {
+      return [];
+    }
+    const relativePath = attachment.relative_path;
+    if (!isSendPath(relativePath)) {
+      return [];
+    }
+    const lexicalSegments = relativePath.split('/');
+    if (
+      lexicalSegments.length !== 3 ||
+      lexicalSegments[0] !== 'inbox' ||
+      !INBOX_MESSAGE_DIRECTORY.test(lexicalSegments[1]) ||
+      lexicalSegments[2].length === 0
+    ) {
+      return [];
+    }
+
+    let resolvedPath;
+    try {
+      resolvedPath = await resolveWorkspacePath(
+        canonicalWorkspace,
+        relativePath,
+        { allowDirectory: false },
+      );
+    } catch {
+      return [];
+    }
+    if (
+      !isSafeNonEmptyString(resolvedPath, 4096) ||
+      !path.isAbsolute(resolvedPath)
+    ) {
+      return [];
+    }
+    const nativeRelative = path.relative(canonicalWorkspace, resolvedPath);
+    const nativeSegments = nativeRelative.split(path.sep);
+    if (
+      nativeRelative.length === 0 ||
+      nativeRelative === '..' ||
+      nativeRelative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(nativeRelative) ||
+      nativeSegments.length !== 3 ||
+      nativeSegments[0] !== 'inbox' ||
+      !INBOX_MESSAGE_DIRECTORY.test(nativeSegments[1])
+    ) {
+      return [];
+    }
+
+    let info;
+    try {
+      info = await fs.lstat(resolvedPath);
+    } catch {
+      return [];
+    }
+    if (
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.size > MAX_FILE_BYTES
+    ) {
+      return [];
+    }
+
+    const displayName = path.basename(resolvedPath);
+    if (
+      !isSafeNonEmptyString(displayName, 255) ||
+      Buffer.byteLength(displayName, 'utf8') > 255
+    ) {
+      return [];
+    }
+    attachments.push({
+      type: 'file',
+      path: resolvedPath,
+      displayName,
+    });
+  }
+  return attachments;
+}
+
 export function buildCopilotRuntimeEnv(sourceEnv = process.env) {
   const source = sourceEnv && typeof sourceEnv === 'object' ? sourceEnv : {};
   const env = {};
@@ -249,10 +420,22 @@ function validateAdapterConfig(config) {
   ) {
     throw bridgeError('COPILOT_CONFIG_INVALID', 'Copilot configuration is invalid.');
   }
+  if (
+    config.workingDirectory !== undefined &&
+    (!isSafeNonEmptyString(config.workingDirectory) ||
+      !path.isAbsolute(config.workingDirectory))
+  ) {
+    throw bridgeError('COPILOT_CONFIG_INVALID', 'Copilot configuration is invalid.');
+  }
+  const workspace = path.resolve(config.workspace);
 
   return {
     appIdHash: hashAppId(config.appId),
-    workspace: path.resolve(config.workspace),
+    workspace,
+    workingDirectory:
+      config.workingDirectory === undefined
+        ? workspace
+        : path.resolve(config.workingDirectory),
     copilotPath: path.resolve(config.copilotPath),
   };
 }
@@ -604,7 +787,13 @@ export async function createCopilotAdapter(config, deps) {
     throw new TypeError('Invalid Copilot adapter dependencies');
   }
 
-  const { appIdHash, workspace, copilotPath } = validateAdapterConfig(config);
+  const {
+    appIdHash,
+    workspace: fileWorkspace,
+    workingDirectory,
+    copilotPath,
+  } = validateAdapterConfig(config);
+  const hasSeparateWorkingDirectory = config.workingDirectory !== undefined;
 
   try {
     await deps.verifyExecutable(copilotPath);
@@ -615,15 +804,32 @@ export async function createCopilotAdapter(config, deps) {
     );
   }
 
+  let canonicalFileWorkspace;
   let canonicalWorkspace;
   try {
-    canonicalWorkspace = await deps.resolveWorkspaceRoot(workspace);
+    canonicalFileWorkspace = await deps.resolveWorkspaceRoot(fileWorkspace);
+    canonicalWorkspace = await deps.resolveWorkspaceRoot(workingDirectory);
   } catch {
     throw bridgeError('COPILOT_WORKSPACE_INVALID', 'Copilot workspace is invalid.');
   }
   if (
+    typeof canonicalFileWorkspace !== 'string' ||
+    !path.isAbsolute(canonicalFileWorkspace) ||
     typeof canonicalWorkspace !== 'string' ||
     !path.isAbsolute(canonicalWorkspace)
+  ) {
+    throw bridgeError('COPILOT_WORKSPACE_INVALID', 'Copilot workspace is invalid.');
+  }
+  const fileRootRelative = path.relative(
+    canonicalWorkspace,
+    canonicalFileWorkspace,
+  );
+  if (
+    hasSeparateWorkingDirectory &&
+    (fileRootRelative.length === 0 ||
+      fileRootRelative === '..' ||
+      fileRootRelative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(fileRootRelative))
   ) {
     throw bridgeError('COPILOT_WORKSPACE_INVALID', 'Copilot workspace is invalid.');
   }
@@ -706,11 +912,15 @@ export async function createCopilotAdapter(config, deps) {
   let stopPromise = null;
 
   let activeAttempt = null;
-  const makeSessionConfig = createSessionConfigFactory(
-    canonicalWorkspace,
+  const createBaseSessionConfig = createSessionConfigFactory(
+    canonicalFileWorkspace,
     deps,
     () => stopped ? null : activeAttempt,
   );
+  const makeSessionConfig = () => ({
+    ...createBaseSessionConfig(),
+    workingDirectory: canonicalWorkspace,
+  });
 
   const stoppedError = () =>
     bridgeError('COPILOT_STOPPED', 'Copilot adapter has been stopped.');
@@ -730,14 +940,20 @@ export async function createCopilotAdapter(config, deps) {
     }
   }
 
-  function enqueue(task) {
+  function enqueue(task, signal) {
     if (stopped) {
       return Promise.reject(stoppedError());
+    }
+    if (signal?.aborted) {
+      return Promise.reject(abortedError());
     }
     const run = (async () => {
       await queueTail;
       if (stopped) {
         throw stoppedError();
+      }
+      if (signal?.aborted) {
+        throw abortedError();
       }
       return task();
     })();
@@ -745,7 +961,17 @@ export async function createCopilotAdapter(config, deps) {
       () => undefined,
       () => undefined,
     );
-    return run;
+    if (!signal) {
+      return run;
+    }
+    let abortHandler;
+    const aborted = new Promise((_, reject) => {
+      abortHandler = () => reject(abortedError());
+      signal.addEventListener('abort', abortHandler, { once: true });
+    });
+    return Promise.race([run, aborted]).finally(() => {
+      signal.removeEventListener('abort', abortHandler);
+    });
   }
 
   async function ensureClientStarted() {
@@ -980,17 +1206,19 @@ export async function createCopilotAdapter(config, deps) {
     await clearStoredSession();
   }
 
-  function runTurn(session, prompt, onDelta, sendFile) {
+  function runTurn(session, prompt, onDelta, sendFile, { signal, attachments }) {
+    if (signal?.aborted) {
+      return Promise.reject(abortedError());
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       let unsubscribe = null;
       let timer = null;
+      let abortListener = null;
+      let cancelPromise = null;
+      let attempt = null;
 
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
+      const removeDeltaListener = () => {
         if (typeof unsubscribe === 'function') {
           try {
             unsubscribe();
@@ -999,7 +1227,23 @@ export async function createCopilotAdapter(config, deps) {
           }
           unsubscribe = null;
         }
-        if (activeAttempt === attempt) {
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        removeDeltaListener();
+        if (signal && abortListener) {
+          try {
+            signal.removeEventListener('abort', abortListener);
+          } catch {
+            // Signal cleanup is best effort.
+          }
+          abortListener = null;
+        }
+        if (attempt && activeAttempt === attempt) {
           activeAttempt = null;
         }
       };
@@ -1022,18 +1266,51 @@ export async function createCopilotAdapter(config, deps) {
         reject(error);
       };
 
-      const attempt = {
+      const requestCancel = (code, message) => {
+        if (settled) {
+          return cancelPromise ?? Promise.resolve();
+        }
+        if (cancelPromise) {
+          return cancelPromise;
+        }
+        const cancellation = bridgeError(code, message);
+        removeDeltaListener();
+        cancelPromise = (async () => {
+          if (code !== 'COPILOT_STOPPED') {
+            let aborted = false;
+            if (typeof session.abort === 'function') {
+              try {
+                await withTimeout(
+                  Promise.resolve().then(() => session.abort()),
+                  stopTimeoutMs,
+                  new Error('session abort timeout'),
+                );
+                aborted = true;
+              } catch {
+                aborted = false;
+              }
+            }
+            if (!aborted) {
+              await invalidateActiveSession({ abort: true }).catch(() => {});
+            }
+          }
+          settleReject(cancellation);
+        })();
+        return cancelPromise;
+      };
+
+      attempt = {
         sessionId: session.sessionId,
         sendFile,
         cancel(code = 'COPILOT_STOPPED', message = 'Copilot request was stopped.') {
-          settleReject(bridgeError(code, message));
+          return requestCancel(code, message);
         },
       };
       activeAttempt = attempt;
 
       try {
         unsubscribe = session.on('assistant.message_delta', (event) => {
-          if (settled || !event || event.agentId) {
+          if (settled || cancelPromise || !event || event.agentId) {
             return;
           }
           const delta = event.data?.deltaContent;
@@ -1059,17 +1336,33 @@ export async function createCopilotAdapter(config, deps) {
         return;
       }
 
+      if (signal) {
+        abortListener = () => {
+          void requestCancel('COPILOT_ABORTED', ABORTED_ERROR_MESSAGE);
+        };
+        signal.addEventListener('abort', abortListener, { once: true });
+        if (signal.aborted) {
+          abortListener();
+          return;
+        }
+      }
+
       timer = setTimeout(() => {
         settleReject(
           bridgeError('COPILOT_TIMEOUT', 'Copilot request timed out.'),
         );
       }, timeoutMs);
 
+      const sendOptions = { prompt };
+      if (attachments.length > 0) {
+        sendOptions.attachments = attachments;
+      }
+
       Promise.resolve()
-        .then(() => session.sendAndWait({ prompt }, timeoutMs + 1000))
+        .then(() => session.sendAndWait(sendOptions, timeoutMs + 1000))
         .then(
           (message) => {
-            if (settled) {
+            if (settled || cancelPromise) {
               return;
             }
             const content = message?.data?.content;
@@ -1085,6 +1378,9 @@ export async function createCopilotAdapter(config, deps) {
             settleResolve(content);
           },
           () => {
+            if (settled || cancelPromise) {
+              return;
+            }
             settleReject(
               bridgeError('COPILOT_RUN_FAILED', 'Copilot request failed.'),
             );
@@ -1093,7 +1389,7 @@ export async function createCopilotAdapter(config, deps) {
     });
   }
 
-  async function runAsk(prompt, onDelta, sendFile) {
+  async function runAsk(prompt, onDelta, sendFile, signal) {
     if (prompt.trim() === '/new') {
       await resetInternal();
       return NEW_SESSION_REPLY;
@@ -1101,9 +1397,29 @@ export async function createCopilotAdapter(config, deps) {
 
     try {
       await ensureClientStarted();
+      if (signal?.aborted) {
+        throw abortedError();
+      }
       await ensureModelAvailable();
+      if (signal?.aborted) {
+        throw abortedError();
+      }
       const session = await ensureSession();
-      return await runTurn(session, prompt, onDelta, sendFile);
+      if (signal?.aborted) {
+        throw abortedError();
+      }
+      const attachments = await resolveNativeAttachments(
+        canonicalFileWorkspace,
+        deps.resolveWorkspacePath,
+        prompt,
+      );
+      if (signal?.aborted) {
+        throw abortedError();
+      }
+      return await runTurn(session, prompt, onDelta, sendFile, {
+        signal,
+        attachments,
+      });
     } catch (error) {
       const safeError = mapError(
         error,
@@ -1115,7 +1431,6 @@ export async function createCopilotAdapter(config, deps) {
           'COPILOT_TIMEOUT',
           'COPILOT_STOPPED',
           'COPILOT_RUN_FAILED',
-          'COPILOT_ABORTED',
           'COPILOT_SEND_FAILED',
           'COPILOT_EMPTY_RESPONSE',
         ].includes(safeError.code)
@@ -1126,7 +1441,7 @@ export async function createCopilotAdapter(config, deps) {
     }
   }
 
-  function ask(prompt, onDelta, sendFile) {
+  function ask(prompt, onDelta, sendFile, options) {
     if (
       typeof prompt !== 'string' ||
       prompt.length === 0 ||
@@ -1138,13 +1453,43 @@ export async function createCopilotAdapter(config, deps) {
         bridgeError('COPILOT_PROMPT_INVALID', 'A non-empty prompt string is required.'),
       );
     }
-    if ((onDelta !== undefined && typeof onDelta !== 'function') ||
-        (sendFile !== undefined && typeof sendFile !== 'function')) {
+    let normalized;
+    try {
+      normalized = normalizeAskOptions(onDelta, sendFile, options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const { signal } = normalized;
+    if (
+      (normalized.onDelta !== undefined &&
+        typeof normalized.onDelta !== 'function') ||
+      (normalized.sendFile !== undefined &&
+        typeof normalized.sendFile !== 'function')
+    ) {
       return Promise.reject(
         bridgeError('COPILOT_CALLBACK_INVALID', 'onDelta must be a function.'),
       );
     }
-    return enqueue(() => runAsk(prompt, onDelta, sendFile));
+    if (signal !== undefined && !isAbortSignal(signal)) {
+      return Promise.reject(
+        bridgeError(
+          'COPILOT_SIGNAL_INVALID',
+          'signal must be an AbortSignal.',
+        ),
+      );
+    }
+    if (signal?.aborted) {
+      return Promise.reject(abortedError());
+    }
+    return enqueue(
+      () => runAsk(
+        prompt,
+        normalized.onDelta,
+        normalized.sendFile,
+        signal,
+      ),
+      signal,
+    );
   }
 
   function reset() {

@@ -12,7 +12,11 @@ import {
 } from "../scripts/lib/common.js";
 import { renderLaunchAgentPlist } from "../scripts/lib/plist.js";
 import { NPM_CI_ARGS } from "../scripts/lib/installer.js";
-import { parseCliArgs } from "../scripts/install.js";
+import {
+  parseCliArgs,
+  parseWorkspaceChoice,
+  promptWorkspaceEnabled,
+} from "../scripts/install.js";
 
 test("createLayout fixes the user-level macOS paths", () => {
   const layout = createLayout("/Users/alice");
@@ -24,6 +28,39 @@ test("createLayout fixes the user-level macOS paths", () => {
   assert.equal(layout.logsDir, "/Users/alice/Library/Logs/LarkBridgeMac");
   assert.equal(layout.plistPath, "/Users/alice/Library/LaunchAgents/com.larkbridge.mac.plist");
   assert.equal(layout.defaultWorkspace, "/Users/alice/LarkBridgeWorkspace");
+  assert.equal(
+    layout.managedWorkingDirectory,
+    "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
+  );
+});
+
+test("workspace choice defaults to yes and accepts only explicit Y or N answers", () => {
+  for (const answer of ["", " ", "y", "Y", "yes", " YES "]) {
+    assert.equal(parseWorkspaceChoice(answer), true);
+  }
+  for (const answer of ["n", "N", "no", " NO "]) {
+    assert.equal(parseWorkspaceChoice(answer), false);
+  }
+  for (const answer of ["maybe", "0", "false", "true", null]) {
+    assert.equal(parseWorkspaceChoice(answer), null);
+  }
+});
+
+test("workspace prompt defaults to yes, reprompts invalid input, and propagates no", async () => {
+  const prompts = [];
+  const answers = ["maybe", "n"];
+  assert.equal(
+    await promptWorkspaceEnabled(async (prompt) => {
+      prompts.push(prompt);
+      return answers.shift();
+    }),
+    false,
+  );
+  assert.deepEqual(prompts, [
+    "使用指定的 Copilot 工作区？[Y/n] ",
+    "请输入 Y 或 n: ",
+  ]);
+  assert.equal(await promptWorkspaceEnabled(async () => ""), true);
 });
 
 test("renderLaunchAgentPlist emits a private KeepAlive plist without secrets", () => {

@@ -80,12 +80,27 @@ function baseConfig(overrides = {}) {
   };
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate, timeoutMs = 1_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(5);
+  }
+  throw new Error('condition was not met before timeout');
+}
+
 function createClient(overrides = {}) {
   const calls = {
     messageCreate: [],
+    messageDelete: [],
     messageResourceGet: [],
     fileCreate: [],
     cardCreate: [],
+    cardUpdate: [],
     cardElementContent: [],
     cardSettings: [],
   };
@@ -102,6 +117,12 @@ function createClient(overrides = {}) {
               calls.messageCreate.push(payload);
               messageNumber += 1;
               return { code: 0, data: { message_id: `om_${messageNumber}` } };
+            }),
+          delete:
+            overrides.messageDelete ||
+            (async (payload) => {
+              calls.messageDelete.push(payload);
+              return { code: 0, data: {} };
             }),
         },
         messageResource: {
@@ -132,6 +153,12 @@ function createClient(overrides = {}) {
               calls.cardCreate.push(payload);
               cardNumber += 1;
               return { code: 0, data: { card_id: `card_${cardNumber}` } };
+            }),
+          update:
+            overrides.cardUpdate ||
+            (async (payload) => {
+              calls.cardUpdate.push(payload);
+              return { code: 0, data: {} };
             }),
           settings:
             overrides.cardSettings ||
@@ -540,7 +567,10 @@ test('sendTextToOpenId addresses the owner by open_id and preserves text safety'
   const { client, calls } = createClient();
   const feishu = createFeishu(baseConfig(), { client });
 
-  await feishu.sendTextToOpenId('ou_owner', '\u001B[31m会话已重置。\u0000');
+  await feishu.sendTextToOpenId(
+    'ou_owner',
+    '\u001B[31m已新开对话，上下文已清空\u0000',
+  );
   assert.equal(calls.messageCreate.length, 1);
   assert.deepEqual(calls.messageCreate[0].params, {
     receive_id_type: 'open_id',
@@ -548,7 +578,7 @@ test('sendTextToOpenId addresses the owner by open_id and preserves text safety'
   assert.equal(calls.messageCreate[0].data.receive_id, 'ou_owner');
   assert.equal(calls.messageCreate[0].data.msg_type, 'text');
   assert.deepEqual(JSON.parse(calls.messageCreate[0].data.content), {
-    text: '会话已重置。',
+    text: '已新开对话，上下文已清空',
   });
   assert.equal(typeof calls.messageCreate[0].data.uuid, 'string');
 
@@ -699,6 +729,510 @@ test('createReply streams with monotonic sequence, coalescing and a throttled se
   );
 });
 
+test('createReply shows immediate loading feedback before the first visible token and replaces it in place', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+    loadingFrameIntervalMs: 10_000,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  assert.equal(calls.cardCreate.length, 1);
+  assert.equal(calls.messageCreate.length, 1);
+  assert.equal(calls.messageCreate[0].data.msg_type, 'interactive');
+  const loadingCard = JSON.parse(calls.cardCreate[0].data.data);
+  assert.equal(loadingCard.schema, '2.0');
+  assert.equal(loadingCard.config.streaming_mode, true);
+  assert.equal(loadingCard.body.elements.length, 1);
+  assert.equal(loadingCard.body.elements[0].tag, 'markdown');
+  assert.equal(loadingCard.body.elements[0].element_id, 'streaming_loading');
+  assert.equal(loadingCard.body.elements[0].content, '◐ 正在生成');
+  assert.equal(loadingCard.body.elements[0].icon, undefined);
+
+  await reply.update('');
+  await reply.update(' \n\t\u200B\uFEFF');
+  await reply.update('\u001B[31m \r\n\t\u200B\u001B[0m');
+  assert.equal(calls.cardUpdate.length, 0);
+  assert.equal(calls.cardElementContent.length, 0);
+  assert.equal(calls.messageCreate.length, 1);
+
+  await reply.update(' \n\u200B你');
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.messageCreate.length, 1);
+  assert.deepEqual(calls.cardUpdate[0].path, { card_id: 'card_1' });
+  assert.equal(calls.cardUpdate[0].data.sequence, 1);
+  assert.equal(calls.cardUpdate[0].data.uuid, 'r_card_1_1');
+  assert.equal(calls.cardUpdate[0].data.card.type, 'card_json');
+  const firstTextCard = JSON.parse(calls.cardUpdate[0].data.card.data);
+  assert.equal(firstTextCard.config.streaming_mode, true);
+  assert.equal(firstTextCard.body.elements.length, 1);
+  assert.equal(firstTextCard.body.elements[0].tag, 'markdown');
+  assert.equal(firstTextCard.body.elements[0].element_id, 'streaming_md');
+  assert.equal(firstTextCard.body.elements[0].content, ' \n\u200B你');
+
+  await reply.update(' \n\u200B你好');
+  assert.equal(calls.cardElementContent.length, 1);
+  assert.equal(calls.cardElementContent[0].data.sequence, 2);
+  assert.equal(calls.cardElementContent[0].data.uuid, 'c_card_1_2');
+  assert.equal(calls.cardElementContent[0].data.content, ' \n\u200B你好');
+
+  await reply.finish(' \n\u200B你好！');
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.cardElementContent.length, 2);
+  assert.equal(calls.cardElementContent.at(-1).data.sequence, 3);
+  assert.equal(calls.cardElementContent.at(-1).data.content, ' \n\u200B你好！');
+  assert.equal(calls.cardSettings.length, 1);
+  assert.equal(calls.cardSettings[0].data.sequence, 4);
+  assert.equal(calls.messageCreate.length, 1);
+});
+
+test('createReply rotates loading ring frames serially and stops them on the first visible token', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  async function tracked(operation) {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await sleep(5);
+      return await operation();
+    } finally {
+      inFlight -= 1;
+    }
+  }
+  const { client, calls } = createClient({
+    cardElementContent: async (payload) =>
+      tracked(async () => {
+        calls.cardElementContent.push(payload);
+        return { code: 0, data: {} };
+      }),
+    cardUpdate: async (payload) =>
+      tracked(async () => {
+        calls.cardUpdate.push(payload);
+        return { code: 0, data: {} };
+      }),
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+    loadingFrameIntervalMs: 20,
+    loadingAnimationTimeoutMs: 500,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  assert.equal(calls.cardElementContent.length, 0);
+  await waitFor(() => calls.cardElementContent.length >= 3);
+  const animationCallCount = calls.cardElementContent.length;
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(
+    calls.cardElementContent.slice(0, 3).map((call) => ({
+      element: call.path.element_id,
+      content: call.data.content,
+      sequence: call.data.sequence,
+      uuid: call.data.uuid,
+    })),
+    [
+      {
+        element: 'streaming_loading',
+        content: '◓ 正在生成',
+        sequence: 1,
+        uuid: 'l_card_1_1',
+      },
+      {
+        element: 'streaming_loading',
+        content: '◑ 正在生成',
+        sequence: 2,
+        uuid: 'l_card_1_2',
+      },
+      {
+        element: 'streaming_loading',
+        content: '◒ 正在生成',
+        sequence: 3,
+        uuid: 'l_card_1_3',
+      },
+    ],
+  );
+
+  await reply.update('first token');
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(
+    calls.cardUpdate[0].data.sequence,
+    animationCallCount + 1,
+  );
+  assert.equal(calls.cardElementContent.length, animationCallCount);
+  assert.equal(
+    JSON.parse(calls.cardUpdate[0].data.card.data).body.elements[0].element_id,
+    'streaming_md',
+  );
+
+  await sleep(60);
+  assert.equal(calls.cardElementContent.length, animationCallCount);
+  assert.equal(calls.messageCreate.length, 1);
+
+  await reply.finish('first token final');
+  assert.equal(
+    calls.cardElementContent.at(-1).data.sequence,
+    animationCallCount + 2,
+  );
+  assert.equal(
+    calls.cardSettings[0].data.sequence,
+    animationCallCount + 3,
+  );
+  assert.equal(maxInFlight, 1);
+});
+
+test('createReply stops a timed-out loading frame without blocking the first token', async () => {
+  const { client, calls } = createClient({
+    cardElementContent: async (payload) => {
+      calls.cardElementContent.push(payload);
+      if (payload.path.element_id === 'streaming_loading') {
+        return new Promise(() => {});
+      }
+      return { code: 0, data: {} };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    loadingFrameTimeoutMs: 15,
+    streamThrottleMs: 0,
+    loadingFrameIntervalMs: 10,
+    loadingAnimationTimeoutMs: 1_000,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await waitFor(() => calls.cardElementContent.length === 1);
+  await sleep(50);
+  assert.equal(calls.cardElementContent.length, 1);
+
+  await reply.update('first');
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.cardUpdate[0].data.sequence, 2);
+  assert.equal(calls.cardUpdate[0].data.uuid, 'r_card_1_2');
+  assert.equal(
+    JSON.parse(calls.cardUpdate[0].data.card.data).body.elements[0].content,
+    'first',
+  );
+
+  await reply.finish('first final');
+  assert.equal(calls.cardElementContent.at(-1).data.sequence, 3);
+  assert.equal(calls.cardElementContent.at(-1).data.uuid, 'c_card_1_3');
+  assert.equal(calls.cardSettings[0].data.sequence, 4);
+  assert.equal(calls.messageCreate.length, 1);
+});
+
+test('createReply stops loading rotation after a frame API error and keeps the static frame', async () => {
+  const { client, calls } = createClient({
+    cardElementContent: async (payload) => {
+      calls.cardElementContent.push(payload);
+      if (payload.path.element_id === 'streaming_loading') {
+        return { code: 230099, msg: 'frame-secret' };
+      }
+      return { code: 0, data: {} };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+    loadingFrameIntervalMs: 10,
+    loadingAnimationTimeoutMs: 500,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await waitFor(() => calls.cardElementContent.length === 1);
+  await sleep(40);
+  assert.equal(calls.cardElementContent.length, 1);
+
+  await reply.update('first');
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.cardUpdate[0].data.sequence, 2);
+  assert.equal(calls.cardUpdate[0].data.uuid, 'r_card_1_2');
+  assert.equal(calls.messageDelete.length, 0);
+
+  await reply.finish('first final');
+  assert.equal(calls.cardElementContent.at(-1).data.sequence, 3);
+  assert.equal(calls.cardSettings[0].data.sequence, 4);
+  assert.equal(calls.messageCreate.length, 1);
+});
+
+test('createReply cancel stops an active loading rotation before recalling', async () => {
+  const { client, calls } = createClient({
+    cardElementContent: async (payload) => {
+      calls.cardElementContent.push(payload);
+      await sleep(5);
+      return { code: 0, data: {} };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    loadingFrameIntervalMs: 10,
+    loadingAnimationTimeoutMs: 500,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await waitFor(() => calls.cardElementContent.length >= 1);
+  await reply.cancel();
+  const stoppedCount = calls.cardElementContent.length;
+  await sleep(50);
+
+  assert.equal(calls.cardElementContent.length, stoppedCount);
+  assert.equal(calls.messageDelete.length, 1);
+  assert.equal(calls.messageCreate.length, 1);
+});
+
+test('createReply cleans up and degrades when the loading animation timeout expires', async () => {
+  const { client, calls } = createClient({
+    cardElementContent: async (payload) => {
+      calls.cardElementContent.push(payload);
+      return { code: 230099, msg: 'frame-secret' };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+    loadingFrameIntervalMs: 10,
+    loadingAnimationTimeoutMs: 30,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await waitFor(() => calls.messageDelete.length === 1);
+  const stoppedCount = calls.cardElementContent.length;
+  await sleep(50);
+
+  assert.equal(calls.cardElementContent.length, stoppedCount);
+  await reply.update('ignored after timeout');
+  assert.equal(calls.cardUpdate.length, 0);
+  await reply.finish('late final');
+  assert.equal(calls.messageDelete.length, 1);
+  assert.equal(calls.cardUpdate.length, 0);
+  assert.equal(calls.cardSettings.length, 0);
+  assert.deepEqual(
+    calls.messageCreate.map((call) => call.data.msg_type),
+    ['interactive', 'text'],
+  );
+  assert.equal(
+    JSON.parse(calls.messageCreate[1].data.content).text,
+    'late final',
+  );
+});
+
+test('createReply replaces a loading card with a final answer in one full-card update', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), { client });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.finish('final answer');
+
+  assert.equal(calls.messageCreate.length, 1);
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.cardElementContent.length, 0);
+  assert.equal(calls.cardSettings.length, 1);
+  assert.equal(
+    JSON.parse(calls.cardUpdate[0].data.card.data).body.elements[0].content,
+    'final answer',
+  );
+});
+
+test('createReply cancel removes loading status and supports full old-message recall', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+  });
+  const loadingReply = feishu.createReply('oc_private');
+
+  await loadingReply.start();
+  await loadingReply.update(' \n\u200B');
+  await loadingReply.cancel();
+  assert.equal(calls.messageDelete.length, 1);
+  assert.deepEqual(calls.messageDelete[0], {
+    path: { message_id: 'om_1' },
+  });
+  assert.equal(calls.cardUpdate.length, 0);
+  assert.equal(calls.cardElementContent.length, 0);
+  assert.equal(calls.cardSettings.length, 0);
+  assert.equal(calls.messageCreate.length, 1);
+  await assert.rejects(
+    () => loadingReply.update('late token'),
+    (error) => error.code === 'feishu_stream_closed',
+  );
+  await loadingReply.finish('must not send');
+  assert.equal(calls.messageCreate.length, 1);
+
+  const partialReply = feishu.createReply('oc_private');
+  await partialReply.start();
+  await partialReply.update('partial');
+  await partialReply.cancel();
+  assert.equal(calls.messageDelete.length, 1);
+  assert.equal(calls.cardSettings.length, 1);
+  await partialReply.cancel({ recall: true });
+  assert.equal(calls.messageDelete.length, 2);
+  assert.deepEqual(calls.messageDelete[1], {
+    path: { message_id: 'om_2' },
+  });
+  assert.equal(calls.cardSettings.length, 1);
+  assert.equal(calls.messageCreate.length, 2);
+});
+
+test('createReply cancel closes a visible streaming card by default and leaves no cursor', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.update('partial answer');
+  await reply.cancel();
+
+  assert.equal(calls.messageDelete.length, 0);
+  assert.equal(calls.cardSettings.length, 1);
+  assert.equal(
+    JSON.parse(calls.cardSettings[0].data.settings).config.streaming_mode,
+    false,
+  );
+  assert.equal(calls.messageCreate.length, 1);
+  assert.equal(calls.cardElementContent.length, 0);
+});
+
+test('createReply cancel waits for an in-flight streaming update and blocks late writes', async () => {
+  const contentStarted = Promise.withResolvers();
+  const releaseContent = Promise.withResolvers();
+  const { client, calls } = createClient({
+    cardElementContent: async (payload) => {
+      calls.cardElementContent.push(payload);
+      if (calls.cardElementContent.length === 1) {
+        contentStarted.resolve();
+        await releaseContent.promise;
+      }
+      return { code: 0, data: {} };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.update('a');
+  const pendingUpdate = reply.update('ab');
+  await contentStarted.promise;
+  const cancelling = reply.cancel();
+  releaseContent.resolve();
+  await Promise.all([pendingUpdate, cancelling]);
+
+  assert.equal(calls.cardElementContent.length, 1);
+  assert.equal(calls.cardSettings.length, 1);
+  assert.equal(calls.messageDelete.length, 0);
+  await reply.cancel();
+  assert.equal(calls.cardSettings.length, 1);
+  await assert.rejects(
+    () => reply.update('abc'),
+    (error) => error.code === 'feishu_stream_closed',
+  );
+  assert.equal(calls.cardElementContent.length, 1);
+});
+
+test('createReply empty finish recalls the loading message instead of recording it', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), { client });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.finish('  \n\u200B');
+
+  assert.equal(calls.messageDelete.length, 1);
+  assert.equal(calls.messageCreate.length, 1);
+  assert.equal(calls.cardUpdate.length, 0);
+  assert.equal(calls.cardSettings.length, 0);
+});
+
+test('createReply cleanup falls back to a settled blank card when recall fails', async () => {
+  const { client, calls } = createClient({
+    messageDelete: async (payload) => {
+      calls.messageDelete.push(payload);
+      return { code: 230001, msg: 'recall-secret' };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), { client });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.cancel();
+
+  assert.equal(calls.messageDelete.length, 1);
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.cardUpdate[0].data.sequence, 1);
+  assert.equal(calls.cardUpdate[0].data.uuid, 'e_card_1_1');
+  const settledCard = JSON.parse(calls.cardUpdate[0].data.card.data);
+  assert.equal(settledCard.config.streaming_mode, false);
+  assert.deepEqual(settledCard.body.elements, []);
+  assert.equal(calls.cardSettings.length, 0);
+});
+
+test('createReply recalls a failed loading replacement before plain-text fallback', async () => {
+  const { client, calls } = createClient({
+    cardUpdate: async (payload) => {
+      calls.cardUpdate.push(payload);
+      return { code: 10002, msg: 'replace-secret' };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), {
+    client,
+    streamThrottleMs: 0,
+  });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.update('partial');
+  await reply.finish('final');
+
+  assert.equal(calls.cardUpdate.length, 1);
+  assert.equal(calls.messageDelete.length, 1);
+  assert.equal(calls.cardElementContent.length, 0);
+  assert.equal(calls.cardSettings.length, 0);
+  assert.deepEqual(
+    calls.messageCreate.map((call) => call.data.msg_type),
+    ['interactive', 'text'],
+  );
+  assert.equal(
+    JSON.parse(calls.messageCreate[1].data.content).text,
+    'final',
+  );
+});
+
+test('createReply start failure leaves plain-text completion available', async () => {
+  const { client, calls } = createClient({
+    cardCreate: async (payload) => {
+      calls.cardCreate.push(payload);
+      return { code: 230099, msg: 'create-secret' };
+    },
+  });
+  const feishu = createFeishu(baseConfig(), { client });
+  const reply = feishu.createReply('oc_private');
+
+  await reply.start();
+  await reply.update('partial');
+  await reply.finish('final');
+
+  assert.equal(calls.cardCreate.length, 1);
+  assert.equal(calls.messageCreate.length, 1);
+  assert.equal(calls.messageCreate[0].data.msg_type, 'text');
+  assert.equal(
+    JSON.parse(calls.messageCreate[0].data.content).text,
+    'final',
+  );
+  assert.equal(calls.messageDelete.length, 0);
+});
+
 test('createReply falls back to the final text when streaming cannot start', async () => {
   const { client, calls } = createClient({
     cardCreate: async (payload) => {
@@ -836,6 +1370,9 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
       if (url.includes('/cardkit/v1/cards/')) {
         return { code: 0, data: {} };
       }
+      if (url.includes('/open-apis/im/v1/messages/')) {
+        return { code: 0, data: {} };
+      }
       if (url.endsWith('/open-apis/im/v1/messages')) {
         messageCount += 1;
         return { code: 0, data: { message_id: `om_${messageCount}` } };
@@ -870,8 +1407,12 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   const downloaded = [];
   for await (const chunk of readable) downloaded.push(chunk);
   const reply = feishu.createReply('oc_private');
+  await reply.start();
   await reply.update('partial');
   await reply.finish('final');
+  const cancelledReply = feishu.createReply('oc_private');
+  await cancelledReply.start();
+  await cancelledReply.cancel();
   await feishu.sendTextToOpenId('ou_menu_owner', 'reset complete');
 
   const requests = captured.filter((entry) => entry.kind === 'request');
@@ -884,9 +1425,12 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
       'GET /open-apis/im/v1/messages/om_source/resources/file_source',
       'POST /open-apis/cardkit/v1/cards',
       'POST /open-apis/im/v1/messages',
-      'PUT /open-apis/cardkit/v1/cards/card_1/elements/streaming_md/content',
+      'PUT /open-apis/cardkit/v1/cards/card_1',
       'PUT /open-apis/cardkit/v1/cards/card_1/elements/streaming_md/content',
       'PATCH /open-apis/cardkit/v1/cards/card_1/settings',
+      'POST /open-apis/cardkit/v1/cards',
+      'POST /open-apis/im/v1/messages',
+      'DELETE /open-apis/im/v1/messages/om_4',
       'POST /open-apis/im/v1/messages',
     ],
   );
@@ -911,16 +1455,20 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   assert.equal(createdCard.schema, '2.0');
   assert.equal(createdCard.config.streaming_mode, true);
   assert.equal(createdCard.config.streaming_config.print_frequency_ms.android, 70);
-  assert.equal(createdCard.body.elements[0].element_id, 'streaming_md');
+  assert.equal(createdCard.body.elements[0].element_id, 'streaming_loading');
+  assert.equal(createdCard.body.elements[0].content, '◐ 正在生成');
+  assert.equal(createdCard.body.elements[0].icon, undefined);
   assert.deepEqual(requests[5].data.content, JSON.stringify({
     type: 'card',
     data: { card_id: 'card_1' },
   }));
 
-  assert.deepEqual(requests[6].path, undefined);
+  assert.equal(requests[6].data.card.type, 'card_json');
   assert.equal(requests[6].data.sequence, 1);
-  assert.equal(requests[6].data.content, 'partial');
-  assert.equal(requests[6].data.uuid, 'c_card_1_1');
+  assert.equal(requests[6].data.uuid, 'r_card_1_1');
+  const replacedCard = JSON.parse(requests[6].data.card.data);
+  assert.equal(replacedCard.body.elements[0].element_id, 'streaming_md');
+  assert.equal(replacedCard.body.elements[0].content, 'partial');
   assert.equal(requests[7].data.sequence, 2);
   assert.equal(requests[7].data.content, 'final');
   assert.equal(requests[7].data.uuid, 'c_card_1_2');
@@ -929,10 +1477,14 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   assert.deepEqual(JSON.parse(requests[8].data.settings), {
     config: { streaming_mode: false },
   });
-  assert.deepEqual(requests[9].params, { receive_id_type: 'open_id' });
-  assert.equal(requests[9].data.receive_id, 'ou_menu_owner');
-  assert.equal(requests[9].data.msg_type, 'text');
-  assert.deepEqual(JSON.parse(requests[9].data.content), {
+  assert.equal(
+    JSON.parse(requests[9].data.data).body.elements[0].element_id,
+    'streaming_loading',
+  );
+  assert.deepEqual(requests[12].params, { receive_id_type: 'open_id' });
+  assert.equal(requests[12].data.receive_id, 'ou_menu_owner');
+  assert.equal(requests[12].data.msg_type, 'text');
+  assert.deepEqual(JSON.parse(requests[12].data.content), {
     text: 'reset complete',
   });
 });

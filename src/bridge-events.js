@@ -1,3 +1,5 @@
+import { taskForMenuKey } from './bridge-menu.js';
+
 const SUPPORTED_TYPES = new Set(['text', 'image', 'file', 'post']);
 const SAFE_IDENTIFIER = /^[A-Za-z0-9_-]{1,160}$/;
 const SAFE_EVENT_ID = /^[A-Za-z0-9_.:-]{1,512}$/;
@@ -40,7 +42,8 @@ export function classifyMessage({ sender, message }, owner, maxContentChars) {
 }
 
 export function classifyMenu(event, owner) {
-  if (event.event_key !== 'new_session') return { reason: 'unsupported_key' };
+  const task = taskForMenuKey(event.event_key);
+  if (!task) return { reason: 'unsupported_key' };
   if (!matches(event.event_id, SAFE_EVENT_ID)) return { reason: 'invalid' };
 
   // 菜单只信任 operator_id。外层同名字段若存在必须一致，不能单独作凭据。
@@ -55,5 +58,5 @@ export function classifyMenu(event, owner) {
   if (openId !== owner) return { reason: 'unauthorized', stage: 'open_id_mismatch' };
 
   // 消息 ID 不允许冒号，因此菜单与消息不会互相吞掉对方的去重记录。
-  return { id: `menu:${event.event_id}`, task: { kind: 'menu_reset' } };
+  return { id: `menu:${event.event_id}`, task };
 }

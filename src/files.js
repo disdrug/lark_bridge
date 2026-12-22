@@ -259,16 +259,25 @@ async function getWorkspaceRoot(workspace) {
     throw safeError('Invalid workspace');
   }
 
+  const rootPath = path.resolve(workspace);
   let canonical;
   let info;
   try {
-    canonical = await realpath(workspace);
+    const supplied = await lstat(rootPath, { bigint: true });
+    if (supplied.isSymbolicLink() || !supplied.isDirectory()) {
+      throw safeError('Invalid workspace');
+    }
+    canonical = await realpath(rootPath);
     info = await lstat(canonical, { bigint: true });
+    if (
+      !info.isDirectory() ||
+      info.isSymbolicLink() ||
+      info.dev !== supplied.dev ||
+      info.ino !== supplied.ino
+    ) {
+      throw safeError('Invalid workspace');
+    }
   } catch {
-    throw safeError('Invalid workspace');
-  }
-
-  if (!info.isDirectory() || info.isSymbolicLink()) {
     throw safeError('Invalid workspace');
   }
 

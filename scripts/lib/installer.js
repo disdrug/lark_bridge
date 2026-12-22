@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   ConfigError,
+  WORKSPACE_FILES_DIRECTORY,
   loadConfig,
   validateConfig,
 } from "../../src/config.js";
@@ -179,8 +180,16 @@ export function serializeConfig(config) {
     appId: config.appId,
     appSecret: config.appSecret,
     allowedOpenIds: [...config.allowedOpenIds],
-    workspace: config.workspace,
   };
+  if (typeof config.workspaceEnabled === "boolean") {
+    ordered.workspaceEnabled = config.workspaceEnabled;
+  }
+  if (config.workspaceEnabled !== false) {
+    ordered.workspace =
+      typeof config.workingDirectory === "string"
+        ? config.workingDirectory
+        : config.workspace;
+  }
   if (config.copilotPath !== undefined) {
     ordered.copilotPath = config.copilotPath;
   }
@@ -489,7 +498,7 @@ async function resolveDesiredConfig({
     if (
       isPathWithin(
         layout.pathImpl,
-        layout.pathImpl.normalize(config.workspace),
+        layout.pathImpl.normalize(config.workingDirectory),
         layout.pathImpl.normalize(configMode.path),
       )
     ) {
@@ -523,67 +532,114 @@ export async function ensureConfiguredWorkspace(
     posixSecurity,
     posixForbiddenWorkspaceRoots,
   });
-  const workspace = config.workspace;
-  let before = await lstatOrNull(workspace);
-  if (!before && create) {
-    await fsp.mkdir(workspace, { recursive: true, mode: 0o700 });
-    before = await fsp.lstat(workspace);
+  const pathImpl = layout.pathImpl;
+
+  async function prepareDirectory(directory, { privateMode = false } = {}) {
+    let before = await lstatOrNull(directory);
+    if (!before && create) {
+      await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
+      before = await fsp.lstat(directory);
+    }
+    if (!before) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_MISSING",
+        "workspace directory does not exist",
+      );
+    }
+    if (before.isSymbolicLink() || !before.isDirectory()) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_NOT_DIRECTORY",
+        "workspace must be a real directory",
+      );
+    }
+
+    let resolved;
+    try {
+      resolved = await fsp.realpath(directory);
+    } catch {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_MISSING",
+        "workspace directory cannot be resolved",
+      );
+    }
+    const canonical = pathImpl.normalize(resolved);
+    const stats = await fsp.lstat(canonical);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_NOT_DIRECTORY",
+        "workspace must be a real directory",
+      );
+    }
+    if (posixSecurity) {
+      if (
+        typeof stats.uid === "number" &&
+        uid !== null &&
+        stats.uid !== uid
+      ) {
+        throw new ConfigError(
+          "CONFIG_WORKSPACE_OWNER",
+          "workspace must be owned by the current user",
+        );
+      }
+      if ((stats.mode & (privateMode ? 0o077 : 0o022)) !== 0) {
+        throw new ConfigError(
+          "CONFIG_WORKSPACE_PERMISSIONS",
+          privateMode
+            ? "workspace files root must not be accessible by group or other users"
+            : "workspace must not be group or world writable",
+        );
+      }
+      try {
+        await fsp.access(canonical, fs.constants.W_OK);
+      } catch {
+        throw new ConfigError(
+          "CONFIG_WORKSPACE_NOT_WRITABLE",
+          "workspace must be writable by the current user",
+        );
+      }
+    }
+    return canonical;
   }
-  if (!before) {
+
+  const canonicalWorkingDirectory = await prepareDirectory(
+    config.workingDirectory,
+    { privateMode: config.workspaceEnabled === false },
+  );
+  const expectedFileRoot = pathImpl.join(
+    canonicalWorkingDirectory,
+    WORKSPACE_FILES_DIRECTORY,
+  );
+  const canonicalWorkspace = await prepareDirectory(config.workspace, {
+    privateMode: true,
+  });
+  if (
+    canonicalWorkspace !== expectedFileRoot ||
+    pathImpl.dirname(canonicalWorkspace) !== canonicalWorkingDirectory
+  ) {
     throw new ConfigError(
-      "CONFIG_WORKSPACE_MISSING",
-      "workspace directory does not exist",
+      "CONFIG_WORKSPACE_SYMLINK",
+      "workspace files root must not escape the working directory",
     );
   }
 
-  let resolved;
-  try {
-    resolved = await fsp.realpath(workspace);
-  } catch {
-    throw new ConfigError(
-      "CONFIG_WORKSPACE_MISSING",
-      "workspace directory cannot be resolved",
-    );
+  const rawForValidation = {
+    appId: config.appId,
+    appSecret: config.appSecret,
+    allowedOpenIds: [...config.allowedOpenIds],
+    workspaceEnabled: config.workspaceEnabled !== false,
+  };
+  if (config.workspaceEnabled !== false) {
+    rawForValidation.workspace = canonicalWorkingDirectory;
   }
-  const canonicalWorkspace = layout.pathImpl.normalize(resolved);
-  const checked = validateConfig(
-    { ...config, workspace: canonicalWorkspace },
-    options,
-  );
-  const stats = await fsp.stat(canonicalWorkspace);
-  if (!stats.isDirectory()) {
-    throw new ConfigError(
-      "CONFIG_WORKSPACE_NOT_DIRECTORY",
-      "workspace must be a directory",
-    );
+  if (config.copilotPath !== undefined) {
+    rawForValidation.copilotPath = config.copilotPath;
   }
-  if (posixSecurity) {
-    if (
-      typeof stats.uid === "number" &&
-      uid !== null &&
-      stats.uid !== uid
-    ) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_OWNER",
-        "workspace must be owned by the current user",
-      );
-    }
-    if ((stats.mode & 0o022) !== 0) {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_PERMISSIONS",
-        "workspace must not be group or world writable",
-      );
-    }
-    try {
-      await fsp.access(canonicalWorkspace, fs.constants.W_OK);
-    } catch {
-      throw new ConfigError(
-        "CONFIG_WORKSPACE_NOT_WRITABLE",
-        "workspace must be writable by the current user",
-      );
-    }
-  }
-  return checked;
+  const checked = validateConfig(rawForValidation, options);
+  return {
+    ...checked,
+    workingDirectory: canonicalWorkingDirectory,
+    workspace: canonicalWorkspace,
+  };
 }
 
 async function prepareStagedRuntime({
