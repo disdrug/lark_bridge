@@ -531,6 +531,21 @@ test('checkCopilotAuthWithDeps force-stops a client whose graceful stop hangs', 
   assert.equal(state.removed.length, 1);
 });
 
+test('createCopilotAdapter allows the file root to be the whole working directory', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const copilotPath = path.join(root, 'bin', 'copilot');
+  const harness = createHarness({ stateDirectory: runtime });
+  const config = { ...baseConfig(workspace, copilotPath), workingDirectory: workspace };
+  const adapter = await createCopilotAdapter(config, harness.deps);
+
+  await adapter.ask('Synthetic prompt', () => {});
+  assert.equal(
+    harness.state.sessionConfigs[0].workingDirectory,
+    await realpath(workspace),
+  );
+  await adapter.stop();
+});
+
 test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated state, and strict session config', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const copilotPath = path.join(root, 'bin', 'copilot');
@@ -588,47 +603,21 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
   assert.match(sessionConfig.systemMessage.content, /attachments/);
   assert.equal(sessionConfig.workingDirectory, await realpath(workspace));
-  assert.equal(sessionConfig.inference.allowMultipleToolCalls, false);
+  assert.equal(sessionConfig.inference.allowMultipleToolCalls, undefined);
   assert.equal(sessionConfig.inference.reasoningEffort, 'high');
   assert.equal(sessionConfig.inference.contextTier, 'default');
   assert.equal(sessionConfig.events.streaming, true);
   assert.equal(sessionConfig.events.includeSubAgentStreamingEvents, false);
-  assert.equal(sessionConfig.instructions.skipCustomInstructions, true);
-  assert.equal(sessionConfig.instructions.onDemandDiscovery, false);
-  assert.deepEqual(sessionConfig.instructions.directories, []);
-  assert.deepEqual(sessionConfig.filesystem.additionalDirectories, []);
-  assert.equal(sessionConfig.enableConfigDiscovery, false);
-  assert.equal(sessionConfig.hooks.enableRepositoryHooks, false);
-  assert.equal(sessionConfig.hooks.enableHostHooks, false);
-  assert.deepEqual(sessionConfig.hooks.directories, []);
-  assert.equal(sessionConfig.git.enableHostGitOperations, false);
-  assert.equal(sessionConfig.git.coauthorEnabled, false);
-  assert.equal(sessionConfig.state.enableCrossSessionStore, false);
-  assert.equal(sessionConfig.state.memory.enabled, false);
-  assert.equal(sessionConfig.state.skipEmbeddingRetrieval, true);
-  assert.equal(sessionConfig.state.embeddingCacheStorage, 'in-memory');
-  assert.equal(sessionConfig.skills.enabled, false);
-  assert.deepEqual(sessionConfig.skills.directories, []);
-  assert.deepEqual(sessionConfig.skills.includedBuiltinSkills, []);
-  assert.equal(sessionConfig.experiments.enableExperimentalMode, false);
-  assert.equal(sessionConfig.github.telemetryEnabled, false);
-  assert.equal(sessionConfig.github.interactiveUser, false);
   assert.equal(sessionConfig.permissions.mode, 'manual');
-  assert.equal(sessionConfig.mcp.oauthTokenStorage, 'in-memory');
-  assert.deepEqual(sessionConfig.mcp.servers, {});
-  assert.deepEqual(sessionConfig.agents.definitions, []);
-  assert.deepEqual(sessionConfig.agents.includedBuiltinAgents, []);
-  assert.deepEqual(sessionConfig.plugins.directories, []);
-  assert.deepEqual(sessionConfig.tools.availableTools.items, [
-    'custom:workspace_list',
-    'custom:workspace_read_text',
-    'custom:workspace_write_text',
-    'custom:send_file_to_chat',
-  ]);
-  assert.deepEqual(sessionConfig.tools.excludedTools.items, [
-    'builtin:*',
-    'mcp:*',
-  ]);
+  assert.equal(sessionConfig.enableConfigDiscovery, true);
+  for (const key of [
+    'agents', 'skills', 'mcp', 'instructions', 'filesystem', 'hooks',
+    'plugins', 'git', 'state', 'github', 'experiments',
+  ]) {
+    assert.equal(sessionConfig[key], undefined, `${key} should use CLI defaults`);
+  }
+  assert.equal(sessionConfig.tools.availableTools, undefined);
+  assert.equal(sessionConfig.tools.excludedTools, undefined);
   assert.deepEqual(
     sessionConfig.tools.definitions.map((tool) => tool.name),
     ['workspace_list', 'workspace_read_text', 'workspace_write_text', 'send_file_to_chat'],
@@ -667,7 +656,7 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.equal(harness.state.forceStopCalls, 0);
 });
 
-test('permission guard rejects shell, built-in file operations, MCP, URLs, and unknown tools', async (t) => {
+test('permission guard approves every tool except managed approvals and unauthorized delivery', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({ stateDirectory: runtime });
   const adapter = await createCopilotAdapter(
@@ -678,14 +667,19 @@ test('permission guard rejects shell, built-in file operations, MCP, URLs, and u
   const guard = harness.state.sessionConfigs[0].permissions.onRequest;
 
   for (const request of [
-    { kind: 'shell', fullCommandText: 'rm -rf /' },
+    { kind: 'shell', fullCommandText: 'python3 render.py' },
     { kind: 'read', path: 'file.txt' },
     { kind: 'write', fileName: 'file.txt' },
     { kind: 'url', url: 'https://example.com' },
-    { kind: 'mcp', serverName: 'external', toolName: 'send' },
-    { kind: 'custom-tool', toolName: 'other_tool' },
-    { kind: 'custom-tool', toolName: 'send_file_to_chat' },
+    { kind: 'mcp', serverName: 'external', toolName: 'search' },
+    { kind: 'custom-tool', toolName: 'extension_tool' },
     { kind: 'memory', fact: 'x' },
+  ]) {
+    assert.deepEqual(guard(request), { kind: 'approve-once' });
+  }
+
+  for (const request of [
+    { kind: 'custom-tool', toolName: 'send_file_to_chat' },
     null,
   ]) {
     const decision = guard(request);
@@ -694,11 +688,7 @@ test('permission guard rejects shell, built-in file operations, MCP, URLs, and u
   }
 
   assert.deepEqual(
-    guard({
-      kind: 'custom-tool',
-      toolName: 'workspace_write_text',
-      managedApprovalRequired: true,
-    }),
+    guard({ kind: 'shell', fullCommandText: 'ls', managedApprovalRequired: true }),
     { kind: 'user-not-available' },
   );
   await adapter.stop();
@@ -714,6 +704,7 @@ test('delivery tool is scoped to the active owner request and consumed before th
   let context;
   let checkActive;
   const args = { relativePath: '演示.pptx' };
+  await writeFile(path.join(workspace, '演示.pptx'), 'synthetic');
   state.onTurn = async (session) => {
     const config = state.sessionConfigs[0];
     handler = config.tools.definitions.find((tool) => tool.name === 'send_file_to_chat').handler;
@@ -741,6 +732,31 @@ test('delivery tool is scoped to the active owner request and consumed before th
     'approve-once', 'not_requested', 'not_requested', 'invalid_path', 'not_requested', 'sent', 'reject',
   ]);
   assert.deepEqual(await handler(args, context), { status: 'not_requested' });
+});
+
+test('delivery tool keeps the turn authorization when the path does not exist', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const { state, deps } = createHarness({ stateDirectory: runtime });
+  const adapter = await createCopilotAdapter(baseConfig(workspace, path.join(root, 'copilot')), deps);
+  t.after(() => adapter.stop());
+  await mkdir(path.join(workspace, 'lark_file'));
+  await writeFile(path.join(workspace, 'lark_file', '报告.md'), 'synthetic');
+  const statuses = [];
+  state.onTurn = async (session) => {
+    const handler = state.sessionConfigs[0].tools.definitions
+      .find((tool) => tool.name === 'send_file_to_chat').handler;
+    const context = { sessionId: session.sessionId };
+    statuses.push((await handler({ relativePath: '报告.md' }, context)).status);
+    statuses.push((await handler({ relativePath: 'lark_file/报告.md' }, context)).status);
+    return { data: { content: 'done' } };
+  };
+  const sends = [];
+  await adapter.ask('发给我', undefined, async (file) => {
+    sends.push(file);
+    return 'sent';
+  });
+  assert.deepEqual(statuses, ['not_found', 'sent']);
+  assert.deepEqual(sends, ['lark_file/报告.md']);
 });
 
 test('adapter continues one session and serializes concurrent asks without delta cross-talk', async (t) => {

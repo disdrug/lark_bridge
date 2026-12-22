@@ -172,7 +172,7 @@ export async function main({
     }
 
     try {
-      feishu = createFeishu(config);
+      feishu = createFeishu(config, { logger });
       copilot = await createCopilot(config);
       const stateDirectory = path.join(path.dirname(configPath), 'state');
       bridge = await createBridge({

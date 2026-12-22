@@ -405,7 +405,7 @@ test('飞书 post 把正文、PPT 和行内图片合并到同一轮，资源与�
   assert.equal(fileSends.length, 0);
 });
 
-test('只有本轮本人自然语言索要文件时才提供回传，使用原私聊和同一套路径校验', async (t) => {
+test('每轮都提供回传能力，使用原私聊和同一套路径校验', async (t) => {
   const name = '演示 文稿.pptx';
   const bytes = Buffer.from('synthetic attachment');
   const grants = [];
@@ -414,7 +414,7 @@ test('只有本轮本人自然语言索要文件时才提供回传，使用原�
     async modelHandler(prompt, _onDelta, _calls, sendFile) {
       const message = JSON.parse(prompt);
       grants.push(Boolean(sendFile));
-      if (sendFile) {
+      if (sendFile && message.text === '能不能把刚才的演示发给我？') {
         outcomes.push(await sendFile(name, () => true));
       }
       return message.text;
@@ -431,11 +431,11 @@ test('只有本轮本人自然语言索要文件时才提供回传，使用原�
     }));
   }
   await h.bridge.flush();
-  assert.deepEqual(grants, [false, false, false, true, false, true]);
-  assert.deepEqual(outcomes, ['sent', 'sent']);
+  assert.deepEqual(grants, [true, true, true, true, true, true]);
+  assert.deepEqual(outcomes, ['sent']);
   assert.deepEqual(h.calls.modelPrompts.map((p) => JSON.parse(p).text), texts);
   const expected = { chatId: OWNER_CHAT_ID, fileName: name, data: bytes };
-  assert.deepEqual(h.calls.fileSends, [expected, expected]);
+  assert.deepEqual(h.calls.fileSends, [expected]);
 });
 
 test('自然语言回传不能越界、读取敏感文件或在取消后发送', async (t) => {

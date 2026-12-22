@@ -13,7 +13,8 @@ const CONFIG_KEYS = new Set([
   "copilotPath",
 ]);
 
-export const WORKSPACE_FILES_DIRECTORY = "lark_file";
+// 本地定制：文件工具根目录即整个工作区（上游默认为 "lark_file" 子目录）。
+export const WORKSPACE_FILES_DIRECTORY = ".";
 const MANAGED_WORKING_DIRECTORY_NAME = "workspace";
 const PLACEHOLDER_PATTERN =
   /^(?:<[^>]*>|(?:your|replace|change)[_-].*|placeholder(?:[_-].*)?|example(?:[_-].*)?|dummy(?:[_-].*)?|test(?:[_-].*)?|todo(?:[_-].*)?)$/i;

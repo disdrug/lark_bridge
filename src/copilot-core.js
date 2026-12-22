@@ -785,8 +785,7 @@ export async function createCopilotAdapter(config, deps) {
   );
   if (
     hasSeparateWorkingDirectory &&
-    (fileRootRelative.length === 0 ||
-      fileRootRelative === '..' ||
+    (fileRootRelative === '..' ||
       fileRootRelative.startsWith(`..${path.sep}`) ||
       path.isAbsolute(fileRootRelative))
   ) {
