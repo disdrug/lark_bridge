@@ -1437,6 +1437,43 @@ test('/new is serialized with prompts and uses the single copilot session', asyn
   await harness.bridge.stop();
 });
 
+test('trimmed Chinese menu-name aliases reuse /new and /sessions without capturing ordinary text', async (t) => {
+  const opened = [];
+  const harness = await createHarness(t, {
+    sessionIntegration: {
+      async openSessions(input) {
+        opened.push(input);
+        return { kind: 'list', items: [] };
+      },
+      recordTurn() {},
+    },
+  });
+  const sendText = (messageId, text) => harness.bridge.onEvent(rawEvent({
+    messageId,
+    content: JSON.stringify({ text }),
+  }));
+
+  sendText('om_alias_new', ' \t新建会话\n');
+  sendText('om_alias_sessions', '  切换会话  ');
+  sendText('om_slash_new', ' /new ');
+  sendText('om_slash_sessions', ' /sessions ');
+  sendText('om_phrase_new', '请帮我新建会话');
+  sendText('om_phrase_sessions', '我想切换会话');
+  await harness.bridge.flush();
+
+  assert.equal(harness.calls.copilot.resets, 2);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(harness.calls.copilot.prompts, [
+    '请帮我新建会话',
+    '我想切换会话',
+  ]);
+  assert.deepEqual(harness.calls.feishu.texts, [
+    { chatId: 'oc_chat_1', text: '已新建会话' },
+    { chatId: 'oc_chat_1', text: '已新建会话' },
+  ]);
+  await harness.bridge.stop();
+});
+
 test('reset failure is sanitized and queued work continues', async (t) => {
   const canary = 'CANARY_RESET_FAILURE';
   const harness = await createHarness(t, {

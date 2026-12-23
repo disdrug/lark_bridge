@@ -1067,11 +1067,16 @@ export async function createBridge(options) {
     }
   }
 
+  function canonicalTextCommand(text) {
+    const command = text.trim();
+    if (command === '/new' || command === '新建会话') return '/new';
+    if (command === '/sessions' || command === '切换会话') return '/sessions';
+    return null;
+  }
+
   function isOrdinaryTextTask(task) {
     const text = parsedTextContent(task);
-    if (text === null) return false;
-    const command = text.trim();
-    return command !== '/new' && command !== '/sessions';
+    return text !== null && canonicalTextCommand(text) === null;
   }
 
   function isPromptlessAttachment(task) {
@@ -1143,12 +1148,12 @@ export async function createBridge(options) {
       return;
     }
 
-    const trimmed = parsed.text.trim();
-    if (trimmed === '/new') {
+    const command = canonicalTextCommand(parsed.text);
+    if (command === '/new') {
       await handleReset(messageTarget(task.chatId), task);
       return;
     }
-    if (trimmed === '/sessions') {
+    if (command === '/sessions') {
       await handleSessions(task);
       return;
     }
