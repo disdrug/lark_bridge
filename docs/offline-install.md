@@ -4,9 +4,10 @@
 - 调研/实施日期：2026-12-23
 - 范围：macOS arm64 与 x64；ZIP 与 PKG 按架构生成，DMG 仍仅做方案调研。
 - 已确认决策：ZIP 与 PKG 携带 Node、SDK 和已安装的项目生产依赖，完全不携带 Copilot CLI；源码仓库只提交生成器、测试、脚本入口和文档，不提交大包。
+- 获取方式：从 [v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的资产；若尚未列出，使用源码安装。修复 `src/config.js` 打包白名单前生成的 ZIP/PKG 缺少运行时必需文件，不可用于安装、升级或分发。
 - “离线”的边界：安装包载荷安装时不依赖 npm 或网络下载 Node/依赖。目标 Mac 必须已有可用的系统 Copilot CLI，缺少时由用户在已有 npm 的环境执行唯一安装命令 `npm install -g @github/copilot`；首次登录、飞书长连接和模型调用仍需联网。
 
-## 1. 已交付方案
+## 1. 打包实现与当前状态
 
 `scripts/build-offline.js` 在开发机生成两个架构的 ZIP：
 
@@ -37,9 +38,9 @@ npm run build:offline -- --arch x64
 npm run test:offline-build
 ```
 
-fixture 已覆盖：两个架构产物、确定性重复构建、ZIP 条目和 CRC/权限、根目录白名单、`安装.command` 内容、`status-mac.sh`/`uninstall-mac.sh`、许可证/notices、manifest、`SHA256SUMS`、禁止本机配置进入包、错误 Mach-O 架构拒绝。
+fixture 覆盖两个架构产物、确定性重复构建、ZIP 条目和 CRC/权限、根目录白名单、`安装.command` 内容、`status-mac.sh`/`uninstall-mac.sh`、许可证/notices、manifest、`SHA256SUMS`、禁止本机配置进入包和错误 Mach-O 架构拒绝。此前校验未要求运行时 `src/config.js`，因此漏包没有被发现；修复后必须把 `src/config.js` 和核心运行时入口列为必需项，并在缺少时直接失败。
 
-已使用官方缓存做过一次结构实建：arm64/x64 ZIP 均成功生成并通过外部解包、全量 `SHA256SUMS`、manifest 解析、权限和 Mach-O 架构复核；最终逻辑冻结后仍需用同一缓存重打发布候选包。
+此前做过一次结构实建并通过外部解包、全量 `SHA256SUMS`、manifest、权限和 Mach-O 架构复核，但其产物缺少 `src/config.js`，不能作为可用发布候选。修复后必须重新构建并复验。
 
 ## 2. ZIP 目录与安装器契约
 
@@ -75,7 +76,7 @@ LarkBridge/
 应用文件只从以下白名单读取：
 
 - 固定文件：`package.json`、`package-lock.json`、`prompt.md`、`scripts/install-mac.sh`、`scripts/install.js`、`scripts/status-mac.sh`、`scripts/uninstall-mac.sh`；
-- `src/**/*.js`，但排除已废弃的 `src/delivery.js` 与 `src/copilot-tools.js`；
+- `src/**/*.js`，排除已废弃的 `src/delivery.js` 与 `src/copilot-tools.js`；其中 `src/config.js` 是运行时必需文件，必须包含，敏感配置过滤只能针对真实配置或密钥文件，不能误排除源码；
 - `scripts/lib/**` 中扩展名为 `.js`、`.json`、`.applescript`、`.sh`、`.plist` 的普通文件；
 - 生成项：`安装.command`、`runtime/bin/node`、目标架构 `node_modules`、`licenses/`、`THIRD_PARTY_NOTICES.md`、`offline-manifest.json`、`SHA256SUMS`。ZIP 与 PKG 均不包含 Copilot CLI。
 

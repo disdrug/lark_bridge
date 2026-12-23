@@ -5,6 +5,7 @@
 - 分发范围：无 Developer ID 的组织内测预发布
 - 构建工具：Apple 原生 `pkgbuild`、`productbuild`、`pkgutil`、`lipo`、`plutil`、`ditto`、`shasum`
 - 生成器入口：`bash scripts/build-pkg.sh arm64` 或 `bash scripts/build-pkg.sh x64`
+- 获取方式：从 [v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的 PKG；若尚未列出资产，使用源码安装。修复 `src/config.js` 打包漏项前生成的 ZIP/PKG 均不合格，不得分发或作为升级输入。
 
 ## 1. 构建接口与产物
 
@@ -53,6 +54,7 @@ artifacts/pkg/LarkBridge-0.1.2-macos-x64.pkg
 7. 核对 `offline-manifest.json`、载荷内 `package.json` 和仓库 `package.json` 的版本一致，manifest 架构与命令参数一致。
 8. 使用 `lipo -archs` 核对 `runtime/bin/node` 的真实 Mach-O 架构，`arm64` 只接受 `arm64`，`x64` 只接受 `x86_64`。ZIP 与 PKG 不包含 `runtime/bin/copilot`。
 9. 确认官方 ZIP 中的 `scripts/lib/select-node.sh` 存在且导出 `resolve_larkbridge_node`，并确认 `scripts/install-mac.sh` 继续引用该文件。
+10. 确认载荷包含运行时 `src/config.js` 和核心 `src/` 入口；缺少任一必需文件立即失败。此前缺 `src/config.js` 的候选不得继续构建、分发或作为输入。
 
 ## 3. .app 载荷布局与配置入口
 
@@ -262,7 +264,7 @@ bash scripts/build-pkg.sh x64
 - `pkgutil --check-signature` 明确显示 `Status: no signature`。
 - `pkgutil --expand-full` 后没有 Scripts 目录或任何系统安装脚本。
 - 系统载荷只出现在 `/Applications/LarkBridge.app`，没有 `Users/`、LaunchAgent 或配置文件。
-- 载荷根为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`。
+- 载荷根为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`，且包含运行时 `src/config.js`。
 - `runtime/bin/node` 的 `lipo -archs` 匹配 `arm64` 或 `x86_64`，载荷中不存在 `runtime/bin/copilot`。
 - 在载荷根运行 `shasum -a 256 -c SHA256SUMS` 全部通过。
 
@@ -284,6 +286,6 @@ bash scripts/build-pkg.sh x64
 ### 7.3 GitHub 托管 Intel 实测、个人 Mac 首次测试与当前决策
 
 - GitHub 托管 Intel macOS 15 第 2 次构建的旧候选已完成 PKG 构建和系统安装，随包 Node 可用，但包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。该失败属于 GitHub 托管 Intel 构建。
-- 个人 Mac 是 arm64，系统 Copilot 可用。个人 Mac 首次测试为 `351/367`，其中 14 项来自临时目录路径别名，2 项来自真实 Copilot 干扰；两类问题已在 `92e738d` 修复，当前复测中。
+- 个人 Mac 是 arm64，系统 Copilot 可用。首次测试为 `351/367`，其中 14 项来自临时目录路径别名，2 项来自真实 Copilot 干扰；两类问题已在 `92e738d` 修复。后续 Mac 实测 `377/377` 通过，并已升级到 `602a508` 核验运行文件与中文菜单指令。
 - 内置 Copilot 失败与个人 Mac 测试分开记录。当前 ZIP 与 PKG 完全移除 Copilot CLI，只携带 Node、SDK 和生产依赖。已有可用系统 CLI 直接复用；缺少时由用户在已有 npm 的环境执行 `npm install -g @github/copilot`，登录另按提示完成。
-- 新打包方案尚未完成个人 Mac 复测。不承诺所有 Intel 版本兼容；在复测和预览构建通过前不得发布或记录为验证通过。
+- 打包器修复 `src/config.js` 漏项后仍需重新生成双架构包并完成真实安装验收；此前源码升级结果不能替代安装包验收。不承诺所有 Intel 版本兼容。

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
@@ -14,6 +15,7 @@ import {
   pruneBundledCopilotRuntimePackages,
   readZipEntry,
 } from "../scripts/build-offline.js";
+import { REQUIRED_RUNTIME_FILES } from "../scripts/lib/offline.js";
 
 const REPO_ROOT_FROM_TEST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -32,6 +34,22 @@ async function createPackage(root, relative, packageJson, files = {}) {
 
 function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
+}
+
+async function extractZip(zipPath, destination) {
+  const entries = await inspectZip(zipPath);
+  for (const entry of entries) {
+    const relative = entry.name.replace(/\/$/u, "");
+    if (!relative) continue;
+    const target = path.join(destination, ...relative.split("/"));
+    if (entry.name.endsWith("/")) {
+      await fsp.mkdir(target, { recursive: true });
+      continue;
+    }
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await fsp.writeFile(target, await readZipEntry(zipPath, entries, entry.name));
+  }
+  return path.join(destination, "LarkBridge");
 }
 
 async function createFixture({ version = "0.1.2" } = {}) {
@@ -81,6 +99,15 @@ async function createFixture({ version = "0.1.2" } = {}) {
   await writeFile(sourceRoot, "prompt.md", "prompt {{WORKSPACE_PATH}}\n");
   await writeFile(sourceRoot, "src/index.js", "export {};\n");
   await writeFile(sourceRoot, "src/bridge.js", "export const bridge = true;\n");
+  for (const relative of REQUIRED_RUNTIME_FILES) {
+    if (
+      relative.startsWith("src/") &&
+      relative !== "src/index.js" &&
+      relative !== "src/bridge.js"
+    ) {
+      await writeFile(sourceRoot, relative, "export {};\n");
+    }
+  }
   await writeFile(sourceRoot, "src/delivery.js", "throw new Error('retired');\n");
   await writeFile(sourceRoot, "src/copilot-tools.js", "throw new Error('retired');\n");
   await writeFile(sourceRoot, "scripts/install-mac.sh", "#!/bin/sh\nexit 0\n");
@@ -91,6 +118,9 @@ async function createFixture({ version = "0.1.2" } = {}) {
   await writeFile(sourceRoot, "scripts/lib/close-terminal-tab.applescript", "return\n");
   await writeFile(sourceRoot, "config.json", '{"secret":"must-not-ship"}\n');
   await writeFile(sourceRoot, "src/config.json", '{"secret":"must-not-ship"}\n');
+  await writeFile(sourceRoot, "src/config.local.js", "throw new Error('not shipped');\n");
+  await writeFile(sourceRoot, "src/secrets.js", "throw new Error('not shipped');\n");
+  await writeFile(sourceRoot, "scripts/lib/config.js", "throw new Error('not shipped');\n");
   await writeFile(sourceRoot, ".env", "SECRET=not-shipped\n");
   await writeFile(sourceRoot, ".git/HEAD", "ref: refs/heads/main\n");
   await writeFile(sourceRoot, "test/hidden.test.js", "throw new Error('not shipped');\n");
@@ -165,6 +195,29 @@ async function createFixture({ version = "0.1.2" } = {}) {
   };
 }
 
+async function createRepositoryFixture() {
+  const fixture = await createFixture({ version: "0.1.2" });
+  await fsp.rm(fixture.sourceRoot, { recursive: true, force: true });
+  await fsp.mkdir(fixture.sourceRoot, { recursive: true });
+  for (const relative of ["package.json", "package-lock.json", "prompt.md"]) {
+    await fsp.copyFile(
+      path.join(REPO_ROOT_FROM_TEST, relative),
+      path.join(fixture.sourceRoot, relative),
+    );
+  }
+  for (const directory of ["src", "scripts"]) {
+    await fsp.cp(
+      path.join(REPO_ROOT_FROM_TEST, directory),
+      path.join(fixture.sourceRoot, directory),
+      { recursive: true },
+    );
+  }
+  await writeFile(fixture.sourceRoot, "config.json", '{"secret":"must-not-ship"}\n');
+  await writeFile(fixture.sourceRoot, "src/config.json", '{"secret":"must-not-ship"}\n');
+  await writeFile(fixture.sourceRoot, ".env", "SECRET=not-shipped\n");
+  return fixture;
+}
+
 test("package, lockfile, README, and downloader share the 0.1.2 release version", async () => {
   const packageJson = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package.json"), "utf8"));
   const lock = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package-lock.json"), "utf8"));
@@ -234,8 +287,6 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
         "LarkBridge/package.json",
         "LarkBridge/package-lock.json",
         "LarkBridge/prompt.md",
-        "LarkBridge/src/index.js",
-        "LarkBridge/src/bridge.js",
         "LarkBridge/scripts/install.js",
         "LarkBridge/scripts/lib/common.js",
         "LarkBridge/scripts/status-mac.sh",
@@ -253,10 +304,16 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
       ]) {
         assert.ok(byName.has(required), `missing ${required}`);
       }
+      for (const relative of REQUIRED_RUNTIME_FILES) {
+        assert.ok(byName.has(`LarkBridge/${relative}`), `missing ${relative}`);
+      }
 
       for (const forbidden of [
         "LarkBridge/config.json",
         "LarkBridge/src/config.json",
+        "LarkBridge/src/config.local.js",
+        "LarkBridge/src/secrets.js",
+        "LarkBridge/scripts/lib/config.js",
         "LarkBridge/src/delivery.js",
         "LarkBridge/src/copilot-tools.js",
         "LarkBridge/.env",
@@ -337,6 +394,69 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
       rerun.artifacts.map((artifact) => artifact.sha256),
       result.artifacts.map((artifact) => artifact.sha256),
     );
+  } finally {
+    await fsp.rm(fixture.workspace, { recursive: true, force: true });
+  }
+});
+
+test("offline ZIP runs its packaged installer and loads the Chinese-menu runtime", async () => {
+  const fixture = await createRepositoryFixture();
+  try {
+    const result = await buildOfflineArtifacts({
+      sourceRoot: fixture.sourceRoot,
+      outputDir: fixture.outputDir,
+      cacheDir: fixture.cacheDir,
+      archs: ["arm64"],
+      prepareInputs: fixture.prepareInputs,
+      stageDependencies: fixture.stageDependencies,
+    });
+    const extractedRoot = await extractZip(
+      result.artifacts[0].zipPath,
+      path.join(fixture.workspace, "extracted"),
+    );
+
+    const help = spawnSync(
+      process.execPath,
+      [path.join(extractedRoot, "scripts", "install.js"), "--help"],
+      { cwd: extractedRoot, encoding: "utf8" },
+    );
+    assert.equal(help.status, 0, `${help.stdout}\n${help.stderr}`);
+    assert.match(help.stdout, /Usage:/);
+
+    const smoke = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `
+          import assert from "node:assert/strict";
+          import { readFile } from "node:fs/promises";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const root = process.argv[1];
+          const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+          assert.equal(pkg.version, "0.1.2");
+          const load = (relative) => import(pathToFileURL(path.join(root, relative)).href);
+          const configModule = await load("src/config.js");
+          const bridgeModule = await load("src/bridge.js");
+          const menuModule = await load("src/bridge-menu.js");
+          assert.equal(typeof configModule.validateConfig, "function");
+          assert.equal(typeof bridgeModule.createBridge, "function");
+          assert.equal(menuModule.MENU_EVENT_KEYS.newSession, "new_session");
+          assert.deepEqual(menuModule.taskForMenuKey("new_session"), { kind: "menu_reset" });
+          assert.match(menuModule.MENU_HELP_TEXT, /新建会话/);
+          const bridgeSource = await readFile(path.join(root, "src", "bridge.js"), "utf8");
+          assert.match(bridgeSource, /新建会话/);
+          assert.match(bridgeSource, /切换会话/);
+          process.stdout.write("PACKAGED_RUNTIME_OK\\n");
+        `,
+        extractedRoot,
+      ],
+      { cwd: extractedRoot, encoding: "utf8" },
+    );
+    assert.equal(smoke.status, 0, `${smoke.stdout}\n${smoke.stderr}`);
+    assert.match(smoke.stdout, /PACKAGED_RUNTIME_OK/);
   } finally {
     await fsp.rm(fixture.workspace, { recursive: true, force: true });
   }

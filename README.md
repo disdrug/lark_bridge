@@ -4,7 +4,7 @@ LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业
 
 ## v0.1.2 内测：下载并打开 PKG
 
-> **发布状态：尚未创建 GitHub Release。** `0.1.2` 目前是本地候选；只有完整回归通过、完成双架构 `publish=false` 构建并通过个人 Mac 隔离验收后，才会发布 `v0.1.2`。在此之前，下文的下载命令、GitHub URL 和分发资产尚不可用，请勿交付给用户。
+> **v0.1.2 内测预发布下载。** 请从 [GitHub v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的 PKG、校验文件和 `download-pkg.sh`；若页面尚未列出发布资产，请改用源码安装。早期缺少 `src/config.js` 的候选包不可安装、升级或分发。
 
 在 macOS“终端”中原样执行下面这一条命令。命令先下载固定 tag `v0.1.2` 的发布资产 `download-pkg.sh`，核对 README 固定的脚本 SHA-256，只有校验通过才执行。脚本会精确识别物理芯片（包括 Rosetta 下选择 arm64），从固定 GitHub 预发布地址下载对应 PKG 与同名 `.pkg.sha256`，严格校验 PKG 的 SHA-256 后打开 macOS 系统安装器；下载或校验失败时不会打开。
 
@@ -22,7 +22,7 @@ PKG 只通过 macOS 系统安装器安装只读应用 `/Applications/LarkBridge.
 
 > 更新 Lark Bridge 到 0.1.2，先读取 https://github.com/disdrug/lark_bridge/blob/main/README.md 并严格按其中固定校验流程下载和打开 PKG，等我在系统安装器中确认完成后打开 `/Applications/LarkBridge.app` 一次，或改用 README 中面向本机 Agent 的普通用户 `install-mac.sh --upgrade` 与状态核验步骤，保留已有规范配置、工作区、绑定身份和 LaunchAgent，不要使用 `--purge`。
 
-智能体必须读取上述线上 README，不能依据 `0.1.0` 旧目录中的过时说明自行升级。上方一键命令只负责下载、校验并打开 PKG，系统审批仍由用户在 macOS 系统安装器中手动确认。
+智能体必须读取上述线上 README，不能依据 `0.1.0` 旧目录中的过时说明自行升级。修复前生成的候选包和旧版本安装包不能代替 `0.1.2` 预发布页中的有效资产；若预发布页尚未列出资产，请改用源码安装。上方一键命令只负责下载、校验并打开 PKG，系统审批仍由用户在 macOS 系统安装器中手动确认。
 
 系统安装完成后，常规流程只需打开 `/Applications/LarkBridge.app` 一次。已有规范配置会自动沿用，不重复填写；全新用户按提示初始化。对已有配置的老用户，本机 Agent 的命令行等价步骤是：
 
@@ -58,7 +58,7 @@ PKG 只通过 macOS 系统安装器安装只读应用 `/Applications/LarkBridge.
 
 1. 当前登录用户的 macOS 桌面会话可用，Mac 能访问飞书、GitHub Copilot 和模型服务所需网络端点。
 2. 从源码安装时，Node.js 必须为 `22.12.0` 或更高版本。离线 ZIP 随包携带运行时，目标 Mac 不需要预装 Node。
-3. 优先复用本机已安装并持久登录的正式 GitHub Copilot CLI，运行时支持协议 4。ZIP 与 PKG 只携带 Node、SDK 和生产依赖，不携带 Copilot CLI。模型和推理参数沿用本机 CLI 当前配置与可用性，桥接不固定覆盖模型。
+3. 优先复用本机已安装并持久登录的正式 GitHub Copilot CLI，运行时支持协议 4。ZIP 与 PKG 只携带 Node、SDK 和生产依赖，不携带 Copilot CLI。Bridge 不提供固定默认型号，也不写入 `model` 或 `inference` 会话覆盖：新建会话沿用本机 Copilot CLI、账号与当前配置解析出的默认模型，可能是 `auto`，也可能是某个具体型号；恢复已有会话时沿用该会话保存的模型选择。模型配置入口在本机 Copilot CLI，不在 LarkBridge `config.json`。
 4. 已准备独立的企业自建应用机器人、应用权限、长连接事件和可用范围。
 5. 新装未绑定 `open_id` 时，飞书应用可用范围先只保留本人，避免首位有效私聊被其他人占用。
 
@@ -80,7 +80,7 @@ npm install -g @github/copilot
 
 安装后单独运行 `copilot --version` 复核版本；尚未登录时再运行 `copilot login`。完成后重新打开 `/Applications/LarkBridge.app`，源码仓库或解包目录重新运行 `./scripts/install-mac.sh`。不要使用 `sudo`。该命令依赖目标 Mac 已安装 npm，未对所有 Intel 版本完成实测，不承诺覆盖所有 Intel 版本兼容性。
 
-GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾包含 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试为 `351/367`，其中 14 项为临时目录路径别名、2 项为真实 Copilot 干扰，已在 `92e738d` 修复并复测中。当前方案不再打包 Copilot CLI。
+GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾包含 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试为 `351/367`，其中 14 项为临时目录路径别名、2 项为真实 Copilot 干扰，已在 `92e738d` 修复并复测通过；当前方案不再打包 Copilot CLI。个人 Mac 上后续实测 `377/377` 通过，并已升级到 `602a508` 核验运行文件与中文菜单指令；该源码验收结果不能替代修复后 ZIP/PKG 的真实安装验收。
 
 ## v0.1.2 发布说明与分发资产
 

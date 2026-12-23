@@ -106,9 +106,9 @@ jobs:
           REMOTE_URL="https://github.com/${GITHUB_REPOSITORY}.git"
           TAG_REFS="$(git ls-remote --tags "$REMOTE_URL" "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
           if [[ -n "$TAG_REFS" ]]; then
-            TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | awk -v peeled="refs/tags/${TAG}^{}" '$2 == peeled {print $1}')"
+            TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | LC_ALL=C awk -v peeled="refs/tags/${TAG}^{}" '$2 == peeled {print $1}')"
             if [[ -z "$TAG_COMMIT" ]]; then
-              TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | awk -v plain="refs/tags/${TAG}" '$2 == plain {print $1}')"
+              TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | LC_ALL=C awk -v plain="refs/tags/${TAG}" '$2 == plain {print $1}')"
             fi
             if [[ "$TAG_COMMIT" != "$RELEASE_SHA" ]]; then
               echo "::error::Existing tag $TAG points to $TAG_COMMIT, not $RELEASE_SHA."
@@ -216,14 +216,14 @@ jobs:
             exit 1
           fi
           ZIP_ENTRY_LIST="$SANDBOX/offline-zip-entries.txt"
-          /usr/bin/unzip -Z1 "$ZIP_PATH" > "$ZIP_ENTRY_LIST"
+          LC_ALL=C /usr/bin/unzip -Z1 "$ZIP_PATH" > "$ZIP_ENTRY_LIST"
           if [[ ! -s "$ZIP_ENTRY_LIST" ]]; then
             echo "::error::Offline ZIP entry listing is empty."
             exit 1
           fi
           FORBIDDEN_COPILOT_ENTRY='(^|/)(runtime/bin/copilot[^/]*|copilot(\.exe)?|copilot-runtime(\.exe)?|node_modules/@github/copilot[^/]*|node_modules/@microsoft/copilot-sdk-[^/]+|node_modules/copilot|node_modules/copilot-(darwin|linux|linuxmusl|win32)[^/]*|licenses/copilot|licenses/npm/microsoft__copilot-sdk-(darwin|linux|linuxmusl|win32)[^/]*|licenses/npm/github__copilot(@|-)[^/]*)(/|$)'
           FORBIDDEN_GREP_STATUS=0
-          grep -E "$FORBIDDEN_COPILOT_ENTRY" "$ZIP_ENTRY_LIST" >/dev/null || FORBIDDEN_GREP_STATUS=$?
+          LC_ALL=C grep -E "$FORBIDDEN_COPILOT_ENTRY" "$ZIP_ENTRY_LIST" >/dev/null || FORBIDDEN_GREP_STATUS=$?
           if [[ "$FORBIDDEN_GREP_STATUS" -eq 0 ]]; then
             echo "::error::Offline ZIP contains a forbidden bundled Copilot CLI binary, CLI package, Copilot SDK platform package, or Copilot CLI license."
             exit 1
@@ -232,7 +232,7 @@ jobs:
             exit 1
           fi
           SDK_GREP_STATUS=0
-          grep -E '(^|/)node_modules/@microsoft/copilot-sdk/package\.json$' "$ZIP_ENTRY_LIST" >/dev/null || SDK_GREP_STATUS=$?
+          LC_ALL=C grep -E '(^|/)node_modules/@microsoft/copilot-sdk/package\.json$' "$ZIP_ENTRY_LIST" >/dev/null || SDK_GREP_STATUS=$?
           if [[ "$SDK_GREP_STATUS" -eq 1 ]]; then
             echo "::error::Offline ZIP is missing the required @microsoft/copilot-sdk package."
             exit 1
@@ -240,13 +240,29 @@ jobs:
             echo "::error::Failed to verify required @microsoft/copilot-sdk package (grep exit code $SDK_GREP_STATUS)."
             exit 1
           fi
-          MANIFEST_ENTRIES="$(awk '/\/offline-manifest\.json$/ {print}' "$ZIP_ENTRY_LIST")"
-          MANIFEST_COUNT="$(printf '%s\n' "$MANIFEST_ENTRIES" | sed '/^$/d' | wc -l | tr -d ' ')"
-          if [[ "$MANIFEST_COUNT" -ne 1 ]]; then
-            echo "::error::Offline ZIP must contain exactly one offline-manifest.json, found $MANIFEST_COUNT."
+          MANIFEST_COUNT_FILE="$SANDBOX/offline-manifest-count.txt"
+          MANIFEST_GREP_STATUS=0
+          LC_ALL=C grep -Fxc 'LarkBridge/offline-manifest.json' "$ZIP_ENTRY_LIST" > "$MANIFEST_COUNT_FILE" || MANIFEST_GREP_STATUS=$?
+          if [[ "$MANIFEST_GREP_STATUS" -gt 1 ]]; then
+            echo "::error::Failed to locate trusted offline manifest entry (grep exit code $MANIFEST_GREP_STATUS)."
             exit 1
           fi
-          /usr/bin/unzip -p "$ZIP_PATH" "$MANIFEST_ENTRIES" > "$SANDBOX/offline-manifest.json"
+          MANIFEST_COUNT="$(LC_ALL=C tr -d '[:space:]' < "$MANIFEST_COUNT_FILE")"
+          if [[ "$MANIFEST_COUNT" != "1" ]]; then
+            echo "::error::Offline ZIP must contain exactly one trusted manifest entry LarkBridge/offline-manifest.json, found ${MANIFEST_COUNT:-empty}."
+            exit 1
+          fi
+          MANIFEST_PATH="$SANDBOX/offline-manifest.json"
+          UNZIP_MANIFEST_STATUS=0
+          LC_ALL=C /usr/bin/unzip -p "$ZIP_PATH" 'LarkBridge/offline-manifest.json' > "$MANIFEST_PATH" || UNZIP_MANIFEST_STATUS=$?
+          if [[ "$UNZIP_MANIFEST_STATUS" -ne 0 ]]; then
+            echo "::error::Failed to extract LarkBridge/offline-manifest.json from offline ZIP (unzip exit code $UNZIP_MANIFEST_STATUS)."
+            exit 1
+          fi
+          if [[ ! -s "$MANIFEST_PATH" ]]; then
+            echo "::error::Extracted LarkBridge/offline-manifest.json is empty."
+            exit 1
+          fi
           "$NODE_BIN" -e '
           const fs = require("node:fs");
           const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -258,7 +274,21 @@ jobs:
             console.error("offline-manifest.json still describes a bundled Copilot CLI or Copilot SDK platform package");
             process.exit(1);
           }
-          ' "$SANDBOX/offline-manifest.json"
+          ' "$MANIFEST_PATH"
+          OFFLINE_EXTRACT_DIR="$SANDBOX/offline-extracted"
+          /usr/bin/ditto -x -k "$ZIP_PATH" "$OFFLINE_EXTRACT_DIR"
+          OFFLINE_PAYLOAD_ROOT="$OFFLINE_EXTRACT_DIR/LarkBridge"
+          if [[ ! -x "$OFFLINE_PAYLOAD_ROOT/scripts/install-mac.sh" || ! -x "$OFFLINE_PAYLOAD_ROOT/runtime/bin/node" ]]; then
+            echo "::error::Offline ZIP installer or bundled Node is missing or not executable."
+            exit 1
+          fi
+          env -i \
+            HOME="$HOME_DIR" \
+            TMPDIR="$TMP_DIR" \
+            PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+            CI=true \
+            LC_ALL=C \
+            "$OFFLINE_PAYLOAD_ROOT/scripts/install-mac.sh" --help >/dev/null
 
       - name: Build native PKG after the offline ZIP
         shell: bash
@@ -316,7 +346,7 @@ jobs:
           SIGNATURE_STATUS=$?
           set -e
           cat "$INSPECT_ROOT/signature.txt"
-          if ! grep -q 'Status: no signature' "$INSPECT_ROOT/signature.txt"; then
+          if ! LC_ALL=C grep -q 'Status: no signature' "$INSPECT_ROOT/signature.txt"; then
             echo "::error::This internal prerelease must be unsigned and unnotarized, but pkgutil did not report no signature."
             exit 1
           fi
@@ -500,6 +530,15 @@ jobs:
             CI=true \
             LC_ALL=C \
             "$INSTALLED_APP_ROOT/scripts/install-mac.sh" --help >/dev/null
+          env -i \
+            HOME="$HOME_DIR" \
+            COPILOT_HOME="$HOME_DIR/.copilot" \
+            XDG_CONFIG_HOME="$HOME_DIR/.config" \
+            TMPDIR="$TMP_DIR" \
+            PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+            CI=true \
+            LC_ALL=C \
+            "$INSTALLED_NODE" "$INSTALLED_APP_ROOT/scripts/install.js" --help >/dev/null
 
           PAYLOAD_SMOKE="$SANDBOX/payload-smoke.mjs"
           cat > "$PAYLOAD_SMOKE" <<'NODE'
@@ -527,11 +566,20 @@ jobs:
           const load = (relative) => import(pathToFileURL(path.join(appRoot, relative)).href);
           const entry = await load("src/index.js");
           const configModule = await load("src/config.js");
+          const bridgeModule = await load("src/bridge.js");
+          const menuModule = await load("src/bridge-menu.js");
           const filesModule = await load("src/files.js");
           const ownerModule = await load("src/owner-binding.js");
           assert.equal(typeof entry.createJsonLogger, "function");
           assert.equal(typeof entry.main, "function");
           assert.equal(typeof configModule.validateConfig, "function");
+          assert.equal(typeof bridgeModule.createBridge, "function");
+          assert.equal(menuModule.MENU_EVENT_KEYS.newSession, "new_session");
+          assert.deepEqual(menuModule.taskForMenuKey("new_session"), { kind: "menu_reset" });
+          assert.match(menuModule.MENU_HELP_TEXT, /新建会话/);
+          const bridgeSource = await readFile(path.join(appRoot, "src", "bridge.js"), "utf8");
+          assert.match(bridgeSource, /新建会话/);
+          assert.match(bridgeSource, /切换会话/);
           assert.equal(typeof filesModule.resolveWorkspacePath, "function");
           assert.equal(typeof ownerModule.createOwnerBinding, "function");
 
@@ -608,7 +656,7 @@ jobs:
         run: |
           set -euo pipefail
           PKG_NAME="LarkBridge-${VERSION}-macos-${ARCH}.pkg"
-          PKG_SHA="$(awk '{print $1}' "artifacts/pkg/$PKG_NAME.sha256")"
+          PKG_SHA="$(LC_ALL=C awk '{print $1}' "artifacts/pkg/$PKG_NAME.sha256")"
           BUNDLE="artifacts/release-bundle-${ARCH}"
           rm -rf "$BUNDLE"
           mkdir -p "$BUNDLE"
@@ -707,7 +755,7 @@ jobs:
               echo "::error::Missing $ARCH package or SHA-256 sidecar."
               exit 1
             fi
-            ACTUAL_SHA="$(sha256sum "$DIR/$PKG_NAME" | awk '{print $1}')"
+            ACTUAL_SHA="$(sha256sum "$DIR/$PKG_NAME" | LC_ALL=C awk '{print $1}')"
             METADATA_SHA="$(jq -er .pkgSha256 "$METADATA")"
             if [[ "$ACTUAL_SHA" != "$METADATA_SHA" ]]; then
               echo "::error::$PKG_NAME changed after build verification."
@@ -745,9 +793,9 @@ jobs:
           REMOTE_URL="https://github.com/${GITHUB_REPOSITORY}.git"
           TAG_REFS="$(git ls-remote --tags "$REMOTE_URL" "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
           if [[ -n "$TAG_REFS" ]]; then
-            TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | awk -v peeled="refs/tags/${TAG}^{}" '$2 == peeled {print $1}')"
+            TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | LC_ALL=C awk -v peeled="refs/tags/${TAG}^{}" '$2 == peeled {print $1}')"
             if [[ -z "$TAG_COMMIT" ]]; then
-              TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | awk -v plain="refs/tags/${TAG}" '$2 == plain {print $1}')"
+              TAG_COMMIT="$(printf '%s\n' "$TAG_REFS" | LC_ALL=C awk -v plain="refs/tags/${TAG}" '$2 == plain {print $1}')"
             fi
             if [[ "$TAG_COMMIT" != "$RELEASE_SHA" ]]; then
               echo "::error::Existing tag $TAG points to $TAG_COMMIT, not $RELEASE_SHA. Refusing to publish."

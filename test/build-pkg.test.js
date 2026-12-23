@@ -67,6 +67,14 @@ async function expectedPayloadPaths(extractRoot) {
   return [".", ...[...paths].sort((left, right) => left.localeCompare(right, "en")).map((entry) => `./${entry}`)];
 }
 
+function invalidByteZipMember(prefix, suffix) {
+  return Buffer.concat([
+    Buffer.from(prefix, "utf8"),
+    Buffer.from([0xff]),
+    Buffer.from(suffix, "utf8"),
+  ]);
+}
+
 function fakeTool(name, body) {
   return `#!/bin/bash\nset -euo pipefail\nSELF_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd -P)\n${body}\n`;
 }
@@ -82,6 +90,8 @@ if [ "$1" != "-Z1" ] || [ "$#" -ne 2 ]; then
   echo "unexpected unzip arguments" >&2
   exit 88
 fi
+mkdir -p "$SELF_DIR/capture"
+printf '%s' "\${LC_ALL:-}" > "$SELF_DIR/capture/unzip-locale.txt"
 cat "$SELF_DIR/zip-members.txt"
 `),
     ditto: fakeTool("ditto", `
@@ -395,7 +405,12 @@ async function createFixture(options = {}) {
     ...(await listTreeEntries(extractRoot)).map((entry) => `LarkBridge/${entry}`),
     ...(options.zipMembersExtra ?? []),
   ];
-  await writeFile(fakeBin, "zip-members.txt", `${zipMembers.join("\n")}\n`);
+  const zipMembersBytes = Buffer.from(`${zipMembers.join("\n")}\n`, "utf8");
+  await writeFile(
+    fakeBin,
+    "zip-members.txt",
+    Buffer.concat([zipMembersBytes, ...(options.rawZipExtraBuffers ?? [])]),
+  );
   if (options.failUnzip) await writeFile(fakeBin, "fail-unzip", "1\n");
   if (options.injectMetadataAfterExtract) {
     await writeFile(fakeBin, "inject-metadata-after-extract", "1\n");
@@ -433,6 +448,29 @@ async function createFixture(options = {}) {
   if (options.expandedSymlink) {
     await writeFile(fakeBin, "expand-full-symlink", `${options.expandedSymlink}\n`);
   }
+  if (options.failZipAwkScan) {
+    await writeFile(
+      fakeBin,
+      "awk",
+      fakeTool("awk", `
+COUNT_FILE="$SELF_DIR/zip-awk-count"
+COUNT=0
+if [ -f "$COUNT_FILE" ]; then COUNT=$(cat "$COUNT_FILE"); fi
+case "$*" in
+  *zip-members.txt*)
+    COUNT=$((COUNT + 1))
+    printf '%s' "$COUNT" > "$COUNT_FILE"
+    if [ "$COUNT" -eq ${Number(options.failZipAwkScan)} ]; then
+      echo "simulated ZIP awk failure" >&2
+      exit 2
+    fi
+    ;;
+esac
+exec /usr/bin/awk "$@"
+`),
+      0o755,
+    );
+  }
 
   return {
     workspace,
@@ -452,11 +490,15 @@ function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
-function runBuilder(fixture, arch = fixture.arch) {
+function runBuilder(fixture, arch = fixture.arch, environment = {}) {
   if (process.platform === "win32") {
+    const environmentCommands = Object.entries(environment).map(
+      ([name, value]) => `export ${name}=${shellQuote(value)}`,
+    );
     const command = [
       `cd ${shellQuote(toBashPath(fixture.repo))}`,
       `export PATH=${shellQuote(`${toBashPath(fixture.fakeBin)}:/usr/bin:/bin`)}`,
+      ...environmentCommands,
       `bash scripts/build-pkg.sh ${shellQuote(arch)}`,
     ].join(" && ");
     return spawnSync("bash", ["-c", command], { encoding: "utf8" });
@@ -470,6 +512,7 @@ function runBuilder(fixture, arch = fixture.arch) {
       env: {
         ...process.env,
         PATH: `${fixture.fakeBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        ...environment,
       },
     },
   );
@@ -492,12 +535,99 @@ test("build-pkg.sh is LF-only, macOS Bash 3.2 compatible, has no privilege or Ga
   assert.doesNotMatch(source, /--flatten(?:-full)?\b/);
   assert.doesNotMatch(source, /pkgutil --expand(?!-full)/);
   assert.doesNotMatch(source, /pkgutil --expand-full[^\n]*(INPUT_ZIP|APP_SOURCE|EXTRACT_DIR)/);
+  assert.doesNotMatch(source, /\bif\s+awk\b/);
+  assert.match(source, /UNZIP= UNZIPOPT= ZIPINFO= ZIPINFOOPT= LC_ALL="\$UNZIP_LOCALE" unzip -Z1/);
+  assert.doesNotMatch(source, /\biconv\b/);
+  assert.match(source, /LC_ALL=C awk -v expected="\$INPUT_ZIP_NAME"/);
+  assert.match(source, /LC_ALL=C awk[\s\S]*?\$APP_SOURCE\/SHA256SUMS/);
   const syntax = spawnSync(
     process.platform === "win32" ? "bash" : "/bin/bash",
     ["-n", toBashPath(BUILD_SCRIPT)],
     { encoding: "utf8" },
   );
   assert.equal(syntax.status, 0, syntax.stderr);
+});
+
+test("ZIP path checks preserve UTF-8 Chinese names under an explicit byte-safe pipeline", async () => {
+  const fixture = await createFixture();
+  try {
+    const result = runBuilder(fixture, fixture.arch, { LC_ALL: "C" });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const unzipLocale = await readCapture(fixture, "unzip-locale.txt");
+    assert.match(unzipLocale, /utf-?8/i, `unzip locale was ${unzipLocale}`);
+    assert.match(await readCapture(fixture, "pkgbuild-args.txt"), /^--root$/m);
+  } finally {
+    await fsp.rm(fixture.workspace, { recursive: true, force: true });
+  }
+});
+
+test("byte-mode ZIP checks do not reject safe member names containing non-UTF-8 bytes", async () => {
+  const fixture = await createFixture({
+    rawZipExtraBuffers: [invalidByteZipMember("LarkBridge/invalid-", "\n")],
+  });
+  try {
+    const result = runBuilder(fixture);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    await fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml"));
+  } finally {
+    await fsp.rm(fixture.workspace, { recursive: true, force: true });
+  }
+});
+
+test("non-UTF-8 bytes do not bypass traversal or AppleDouble member checks", async () => {
+  for (const [name, memberBytes, expected] of [
+    [
+      "traversal",
+      invalidByteZipMember("LarkBridge/invalid-", "/../outside\n"),
+      /offline ZIP contains an unsafe member path/,
+    ],
+    [
+      "AppleDouble metadata",
+      invalidByteZipMember("LarkBridge/invalid-", "/._evil\n"),
+      /offline ZIP contains AppleDouble or Finder metadata/,
+    ],
+  ]) {
+    const fixture = await createFixture({ rawZipExtraBuffers: [memberBytes] });
+    try {
+      const result = runBuilder(fixture);
+      assert.notEqual(result.status, 0, `${name} unexpectedly passed`);
+      assert.match(result.stderr, expected, `${name}: ${result.stderr}`);
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "ditto-called")),
+      );
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml")),
+      );
+    } finally {
+      await fsp.rm(fixture.workspace, { recursive: true, force: true });
+    }
+  }
+});
+
+test("ZIP awk scanner failures are explicit errors instead of clean scans", async () => {
+  for (const [scanNumber, expected] of [
+    [
+      1,
+      /unable to scan offline ZIP member paths for AppleDouble or Finder metadata \(awk exit 2\)/,
+    ],
+    [2, /unable to scan offline ZIP member paths for safety \(awk exit 2\)/],
+  ]) {
+    const fixture = await createFixture({ failZipAwkScan: scanNumber });
+    try {
+      const result = runBuilder(fixture);
+      assert.notEqual(result.status, 0, `awk failure ${scanNumber} unexpectedly passed`);
+      assert.match(result.stderr, /simulated ZIP awk failure/);
+      assert.match(result.stderr, expected);
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "ditto-called")),
+      );
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml")),
+      );
+    } finally {
+      await fsp.rm(fixture.workspace, { recursive: true, force: true });
+    }
+  }
 });
 
 test("arm64 build verifies inputs, installs only the app bundle, disables relocation, and emits checksummed unsigned PKG", async () => {

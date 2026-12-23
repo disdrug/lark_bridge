@@ -10,6 +10,8 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDeflateRaw, inflateRawSync } from "node:zlib";
 
+import { REQUIRED_RUNTIME_FILES } from "./lib/offline.js";
+
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 const FIXED_DOS_TIME = 0;
@@ -208,10 +210,10 @@ async function walkFiles(rootDirectory, options = {}) {
   return output.sort();
 }
 
-function isForbiddenSourceName(name) {
+function isForbiddenSourceName(name, packagedPath) {
   return (
     name.startsWith(".") ||
-    /^config(?:\.|$)/i.test(name) ||
+    (/^config(?:\.|$)/i.test(name) && packagedPath !== "src/config.js") ||
     /^(?:credentials?|secrets?)(?:\.|$)/i.test(name) ||
     /\.(?:env|pem|key|p12|pfx|log|sqlite|db)$/i.test(name)
   );
@@ -229,8 +231,13 @@ export async function collectWhitelistedSourceFiles(sourceRoot) {
     const extensionSet = new Set(rule.extensions);
     const nested = await walkFiles(root, {
       skipDirectories: new Set(["node_modules", ".git", "test", "tests", "coverage"]),
-      filter: (_relative, name) =>
-        !isForbiddenSourceName(name) && extensionSet.has(path.extname(name).toLowerCase()),
+      filter: (relative, name) => {
+        const packagedPath = `${rule.path}/${relative}`;
+        return (
+          !isForbiddenSourceName(name, packagedPath) &&
+          extensionSet.has(path.extname(name).toLowerCase())
+        );
+      },
     });
     for (const relative of nested) {
       const packagedPath = safeArchiveRelative(`${rule.path}/${relative}`);
@@ -1102,9 +1109,7 @@ async function verifyGeneratedArchive({ zipPath, version, arch, requiredModes })
   }
   const required = [
     `${ARCHIVE_ROOT}/`,
-    `${ARCHIVE_ROOT}/package.json`,
-    `${ARCHIVE_ROOT}/package-lock.json`,
-    `${ARCHIVE_ROOT}/prompt.md`,
+    ...REQUIRED_RUNTIME_FILES.map((relative) => `${ARCHIVE_ROOT}/${relative}`),
     `${ARCHIVE_ROOT}/runtime/bin/node`,
     `${ARCHIVE_ROOT}/node_modules/`,
     `${ARCHIVE_ROOT}/scripts/install-mac.sh`,

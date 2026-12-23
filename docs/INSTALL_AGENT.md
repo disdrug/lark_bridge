@@ -46,15 +46,15 @@
 9. 把桥接或本机 Copilot 描述为 Office/图片解析器。桥接没有内置 Office/图片解析，完整 Agent 能否处理取决于本机 Copilot CLI 和已授权工具。
 10. 复述已经暴露的凭据。发现真实 `appSecret` 等进入聊天、代码或工单时，立即停止安装并提醒员工在开发者后台重置或撤销授权。
 11. 宣称下载命令会代替员工点击系统安装器、自动完成系统审批或绕过 Gatekeeper。系统安装器、管理员审批和组织设备策略必须由用户按正规流程处理。
-12. 把已安装的 `0.1.0` 应用内旧脚本当作 `0.1.2` 升级载荷。旧文件只能重复旧版行为，必须先安装新版 PKG，之后才可使用新版应用内脚本修复用户域安装。
+12. 把已安装的 `0.1.0` 应用内旧脚本当作 `0.1.2` 升级载荷，或使用缺少 `src/config.js` 的 `0.1.2` ZIP/PKG。前者只能重复旧版行为；后者无法启动完整新版本。必须先取得修复并重新校验的 `0.1.2` 发布包，之后才可使用新版应用内脚本。
 13. 以 root 身份运行应用、安装器脚本、状态脚本或 `--upgrade`。系统和用户域升级必须保持当前登录普通用户身份，不得通过 `sudo` 模拟员工身份。
 
 ## 第一步：确认分发介质与运行前提
 
 先由员工确认使用哪一种介质：
 
-- **GitHub 预发布 PKG（0.1.2 内测）**：已有 `0.1.0` 用户优先使用仓库 README 的固定 SHA-256 一键命令，或双击已核对来源和 SHA-256 的 `LarkBridge-0.1.2-macos-<arch>.pkg`。系统安装器只把只读应用包安装到 `/Applications/LarkBridge.app`，仍须员工手动完成系统审批，PKG 不会自动切换用户域运行副本或 LaunchAgent。PKG 未签名、未公证，可能被 Gatekeeper 或公司设备策略拦截。
-- **离线 macOS ZIP**：由打包工具按架构生成，包内带 Node、锁定生产依赖和 SDK，不携带 Copilot CLI，源码仓库不存放大包。安装入口和具体命令只在打包产物落盘并确认后使用。不要自行拼接 ZIP、手工复制 Node 或用 npm 在线替代离线包。
+- **GitHub 预发布 PKG（0.1.2 内测）**：从 [v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的 PKG 与校验文件；若资产尚未列出，请改用源码安装。已有 `0.1.0` 用户优先使用仓库 README 的固定 SHA-256 一键命令，或双击已核对来源和 SHA-256 的 `LarkBridge-0.1.2-macos-<arch>.pkg`。缺少 `src/config.js` 的早期候选包必须拒绝。系统安装器只把只读应用包安装到 `/Applications/LarkBridge.app`，仍须员工手动完成系统审批，PKG 不会自动切换用户域运行副本或 LaunchAgent。PKG 未签名、未公证，可能被 Gatekeeper 或公司设备策略拦截。
+- **离线 macOS ZIP**：由打包工具按架构生成，包内带 Node、锁定生产依赖和 SDK，不携带 Copilot CLI，源码仓库不存放大包。优先从 `v0.1.2` 预发布页获取列出资产；若尚未列出，使用源码安装。缺少 `src/config.js` 或 `SHA256SUMS` 不匹配的包必须拒绝。不要自行拼接 ZIP、手工复制 Node 或用 npm 在线替代离线包。
 - **源码仓库安装**：开发或内部联调使用，目标 Mac 需要已有 Node、npm 和已登录的本地 Copilot CLI。
 
 PKG 的升级边界由本文件后续“升级处理”规定。离线 ZIP 的入口、校验、覆盖升级和失败回退以 [离线安装与分发](offline-install.md) 与最终打包交付为准。DMG 尚未交付。
@@ -74,7 +74,7 @@ copilot --version
 - 安装器在停止旧服务前检查当前 CLI 的可用性、协议和登录；任一检查失败时不得停止现有可用服务或破坏已有配置。
 - 源码安装时 Node.js 必须为 `22.12.0` 或更高版本。PKG 与 ZIP 安装本身不要求预装 Node 或 npm。
 - 运行时必须支持项目要求的协议 4，并由员工本人完成本机持久登录，不依赖临时 shell 环境变量中的令牌。
-- Copilot 使用系统 CLI 当前模型、推理参数、配置、工具和可用性。安装智能体不得固定、替换或猜测模型，也不得通过改全局配置绕过模型不可用。
+- Bridge 不写死默认模型，也不写 `model`、`reasoningEffort` 等会话覆盖。新建会话沿用系统 Copilot CLI、账号与当前配置解析出的默认模型，可能是 `auto` 或具体型号；恢复已有会话沿用该会话保存的模型选择。模型配置入口在本机 Copilot CLI，不在 LarkBridge `config.json`。安装智能体不得固定、替换或猜测模型，也不得通过改全局配置绕过模型不可用。
 
 若 `copilot --version` 缺失，且本机已有 npm，由员工本人在普通用户环境运行唯一安装命令：
 
@@ -84,7 +84,7 @@ npm install -g @github/copilot
 
 安装后单独运行 `copilot --version` 复核版本，再按第二步处理登录。不得使用 `sudo`，安装智能体不得代替员工修改全局 npm。npm 是该前置条件所需的现有工具，未对所有 Intel 版本完成实测，不承诺覆盖所有 Intel 版本兼容性。
 
-GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾携带 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试 `351/367` 的两类问题已在 `92e738d` 修复并复测中。当前方案不再打包 Copilot CLI，仍需完成个人 Mac 复测。
+GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾携带 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试 `351/367` 的两类问题已在 `92e738d` 修复并复测通过；当前方案不再打包 Copilot CLI。个人 Mac 后续实测 `377/377` 通过，并已升级到 `602a508` 核验运行文件与中文菜单指令；修复后的 ZIP/PKG 仍须单独完成真实安装升级验收。
 
 官方链接：
 
@@ -124,7 +124,7 @@ LarkBridge 配置、状态、日志和 plist 均不得保存 Copilot 令牌。
 
 ### 使用 GitHub 发布 PKG 时
 
-已有 `0.1.0` 用户升级和全新用户安装都使用仓库 README 顶部的一键命令。智能体必须原样使用 README 中的固定 tag、URL、脚本 SHA-256 和 `shasum -a 256 -c -` 校验，不要自行拼接或简化命令。`download-pkg.sh` 会识别物理芯片、下载对应 PKG 和同名 `.pkg.sha256`、验证摘要并调用系统 `open`；下载或校验失败不会打开安装器。`--download-only` 只用于测试下载，不会升级。
+已有 `0.1.0` 用户升级和全新用户安装都使用仓库 README 顶部的一键命令。若 `v0.1.2` 预发布页尚未列出资产，改用源码安装；不得用缺少 `src/config.js` 的早期候选包替代。智能体必须原样使用 README 中的固定 tag、URL、脚本 SHA-256 和 `shasum -a 256 -c -` 校验，不要自行拼接或简化命令。`download-pkg.sh` 会识别物理芯片、下载对应 PKG 和同名 `.pkg.sha256`、验证摘要并调用系统 `open`；下载或校验失败不会打开安装器。`--download-only` 只用于测试下载，不会升级。
 
 已手动取得并核对来源与 SHA-256 的 `LarkBridge-0.1.2-macos-<arch>.pkg` 也可以直接在 Finder 双击。它和 README 一键命令最终都进入 macOS 系统安装器，不会绕过系统审批。
 
@@ -143,7 +143,7 @@ LarkBridge 配置、状态、日志和 plist 均不得保存 Copilot 令牌。
 
 ### 使用离线 ZIP 时
 
-本版生成器已落盘，`0.1.2` 的真实 ZIP 位于 `artifacts/offline/` 时可直接按 [离线安装与分发](offline-install.md) 分发。先确认介质来源、目标架构和版本属于 `0.1.2`，再核对 `lark-bridge-mac-0.1.2-macos-<arch>.zip.sha256`。目标 Mac 上使用 `ditto` 解包，进入 `LarkBridge/` 后校验 `SHA256SUMS`，再运行或双击 `安装.command`。不要自行拼接 ZIP、替换包内运行时或让员工安装未确认的入口。npm 只用于用户侧安装系统 Copilot CLI，不替代 ZIP/PKG 载荷。
+`0.1.2` ZIP 应从 `v0.1.2` 预发布页或修复后重新构建的发布产物获取；若预发布页尚未列出资产，使用源码安装。先确认介质来源、目标架构和版本属于 `0.1.2`，再核对 `lark-bridge-mac-0.1.2-macos-<arch>.zip.sha256`。目标 Mac 上使用 `ditto` 解包，检查包内包含 `src/config.js`，进入 `LarkBridge/` 后校验 `SHA256SUMS`，再运行或双击 `安装.command`。缺文件或校验失败的包不得安装。不要自行拼接 ZIP、替换包内运行时或让员工安装未确认的入口。npm 只用于用户侧安装系统 Copilot CLI，不替代 ZIP/PKG 载荷。
 
 ### 使用源码仓库时
 
@@ -236,6 +236,7 @@ plutil -extract CFBundleShortVersionString raw -o - /Applications/LarkBridge.app
 ## 兼容与升级处理
 
 - 旧配置含一个本人 `allowedOpenIds` 时继续沿用。升级不得为了身份迁移手工增加、删除或改写绑定值。
+- 缺少 `src/config.js` 的 `0.1.2` ZIP/PKG 是已废弃候选，不得安装、升级或作为回退包使用；只能使用修复后重新构建并校验的包。
 - 从 `0.1.0` 升级到 `0.1.2` 时，一键命令和双击已校验 PKG 都只安装 `/Applications/LarkBridge.app`，不会自动切换用户域运行副本或 LaunchAgent。
 - 系统安装完成后，常规流程是打开应用一次。已有规范配置会沿用，全新用户按提示初始化。已有配置的 Agent 可用普通用户 `install-mac.sh --upgrade` 与状态核验作为等价步骤，二者择一。
 - 升级会保留规范配置、工作区、绑定身份、用户数据、状态、记忆、日志和 LaunchAgent。旧 `inbox` 不迁移，新附件只写 `lark_file`。

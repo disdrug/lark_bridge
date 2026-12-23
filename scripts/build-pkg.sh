@@ -52,7 +52,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
   die "this builder must run on macOS"
 fi
 
-for tool in awk chmod diff ditto find grep lipo mktemp plutil pkgbuild pkgutil productbuild sed shasum unzip; do
+for tool in awk chmod diff ditto find grep lipo locale mktemp plutil pkgbuild pkgutil productbuild sed shasum unzip; do
   require_tool "$tool"
 done
 
@@ -62,7 +62,7 @@ PACKAGE_JSON="$REPO_ROOT/package.json"
 [ -f "$PACKAGE_JSON" ] || die "package.json is missing"
 
 VERSION=$(plutil -extract version raw -o - "$PACKAGE_JSON") || die "unable to read version from package.json"
-if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+if ! printf '%s\n' "$VERSION" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
   die "package.json version is not a supported semantic version"
 fi
 
@@ -78,7 +78,7 @@ OUTPUT_SHA="$OUTPUT_PKG.sha256"
 [ -f "$INPUT_ZIP" ] || die "missing offline ZIP: $INPUT_ZIP"
 [ -f "$INPUT_SHA" ] || die "missing offline ZIP checksum: $INPUT_SHA"
 
-awk -v expected="$INPUT_ZIP_NAME" '
+LC_ALL=C awk -v expected="$INPUT_ZIP_NAME" '
   {
     count += 1
     hash = substr($0, 1, 64)
@@ -95,7 +95,7 @@ awk -v expected="$INPUT_ZIP_NAME" '
 log "verifying offline ZIP checksum for $TARGET_ARCH"
 (
   cd "$OFFLINE_DIR"
-  shasum -a 256 -c "$INPUT_ZIP_NAME.sha256" >/dev/null
+  LC_ALL=C shasum -a 256 -c "$INPUT_ZIP_NAME.sha256" >/dev/null
 ) || die "offline ZIP checksum verification failed"
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/larkbridge-pkg.XXXXXX")
@@ -244,10 +244,19 @@ AWK
 EXTRACT_DIR="$WORK_DIR/extract"
 mkdir -p "$EXTRACT_DIR"
 ZIP_MEMBERS="$WORK_DIR/zip-members.txt"
+UNZIP_LOCALE=
+for locale_candidate in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8 UTF-8; do
+  if LC_ALL="$locale_candidate" locale charmap 2>/dev/null | LC_ALL=C grep -Fxi "UTF-8" >/dev/null; then
+    UNZIP_LOCALE=$locale_candidate
+    break
+  fi
+done
+[ -n "$UNZIP_LOCALE" ] || die "no UTF-8 locale is available for listing ZIP member names"
 log "listing offline ZIP"
-unzip -Z1 "$INPUT_ZIP" > "$ZIP_MEMBERS" || die "unable to list offline ZIP"
+UNZIP= UNZIPOPT= ZIPINFO= ZIPINFOOPT= LC_ALL="$UNZIP_LOCALE" unzip -Z1 "$INPUT_ZIP" > "$ZIP_MEMBERS" || die "unable to list offline ZIP"
 [ -s "$ZIP_MEMBERS" ] || die "offline ZIP is empty"
-if awk '
+ZIP_METADATA_STATUS=0
+LC_ALL=C awk '
   function is_apple_metadata(path, parts, count, i, name) {
     count = split(path, parts, "/")
     for (i = 1; i <= count; i += 1) {
@@ -260,12 +269,17 @@ if awk '
     if (is_apple_metadata($0)) { found = 1; exit }
   }
   END { exit found ? 0 : 1 }
-' "$ZIP_MEMBERS"; then
-  die "offline ZIP contains AppleDouble or Finder metadata"
-fi
-if awk '
+' "$ZIP_MEMBERS" || ZIP_METADATA_STATUS=$?
+case "$ZIP_METADATA_STATUS" in
+  0) die "offline ZIP contains AppleDouble or Finder metadata" ;;
+  1) ;;
+  *) die "unable to scan offline ZIP member paths for AppleDouble or Finder metadata (awk exit $ZIP_METADATA_STATUS)" ;;
+esac
+
+ZIP_UNSAFE_STATUS=0
+LC_ALL=C awk '
   function is_unsafe(path, parts, count, i, name) {
-    if (path == "" || substr(path, 1, 1) == "/" || index(path, "\\") > 0 || index(path, "//") > 0) return 1
+    if (path == "" || path ~ /[[:cntrl:]]/ || substr(path, 1, 1) == "/" || index(path, "\\") > 0 || index(path, "//") > 0) return 1
     if (path != "LarkBridge/" && substr(path, 1, 11) != "LarkBridge/") return 1
     count = split(path, parts, "/")
     for (i = 1; i <= count; i += 1) {
@@ -278,9 +292,12 @@ if awk '
     if (is_unsafe($0)) { found = 1; exit }
   }
   END { exit found ? 0 : 1 }
-' "$ZIP_MEMBERS"; then
-  die "offline ZIP contains an unsafe member path"
-fi
+' "$ZIP_MEMBERS" || ZIP_UNSAFE_STATUS=$?
+case "$ZIP_UNSAFE_STATUS" in
+  0) die "offline ZIP contains an unsafe member path" ;;
+  1) ;;
+  *) die "unable to scan offline ZIP member paths for safety (awk exit $ZIP_UNSAFE_STATUS)" ;;
+esac
 log "extracting offline ZIP"
 ditto -x -k "$INPUT_ZIP" "$EXTRACT_DIR" >/dev/null || die "unable to extract offline ZIP"
 TOP_COUNT=0
@@ -296,14 +313,14 @@ done
 APP_SOURCE="$EXTRACT_DIR/LarkBridge"
 [ -d "$APP_SOURCE" ] && [ ! -L "$APP_SOURCE" ] || die "offline ZIP root is not a real directory"
 
-UNSUPPORTED_FILE=$(find "$APP_SOURCE" ! -type d ! -type f -print | sed -n '1p')
+UNSUPPORTED_FILE=$(LC_ALL=C find "$APP_SOURCE" ! -type d ! -type f -print | LC_ALL=C sed -n '1p')
 [ -z "$UNSUPPORTED_FILE" ] || die "offline ZIP contains a symlink or unsupported file type"
 
-APPLE_METADATA=$(find "$APP_SOURCE" \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) -print | sed -n '1p')
+APPLE_METADATA=$(LC_ALL=C find "$APP_SOURCE" \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) -print | LC_ALL=C sed -n '1p')
 [ -z "$APPLE_METADATA" ] || die "offline ZIP contains AppleDouble or Finder metadata"
 
 [ -f "$APP_SOURCE/SHA256SUMS" ] || die "offline ZIP is missing SHA256SUMS"
-awk '
+LC_ALL=C awk '
   {
     line = $0
     hash = substr(line, 1, 64)
@@ -317,7 +334,7 @@ awk '
 log "verifying extracted payload checksums"
 (
   cd "$APP_SOURCE"
-  shasum -a 256 -c SHA256SUMS >/dev/null
+  LC_ALL=C shasum -a 256 -c SHA256SUMS >/dev/null
 ) || die "extracted payload checksum verification failed"
 
 for required in \
@@ -342,12 +359,12 @@ done
 [ ! -e "$APP_SOURCE/runtime/bin/copilot" ] || die "offline payload must not contain bundled Copilot CLI"
 [ ! -e "$APP_SOURCE/licenses/copilot" ] || die "offline payload must not contain bundled Copilot CLI licenses"
 [ -d "$APP_SOURCE/node_modules" ] || die "offline payload is missing node_modules"
-BUNDLED_COPILOT_PACKAGE=$(find "$APP_SOURCE/node_modules" \( \
+BUNDLED_COPILOT_PACKAGE=$(LC_ALL=C find "$APP_SOURCE/node_modules" \( \
   -path '*/node_modules/@microsoft/copilot-sdk-*' -o \
   -path '*/node_modules/@github/copilot' -o \
   -path '*/node_modules/@github/copilot-*' -o \
   -path '*/node_modules/copilot' -o \
-  -path '*/node_modules/copilot-*' \) -print | sed -n '1p')
+  -path '*/node_modules/copilot-*' \) -print | LC_ALL=C sed -n '1p')
 [ -z "$BUNDLED_COPILOT_PACKAGE" ] || die "offline payload contains a bundled Copilot CLI dependency"
 grep -q 'select-node.sh' "$APP_SOURCE/scripts/install-mac.sh" || die "install-mac.sh does not use select-node.sh"
 grep -q 'resolve_larkbridge_node' "$APP_SOURCE/scripts/lib/select-node.sh" || die "select-node.sh is missing its node resolver"
@@ -448,15 +465,15 @@ chmod 0755 \
   "$APP_RESOURCES/LarkBridge/安装.command"
 chmod 0644 "$APP_BUNDLE/Contents/Info.plist"
 
-UNSUPPORTED_STAGE_ENTRY=$(find "$PAYLOAD_ROOT" ! -type d ! -type f -print | sed -n '1p')
+UNSUPPORTED_STAGE_ENTRY=$(LC_ALL=C find "$PAYLOAD_ROOT" ! -type d ! -type f -print | LC_ALL=C sed -n '1p')
 [ -z "$UNSUPPORTED_STAGE_ENTRY" ] || die "temporary payload staging contains a symlink or unsupported file type"
-STAGING_METADATA=$(find "$PAYLOAD_ROOT" \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) -print | sed -n '1p')
+STAGING_METADATA=$(LC_ALL=C find "$PAYLOAD_ROOT" \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) -print | LC_ALL=C sed -n '1p')
 [ -z "$STAGING_METADATA" ] || die "temporary payload staging contains AppleDouble or Finder metadata"
 STAGING_PATHS="$WORK_DIR/staging-paths.txt"
 (
   cd "$PAYLOAD_ROOT"
-  find . \( -type d -o -type f \) -print
-) | sed -e '/^\.$/d' -e 's#^\./##' > "$STAGING_PATHS"
+  LC_ALL=C find . \( -type d -o -type f \) -print
+) | LC_ALL=C sed -e '/^\.$/d' -e 's#^\./##' > "$STAGING_PATHS"
 [ -s "$STAGING_PATHS" ] || die "temporary payload staging is empty"
 
 COMPONENT_DIR="$WORK_DIR/component"
@@ -534,26 +551,26 @@ if [ "$APPLE_DOUBLE_COUNT" -gt 0 ]; then
   [ -d "$EXPANDED_PAYLOAD" ] && [ ! -L "$EXPANDED_PAYLOAD" ] \
     || die "internal component expansion is missing its Payload directory"
 
-  EXPANDED_UNSUPPORTED=$(find "$EXPANDED_PAYLOAD" ! -type d ! -type f -print | sed -n '1p')
+  EXPANDED_UNSUPPORTED=$(LC_ALL=C find "$EXPANDED_PAYLOAD" ! -type d ! -type f -print | LC_ALL=C sed -n '1p')
   [ -z "$EXPANDED_UNSUPPORTED" ] || die "expanded component payload contains a symlink or unsupported file type"
-  EXPANDED_METADATA=$(find "$EXPANDED_PAYLOAD" \
+  EXPANDED_METADATA=$(LC_ALL=C find "$EXPANDED_PAYLOAD" \
     \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) \
-    -print | sed -n '1p')
+    -print | LC_ALL=C sed -n '1p')
   [ -z "$EXPANDED_METADATA" ] || die "expanded component payload contains AppleDouble or Finder metadata entities"
 
   EXPANDED_PATHS="$WORK_DIR/expanded-payload-paths.txt"
   (
     cd "$EXPANDED_PAYLOAD"
-    find . \( -type d -o -type f \) -print
-  ) | sed -e '/^\.$/d' -e 's#^\./##' > "$EXPANDED_PATHS"
+    LC_ALL=C find . \( -type d -o -type f \) -print
+  ) | LC_ALL=C sed -e '/^\.$/d' -e 's#^\./##' > "$EXPANDED_PATHS"
   if ! EXPANDED_VALIDATION=$(LC_ALL=C awk -f "$PATH_VALIDATOR" "$STAGING_PATHS" "$EXPANDED_PATHS"); then
     die "expanded component payload path validation failed: ${EXPANDED_VALIDATION:-unknown error}"
   fi
   [ "$EXPANDED_VALIDATION" = "0" ] || die "expanded component payload must not contain AppleDouble metadata entities"
 
   DIFF_OUTPUT="$WORK_DIR/expanded-payload-diff.txt"
-  if ! diff -qr "$PAYLOAD_ROOT" "$EXPANDED_PAYLOAD" > "$DIFF_OUTPUT" 2>&1; then
-    FIRST_DIFF=$(sed -n '1p' "$DIFF_OUTPUT")
+  if ! LC_ALL=C diff -qr "$PAYLOAD_ROOT" "$EXPANDED_PAYLOAD" > "$DIFF_OUTPUT" 2>&1; then
+    FIRST_DIFF=$(LC_ALL=C sed -n '1p' "$DIFF_OUTPUT")
     die "expanded component payload content does not match trusted staging: ${FIRST_DIFF:-content mismatch}"
   fi
   for expected_executable in \
@@ -575,7 +592,7 @@ for expected_payload_path in \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/node \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/lib/select-node.sh \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install.js; do
-  grep -Eq "^(\./|/)?${expected_payload_path}$" "$WORK_DIR/payload-files.txt" \
+  LC_ALL=C grep -Eq "^(\./|/)?${expected_payload_path}$" "$WORK_DIR/payload-files.txt" \
     || die "component package is missing $expected_payload_path"
 done
 
@@ -608,7 +625,7 @@ productbuild \
   "$TEMP_PKG"
 
 [ -s "$TEMP_PKG" ] || die "productbuild did not create the expected package"
-OUTPUT_HASH=$(shasum -a 256 "$TEMP_PKG" | awk '{print $1}')
+OUTPUT_HASH=$(LC_ALL=C shasum -a 256 "$TEMP_PKG" | LC_ALL=C awk '{print $1}')
 [ "${#OUTPUT_HASH}" -eq 64 ] || die "unable to calculate package SHA-256"
 
 mv -f "$TEMP_PKG" "$OUTPUT_PKG"
