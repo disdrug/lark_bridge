@@ -29,6 +29,24 @@ async function writeFile(root, relative, contents, mode = 0o644) {
   return target;
 }
 
+async function listTreeEntries(root, relative = "") {
+  const entries = await fsp.readdir(root, { withFileTypes: true });
+  entries.sort((left, right) => left.name.localeCompare(right.name, "en"));
+  const output = [];
+  for (const entry of entries) {
+    const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      output.push(`${entryRelative}/`);
+      output.push(
+        ...(await listTreeEntries(path.join(root, entry.name), entryRelative)),
+      );
+    } else {
+      output.push(entryRelative);
+    }
+  }
+  return output;
+}
+
 function fakeTool(name, body) {
   return `#!/bin/bash\nset -euo pipefail\nSELF_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd -P)\n${body}\n`;
 }
@@ -38,14 +56,26 @@ async function installFakeTools(fakeBin) {
 
   const tools = {
     uname: fakeTool("uname", `if [ -f "$SELF_DIR/uname-value" ]; then cat "$SELF_DIR/uname-value"; else printf 'Darwin\\n'; fi`),
+    unzip: fakeTool("unzip", `
+if [ -f "$SELF_DIR/fail-unzip" ]; then exit 89; fi
+if [ "$1" != "-Z1" ] || [ "$#" -ne 2 ]; then
+  echo "unexpected unzip arguments" >&2
+  exit 88
+fi
+cat "$SELF_DIR/zip-members.txt"
+`),
     ditto: fakeTool("ditto", `
 if [ "$1" != "-x" ] || [ "$2" != "-k" ]; then
   echo "unexpected ditto arguments" >&2
   exit 90
 fi
 DEST=\${!#}
-mkdir -p "$DEST"
+mkdir -p "$SELF_DIR/capture" "$DEST"
+: > "$SELF_DIR/capture/ditto-called"
 cp -R "$SELF_DIR/extract/." "$DEST/"
+if [ -f "$SELF_DIR/inject-metadata-after-extract" ]; then
+  printf 'finder metadata\n' > "$DEST/LarkBridge/.DS_Store"
+fi
 `),
     plutil: fakeTool("plutil", `
 if [ "$1" != "-extract" ] || [ "$3" != "raw" ] || [ "$4" != "-o" ] || [ "$5" != "-" ]; then
@@ -271,6 +301,17 @@ async function createFixture(options = {}) {
 
   if (options.afterChecksums) {
     await options.afterChecksums(extractRoot);
+  }
+
+  const zipMembers = [
+    "LarkBridge/",
+    ...(await listTreeEntries(extractRoot)).map((entry) => `LarkBridge/${entry}`),
+    ...(options.zipMembersExtra ?? []),
+  ];
+  await writeFile(fakeBin, "zip-members.txt", `${zipMembers.join("\n")}\n`);
+  if (options.failUnzip) await writeFile(fakeBin, "fail-unzip", "1\n");
+  if (options.injectMetadataAfterExtract) {
+    await writeFile(fakeBin, "inject-metadata-after-extract", "1\n");
   }
 
   await writeFile(fakeBin, "node-arch", nodeArch);
@@ -501,7 +542,7 @@ test("invalid architecture, unsupported platform, checksum tamper, architecture 
 
 });
 
-test("AppleDouble, .DS_Store, __MACOSX, and payloads outside /Applications are rejected", async () => {
+test("AppleDouble, .DS_Store, __MACOSX, unsafe archive paths, and out-of-scope payloads are rejected", async () => {
   for (const [option, expected] of [
     ["appleDouble", /AppleDouble or Finder metadata/],
     ["dsStore", /AppleDouble or Finder metadata/],
@@ -513,11 +554,60 @@ test("AppleDouble, .DS_Store, __MACOSX, and payloads outside /Applications are r
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, expected);
       await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "ditto-called")),
+      );
+      await assert.rejects(
         fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml")),
       );
     } finally {
       await fsp.rm(fixture.workspace, { recursive: true, force: true });
     }
+  }
+
+  const postExtractMetadata = await createFixture({
+    injectMetadataAfterExtract: true,
+  });
+  try {
+    const result = runBuilder(postExtractMetadata);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /AppleDouble or Finder metadata/);
+    await fsp.access(
+      path.join(postExtractMetadata.fakeBin, "capture", "ditto-called"),
+    );
+    await assert.rejects(
+      fsp.access(path.join(postExtractMetadata.fakeBin, "capture", "Distribution.xml")),
+    );
+  } finally {
+    await fsp.rm(postExtractMetadata.workspace, { recursive: true, force: true });
+  }
+
+  const unsafeArchiveMember = await createFixture({
+    zipMembersExtra: ["LarkBridge/../outside"],
+  });
+  try {
+    const result = runBuilder(unsafeArchiveMember);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /offline ZIP contains an unsafe member path/);
+    await assert.rejects(
+      fsp.access(path.join(unsafeArchiveMember.fakeBin, "capture", "ditto-called")),
+    );
+    await assert.rejects(
+      fsp.access(path.join(unsafeArchiveMember.fakeBin, "capture", "Distribution.xml")),
+    );
+  } finally {
+    await fsp.rm(unsafeArchiveMember.workspace, { recursive: true, force: true });
+  }
+
+  const unreadableZip = await createFixture({ failUnzip: true });
+  try {
+    const result = runBuilder(unreadableZip);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /unable to list offline ZIP/);
+    await assert.rejects(
+      fsp.access(path.join(unreadableZip.fakeBin, "capture", "ditto-called")),
+    );
+  } finally {
+    await fsp.rm(unreadableZip.workspace, { recursive: true, force: true });
   }
 
   const outsideApplications = await createFixture({

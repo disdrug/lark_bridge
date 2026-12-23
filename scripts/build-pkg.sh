@@ -52,7 +52,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
   die "this builder must run on macOS"
 fi
 
-for tool in awk chmod ditto find grep lipo mktemp plutil pkgbuild pkgutil productbuild sed shasum; do
+for tool in awk chmod ditto find grep lipo mktemp plutil pkgbuild pkgutil productbuild sed shasum unzip; do
   require_tool "$tool"
 done
 
@@ -113,6 +113,44 @@ trap 'exit 1' HUP INT TERM
 
 EXTRACT_DIR="$WORK_DIR/extract"
 mkdir -p "$EXTRACT_DIR"
+ZIP_MEMBERS="$WORK_DIR/zip-members.txt"
+log "listing offline ZIP"
+unzip -Z1 "$INPUT_ZIP" > "$ZIP_MEMBERS" || die "unable to list offline ZIP"
+[ -s "$ZIP_MEMBERS" ] || die "offline ZIP is empty"
+if awk '
+  function is_apple_metadata(path, parts, count, i, name) {
+    count = split(path, parts, "/")
+    for (i = 1; i <= count; i += 1) {
+      name = parts[i]
+      if (name ~ /^\._/ || name == ".AppleDouble" || name == ".DS_Store" || name == "__MACOSX") return 1
+    }
+    return 0
+  }
+  {
+    if (is_apple_metadata($0)) { found = 1; exit }
+  }
+  END { exit found ? 0 : 1 }
+' "$ZIP_MEMBERS"; then
+  die "offline ZIP contains AppleDouble or Finder metadata"
+fi
+if awk '
+  function is_unsafe(path, parts, count, i, name) {
+    if (path == "" || substr(path, 1, 1) == "/" || index(path, "\\") > 0 || index(path, "//") > 0) return 1
+    if (path != "LarkBridge/" && substr(path, 1, 11) != "LarkBridge/") return 1
+    count = split(path, parts, "/")
+    for (i = 1; i <= count; i += 1) {
+      name = parts[i]
+      if (name == "." || name == "..") return 1
+    }
+    return 0
+  }
+  {
+    if (is_unsafe($0)) { found = 1; exit }
+  }
+  END { exit found ? 0 : 1 }
+' "$ZIP_MEMBERS"; then
+  die "offline ZIP contains an unsafe member path"
+fi
 log "extracting offline ZIP"
 ditto -x -k "$INPUT_ZIP" "$EXTRACT_DIR" >/dev/null || die "unable to extract offline ZIP"
 TOP_COUNT=0
