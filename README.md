@@ -4,7 +4,7 @@ LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业
 
 ## v0.1.2 内测：下载并打开 PKG
 
-> **v0.1.2 内测预发布下载。** 请从 [GitHub v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的 PKG、校验文件和 `download-pkg.sh`；若页面尚未列出发布资产，请改用源码安装。早期缺少 `src/config.js` 的候选包不可安装、升级或分发。
+> **v0.1.2 内测预发布已发布。** GitHub Actions [#6](https://github.com/disdrug/lark_bridge/actions/runs/51440225533) 已从提交 `2a8afdd315b0cffb5eaeb4bc1afd38eceac21108` 发布 arm64 与 x64 PKG。Release 为未签名、未公证的预发布，未标记 Latest。请从 [GitHub v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 下载；早期缺少 `src/config.js` 的候选包不可安装、升级或分发。
 
 在 macOS“终端”中原样执行下面这一条命令。命令先下载固定 tag `v0.1.2` 的发布资产 `download-pkg.sh`，核对 README 固定的脚本 SHA-256，只有校验通过才执行。脚本会精确识别物理芯片（包括 Rosetta 下选择 arm64），从固定 GitHub 预发布地址下载对应 PKG 与同名 `.pkg.sha256`，严格校验 PKG 的 SHA-256 后打开 macOS 系统安装器；下载或校验失败时不会打开。
 
@@ -80,11 +80,11 @@ npm install -g @github/copilot
 
 安装后单独运行 `copilot --version` 复核版本；尚未登录时再运行 `copilot login`。完成后重新打开 `/Applications/LarkBridge.app`，源码仓库或解包目录重新运行 `./scripts/install-mac.sh`。不要使用 `sudo`。该命令依赖目标 Mac 已安装 npm，未对所有 Intel 版本完成实测，不承诺覆盖所有 Intel 版本兼容性。
 
-GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾包含 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试为 `351/367`，其中 14 项为临时目录路径别名、2 项为真实 Copilot 干扰，已在 `92e738d` 修复并复测通过；当前方案不再打包 Copilot CLI。个人 Mac 上后续实测 `377/377` 通过，并已升级到 `602a508` 核验运行文件与中文菜单指令；该源码验收结果不能替代修复后 ZIP/PKG 的真实安装验收。
+GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾包含 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试为 `351/367`，其中 14 项为临时目录路径别名、2 项为真实 Copilot 干扰，已在 `92e738d` 修复并复测通过；当前方案不再打包 Copilot CLI。个人 Mac 上后续实测 `377/377` 通过，源码已更新到 `602a508`。`602a508` 与发行源 `2a8afdd` 的运行时源码一致，`2a8afdd` 额外完成打包与发布校验修复；运行文件、服务状态和中文指令解析已核验，但尚未在飞书客户端真实点击菜单。源码核验不替代目标机真实 PKG 安装升级验收。
 
 ## v0.1.2 发布说明与分发资产
 
-`v0.1.2` 发布后将成为首个内测预发布 tag，固定发布基地址为 `https://github.com/disdrug/lark_bridge/releases/download/v0.1.2/`。该 tag 的 GitHub Release 应标记为预发布，并包含以下资产，文件名严格区分大小写：
+`v0.1.2` 已作为首个内测预发布 tag 发布，发行源为 `2a8afdd315b0cffb5eaeb4bc1afd38eceac21108`，固定发布基地址为 `https://github.com/disdrug/lark_bridge/releases/download/v0.1.2/`。该 Release 是未签名、未公证的 prerelease，不是 Latest，包含以下 5 项资产，文件名严格区分大小写：
 
 ```text
 download-pkg.sh

@@ -84,7 +84,7 @@ npm install -g @github/copilot
 
 安装后单独运行 `copilot --version` 复核版本，再按第二步处理登录。不得使用 `sudo`，安装智能体不得代替员工修改全局 npm。npm 是该前置条件所需的现有工具，未对所有 Intel 版本完成实测，不承诺覆盖所有 Intel 版本兼容性。
 
-GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾携带 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试 `351/367` 的两类问题已在 `92e738d` 修复并复测通过；当前方案不再打包 Copilot CLI。个人 Mac 后续实测 `377/377` 通过，并已升级到 `602a508` 核验运行文件与中文菜单指令；修复后的 ZIP/PKG 仍须单独完成真实安装升级验收。
+GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾携带 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试 `351/367` 的两类问题已在 `92e738d` 修复并复测通过；当前方案不再打包 Copilot CLI。个人 Mac 后续实测 `377/377` 通过，源码已更新到 `602a508`，与发行源 `2a8afdd` 的运行时源码一致。运行文件、服务状态与中文指令解析已核验，但尚未在飞书客户端真实点击菜单；源码核验不替代目标机真实 PKG 安装升级验收。
 
 官方链接：
 

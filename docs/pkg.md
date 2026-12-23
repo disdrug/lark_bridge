@@ -286,6 +286,6 @@ bash scripts/build-pkg.sh x64
 ### 7.3 GitHub 托管 Intel 实测、个人 Mac 首次测试与当前决策
 
 - GitHub 托管 Intel macOS 15 第 2 次构建的旧候选已完成 PKG 构建和系统安装，随包 Node 可用，但包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。该失败属于 GitHub 托管 Intel 构建。
-- 个人 Mac 是 arm64，系统 Copilot 可用。首次测试为 `351/367`，其中 14 项来自临时目录路径别名，2 项来自真实 Copilot 干扰；两类问题已在 `92e738d` 修复。后续 Mac 实测 `377/377` 通过，并已升级到 `602a508` 核验运行文件与中文菜单指令。
+- 个人 Mac 是 arm64，系统 Copilot 可用。首次测试为 `351/367`，其中 14 项来自临时目录路径别名，2 项来自真实 Copilot 干扰；两类问题已在 `92e738d` 修复。后续 Mac 实测 `377/377` 通过，源码更新到 `602a508`，与发行源 `2a8afdd` 的运行时源码一致；运行文件、服务状态和中文指令解析已核验，但尚未在飞书客户端真实点击菜单。
 - 内置 Copilot 失败与个人 Mac 测试分开记录。当前 ZIP 与 PKG 完全移除 Copilot CLI，只携带 Node、SDK 和生产依赖。已有可用系统 CLI 直接复用；缺少时由用户在已有 npm 的环境执行 `npm install -g @github/copilot`，登录另按提示完成。
-- 打包器修复 `src/config.js` 漏项后仍需重新生成双架构包并完成真实安装验收；此前源码升级结果不能替代安装包验收。不承诺所有 Intel 版本兼容。
+- GitHub Actions #6 已在 `2a8afdd` 上重新构建并发布双架构 PKG，Release 为未签名、未公证的 prerelease，不是 Latest。源码核验不替代目标机真实安装升级或飞书菜单点击验收；不承诺所有 Intel 版本兼容。

@@ -40,7 +40,7 @@ npm run test:offline-build
 
 fixture 覆盖两个架构产物、确定性重复构建、ZIP 条目和 CRC/权限、根目录白名单、`安装.command` 内容、`status-mac.sh`/`uninstall-mac.sh`、许可证/notices、manifest、`SHA256SUMS`、禁止本机配置进入包和错误 Mach-O 架构拒绝。此前校验未要求运行时 `src/config.js`，因此漏包没有被发现；修复后必须把 `src/config.js` 和核心运行时入口列为必需项，并在缺少时直接失败。
 
-此前做过一次结构实建并通过外部解包、全量 `SHA256SUMS`、manifest、权限和 Mach-O 架构复核，但其产物缺少 `src/config.js`，不能作为可用发布候选。修复后必须重新构建并复验。
+GitHub Actions [#6](https://github.com/disdrug/lark_bridge/actions/runs/51440225533) 已在 `2a8afdd` 上重新构建并验证 arm64 与 x64 产物，修复 `src/config.js` 漏项后发布 `v0.1.2` prerelease。此前缺少 `src/config.js` 的结构实建产物不可使用。
 
 ## 2. ZIP 目录与安装器契约
 
