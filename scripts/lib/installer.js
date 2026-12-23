@@ -16,10 +16,11 @@ import {
   InstallerError,
   LABEL,
   assertNodeVersion,
+  copilotUnavailableMessage,
   createChildEnv,
   createLaunchctl,
   createServiceEnv,
-  resolveCopilotExecutable,
+  resolveCopilotExecutables,
   resolveExecutable,
   resolveNpmExecutable,
   verifyExecutableRuns,
@@ -753,6 +754,7 @@ async function prepareStagedRuntime({
   nodePath,
   npmPath,
   copilotPath,
+  copilotFromBundle,
   npmEnv,
   checkEnv,
   posixSecurity,
@@ -787,9 +789,10 @@ async function prepareStagedRuntime({
       await fsp.rm(temporaryDirectory, { recursive: true, force: true });
     }
     await applyOwnerOnlyPermissions(stageDir);
-    const stagedCopilotPath = offline
-      ? path.join(stageDir, ...offline.copilot.relativePath.split("/"))
-      : copilotPath;
+    const stagedCopilotPath =
+      offline && copilotFromBundle
+        ? path.join(stageDir, ...offline.copilot.relativePath.split("/"))
+        : copilotPath;
     await withProcessEnvironment(checkEnv, () =>
       checkCopilotAuth(stageDir, stagedCopilotPath),
     );
@@ -1181,6 +1184,74 @@ export async function verifyLaunchAgentRunning(
   }
 }
 
+export async function selectUsableCopilot(
+  candidates,
+  {
+    env,
+    layout,
+    pathImpl = layout?.pathImpl,
+    nodePath,
+    verifyCli = verifyExecutableRuns,
+    preflightCopilotAuth = checkCopilotAuthPreflight,
+  } = {},
+) {
+  if (!Array.isArray(candidates) || !env || !layout || !pathImpl || !nodePath) {
+    throw new InstallerError(
+      "INSTALL_OPTIONS_INVALID",
+      "Copilot selection options are incomplete",
+    );
+  }
+  let firstAuthError = null;
+  for (const candidate of candidates) {
+    if (
+      !candidate ||
+      typeof candidate.sourcePath !== "string" ||
+      typeof candidate.runtimePath !== "string" ||
+      typeof candidate.configuredPath !== "string"
+    ) {
+      throw new InstallerError(
+        "INSTALL_OPTIONS_INVALID",
+        "Copilot selection candidate is invalid",
+      );
+    }
+    const candidateEnv = createServiceEnv({
+      env,
+      layout,
+      pathImpl,
+      nodePath,
+      copilotPath: candidate.sourcePath,
+    });
+    const checkEnv = {
+      ...candidateEnv,
+      TMPDIR: env.TMPDIR || os.tmpdir(),
+    };
+    try {
+      await verifyCli(candidate.sourcePath, ["--version"], { env: checkEnv });
+    } catch {
+      if (candidate.explicit) {
+        throw new InstallerError(
+          "COPILOT_NOT_FOUND",
+          copilotUnavailableMessage(
+            "configured GitHub Copilot CLI could not be started",
+          ),
+        );
+      }
+      continue;
+    }
+    try {
+      const auth = await preflightCopilotAuth(candidate.sourcePath, {
+        sourceEnv: checkEnv,
+      });
+      return { ...candidate, auth, checkEnv };
+    } catch (error) {
+      if (candidate.explicit) throw error;
+      if (firstAuthError === null) firstAuthError = error;
+    }
+  }
+  if (firstAuthError) throw firstAuthError;
+  throw new InstallerError("COPILOT_NOT_FOUND", copilotUnavailableMessage());
+}
+
 export async function install(options) {
   const {
     repoRoot,
@@ -1246,11 +1317,8 @@ export async function install(options) {
   const configHadCopilotPath = config.copilotPath !== undefined;
   const originalCopilotPath = config.copilotPath;
   const configCopilotWasOfflineManaged =
-    !offline &&
     configHadCopilotPath &&
     isRelativeInside(pathImpl, layout.appDir, originalCopilotPath);
-  const hasReusableCopilotPath =
-    configHadCopilotPath && !configCopilotWasOfflineManaged;
 
   const sourceNodePath = offline
     ? offline.nodePath
@@ -1263,23 +1331,72 @@ export async function install(options) {
     : suppliedNpmPath
       ? resolveExecutable(suppliedNpmPath, pathImpl)
       : resolveNpmExecutable({ nodePath, env, pathImpl, layout });
-  const copilotPath = offline
+
+  const bundledDestinationPath = offline
     ? pathImpl.join(layout.appDir, ...offline.copilot.relativePath.split("/"))
-    : suppliedCopilotPath
-      ? resolveExecutable(suppliedCopilotPath, pathImpl)
-      : resolveCopilotExecutable({
-          config:
-            configCopilotWasOfflineManaged
-              ? { ...config, copilotPath: undefined }
-              : config,
-          env,
-          pathImpl,
-          layout,
-        });
-  const sourceCopilotPath = offline ? offline.copilotPath : copilotPath;
-  if (offline || !hasReusableCopilotPath) {
-    config = { ...config, copilotPath };
+    : null;
+  const explicitCopilotInputs = [];
+  if (suppliedCopilotPath) {
+    explicitCopilotInputs.push({ rawPath: suppliedCopilotPath, preserveConfig: false });
   }
+  if (configHadCopilotPath && !configCopilotWasOfflineManaged) {
+    explicitCopilotInputs.push({ rawPath: originalCopilotPath, preserveConfig: true });
+  }
+  const explicitCopilotCandidates = [];
+  for (const input of explicitCopilotInputs) {
+    let resolvedPath;
+    try {
+      resolvedPath = resolveExecutable(input.rawPath, pathImpl);
+    } catch {
+      throw new InstallerError(
+        "COPILOT_NOT_FOUND",
+        copilotUnavailableMessage(
+          "configured GitHub Copilot CLI was not found or is not executable",
+        ),
+      );
+    }
+    explicitCopilotCandidates.push({
+      sourcePath: resolvedPath,
+      runtimePath: resolvedPath,
+      configuredPath: input.preserveConfig ? input.rawPath : resolvedPath,
+      explicit: true,
+      fromBundle: false,
+    });
+  }
+  const copilotCandidates = explicitCopilotCandidates.length > 0
+    ? explicitCopilotCandidates
+    : [
+        ...resolveCopilotExecutables({ env, pathImpl, layout }).map(
+          (candidatePath) => ({
+            sourcePath: candidatePath,
+            runtimePath: candidatePath,
+            configuredPath: candidatePath,
+            explicit: false,
+            fromBundle: false,
+          }),
+        ),
+        ...(offline
+          ? [
+              {
+                sourcePath: offline.copilotPath,
+                runtimePath: bundledDestinationPath,
+                configuredPath: bundledDestinationPath,
+                explicit: false,
+                fromBundle: true,
+              },
+            ]
+          : []),
+      ];
+  const selectedCopilot = await selectUsableCopilot(copilotCandidates, {
+    env,
+    layout,
+    pathImpl,
+    nodePath: sourceNodePath,
+    verifyCli,
+    preflightCopilotAuth,
+  });
+  const copilotPath = selectedCopilot.runtimePath;
+  config = { ...config, copilotPath: selectedCopilot.configuredPath };
 
   const serviceEnv = createServiceEnv({
     env,
@@ -1288,26 +1405,13 @@ export async function install(options) {
     nodePath,
     copilotPath,
   });
-  const installEnv = createServiceEnv({
-    env,
-    layout,
-    pathImpl,
-    nodePath: sourceNodePath,
-    copilotPath: sourceCopilotPath,
-  });
   const npmEnv = createChildEnv({
     env,
     layout,
     pathImpl,
     nodePath: sourceNodePath,
-    copilotPath: sourceCopilotPath,
+    copilotPath: selectedCopilot.sourcePath,
   });
-  const checkEnv = {
-    ...installEnv,
-    TMPDIR: env.TMPDIR || os.tmpdir(),
-  };
-  await verifyCli(sourceCopilotPath, ["--version"], { env: checkEnv });
-  await preflightCopilotAuth(sourceCopilotPath, { sourceEnv: checkEnv });
 
   const staged = await prepareStagedRuntime({
     repoRoot,
@@ -1315,8 +1419,9 @@ export async function install(options) {
     nodePath,
     npmPath,
     copilotPath,
+    copilotFromBundle: selectedCopilot.fromBundle,
     npmEnv,
-    checkEnv,
+    checkEnv: selectedCopilot.checkEnv,
     posixSecurity,
     uid,
     runNpm,
@@ -1336,8 +1441,7 @@ export async function install(options) {
     const desiredConfigText = serializeConfig(config);
     let shouldWriteConfig =
       configMode.type !== "preserve" ||
-      !hasReusableCopilotPath ||
-      (offline && originalCopilotPath !== copilotPath);
+      originalCopilotPath !== selectedCopilot.configuredPath;
     if (shouldWriteConfig) {
       const existingConfig = await lstatOrNull(layout.configPath);
       if (existingConfig) {

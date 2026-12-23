@@ -7,6 +7,14 @@ import { getBridgeDirectories } from "../../src/config.js";
 
 export const LABEL = "com.larkbridge.mac";
 export const MIN_NODE_VERSION = "22.12.0";
+export const COPILOT_INSTALL_HINT =
+  "`npm install -g @github/copilot` (on Intel Mac, use the compatible command in README.md) and `copilot login`";
+
+export function copilotUnavailableMessage(
+  subject = "GitHub Copilot CLI is unavailable",
+) {
+  return `${subject}; run ${COPILOT_INSTALL_HINT}, then rerun ./scripts/install-mac.sh`;
+}
 export const STATUS_EXIT = Object.freeze({
   healthy: 0,
   degraded: 2,
@@ -302,6 +310,31 @@ export function resolveNpmExecutable({
   return found;
 }
 
+export function resolveCopilotExecutables({
+  env = process.env,
+  pathImpl = path.posix,
+  layout,
+} = {}) {
+  const search = [];
+  if (layout) {
+    search.push(pathImpl.join(layout.homeDir, ".local", "bin"));
+  }
+  const envPath = env.PATH ?? "";
+  search.push(...envPath.split(pathImpl.delimiter));
+  search.push("/opt/homebrew/bin", "/usr/local/bin");
+  const found = [];
+  for (const directory of search) {
+    if (typeof directory !== "string" || directory.length === 0) continue;
+    const resolved = realAbsoluteExecutable(
+      pathImpl.join(directory, "copilot"),
+      pathImpl,
+      { allowMissing: true },
+    );
+    if (resolved && !found.includes(resolved)) found.push(resolved);
+  }
+  return found;
+}
+
 export function resolveCopilotExecutable({
   config,
   env = process.env,
@@ -311,18 +344,11 @@ export function resolveCopilotExecutable({
   if (config.copilotPath) {
     return resolveExecutable(config.copilotPath, pathImpl);
   }
-  const search = [];
-  if (layout) {
-    search.push(pathImpl.join(layout.homeDir, ".local", "bin"));
-  }
-  const envPath = env.PATH ?? "";
-  search.push(...envPath.split(pathImpl.delimiter));
-  search.push("/opt/homebrew/bin", "/usr/local/bin");
-  const found = findOnPath("copilot", search, pathImpl);
+  const [found] = resolveCopilotExecutables({ env, pathImpl, layout });
   if (!found) {
     throw new InstallerError(
       "COPILOT_NOT_FOUND",
-      "GitHub Copilot CLI executable was not found; set copilotPath",
+      copilotUnavailableMessage(),
     );
   }
   return found;

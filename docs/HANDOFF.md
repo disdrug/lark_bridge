@@ -3,17 +3,18 @@
 ## 新对话接续，先读
 
 - 请在包含 `.git` 的 `lark_bridge_mac/` 仓库根打开新对话，先运行 `git status --short`，同时核对 staged 与 unstaged 变化，并阅读当前工作树中的本文件。不要直接采用索引或 HEAD 中的旧版 `HANDOFF.md`，也不要清理、重置或覆盖现有修改。
-- `main` 与 `origin/main` 都在 `c125c5c`。该提交是已推送的 `0.1.1` 核心，包含已关闭的 issue [#2](https://github.com/disdrug/lark_bridge/issues/2)。现有 tag 仍是 `v0.1.0`，没有 `v0.1.1` 的 PKG 发布或 GitHub Release。
-- 此前的 13 个 PKG、升级、发布和文档文件仍保留在本地暂存或未暂存状态；本地候选现已完整迁移为 `0.1.2`，并同步更新 `package.json`、`package-lock.json`、发布脚本、测试与相关文档。这些改动尚未 `commit`、尚未 `push`、未创建 `v0.1.2` tag、未触发 GitHub Actions。重新 clone 只能得到 `c125c5c`。
+- `main` 与 `origin/main` 已到 `b638c30313607386223ea0a42a286cb7f18b1b8d`，包含 `0.1.2` 发布准备及 AppleDouble/Finder metadata 提取前拒绝修复。`c125c5c` 是已推送的 `0.1.1` 核心，关联 issue [#2](https://github.com/disdrug/lark_bridge/issues/2) 已关闭。没有 `v0.1.1` 的 PKG 发布或 GitHub Release，`v0.1.2` 也尚未发布。
+- `0.1.2` 的 PKG、升级、发布、版本迁移与文档已进入 `3f561711`；`b638c303` 已修复并推送 AppleDouble 用例。第二次预览（run `51399533140`）中实际 PKG 安装和随包 Node 启动成功，但包内 Copilot 因 dyld 失败，`arm64` 在排队后被取消，当前等待本次“优先系统 CLI、必要时命令行安装兜底”的候选重新预览。当前工作树只剩未提交的系统 CLI、CI 警告和文档修复，未创建 `v0.1.2` tag 或 Release。
 - 当前工作树是唯一接续来源。保留全部已有修改和现有人工暂存状态；最新人工决策是完整回归通过后先提交并推送到 `main`，再运行 `publish=false` 双架构构建，个人 Mac 验收前不创建 Release。
 
 ## 当前状态
 
 - **目标。** 从现有 `0.1.0` 安装升级到 `0.1.2`，最终发布未签名、未公证的 `v0.1.2` GitHub prerelease。`0.1.2` 目前是本地候选，完整回归、双架构预览构建和个人 Mac 隔离验收完成前不发布 Release。
 - **版本边界。** `0.1.1` 核心已由 `c125c5c` 推送；当前下载 URL、PKG/离线资产名、README、安装文档、测试夹具和固定脚本 SHA-256 已统一切换到 `0.1.2`。`0.1.1` 仅保留在真实历史、身份兼容和旧 ZIP 兼容说明中。
-- **本地变更范围。** macOS PKG 构建与下载、`.github` 发布工作流、README/安装与 PKG 文档、用户态 `--upgrade`/状态入口、版本一致性检查，以及 PKG、下载脚本、工作流和升级测试。升级健康检查修复由并行负责人处理；不要修改 `scripts/lib/installer.js` 或与其写集冲突，`test/upgrade.test.js` 的本轮版本迁移只改目标版本号。
-- **测试记录。** 版本迁移前的完整 WSL 自动化记录为 `357/357`。本次已完成版本一致性、PKG、工作流、下载脚本离线 mock 与脚本语法定向检查；升级健康测试正在并行同步。最终状态以另行安排的完整回归为准，不记录中间态结果。
-- **未验证。** 完整回归、GitHub Actions 双架构预览构建、个人 Mac 隔离安装和升级、真实 GUI 启动、真实飞书闭环和 GitHub Release 均未完成。Windows 或模拟测试不能表述为原生发布通过。
+- **Copilot CLI 策略。** 优先复用用户已装且可用的系统 CLI，不要求修复或依赖本次 Intel 失败的包内副本。缺失或失败时由员工按 README 使用官方 `npm install -g @github/copilot`、`copilot --version`、`copilot login`，再重新打开应用或重跑安装入口。官方 npm 默认版本在 Intel 亦有失败报告，仅将 issue #5782 社区报告的 `@github/copilot@1.0.127` 作为可选兜底并注明版本兼容风险。
+- **本地变更范围。** Copilot CLI 复用与命令行安装兜底、仅内置 Copilot 启动探针可警告的 workflow 与测试，以及 README、HANDOFF、员工安装和 PKG 文档更新。未配置显式路径时优先系统 CLI，失败自动回退到其他系统候选或包内副本；显式外部 `copilotPath` 严格生效，失效时提示修正或清除，不会静默改用其他候选。选中路径写入用户配置与 LaunchAgent，并在停止旧服务前完成可用性、协议和登录检查。
+- **测试记录。** 首次 Intel 运行的 AppleDouble 失败已由 `b638c303` 修复并推送。第二次预览（run `51399533140`）中 `x64` 的 PKG 构建、系统安装和随包 Node 启动成功，但包内 `runtime/bin/copilot --version` 仍报 `dyld: failed to set up thread local variables ... unsupported thread-local, larger than 4GB` 并以 `134` 退出，`arm64` 在排队后被取消。当前候选尚待 WSL 完整回归和系统 CLI 兜底后的再次预览，内置 Copilot 不得记录为验证通过。
+- **未验证。** 当前候选的完整 WSL 回归、修复后双架构预览构建与 artifact、个人 Mac 隔离升级、真实 GUI 启动、真实飞书闭环和 GitHub Release 均未完成。内置 Copilot 在 Intel 上的启动、协议、登录与真实调用未通过，不能表述为内置验证通过。Windows 或模拟测试不能表述为原生发布通过。
 - **交接状态。** 当前不提交、不推送，也不手动改动真实 Git 索引。后续从最终工作树继续。
 
 ## 正式环境隔离原则
@@ -43,9 +44,9 @@
 
 ## 下一步，仅执行这些
 
-1. 由用户另行安排完整回归，重点复核下载脚本模拟、PKG 构建/校验、工作流测试、升级与回滚测试；在 WSL/Linux 或 macOS 补跑本轮被 Windows 跳过的动态升级用例。真实 Mac GUI 和飞书仍标记未验证。
-2. 完整回归通过后，复核最终 `git diff --cached`、`git diff` 和当前 `docs/HANDOFF.md`，确认全部最终内容与文件模式。保留现有修改，不包含任何个人配置、日志、凭据或生成包。随后统一 `git add`、`commit`、`push` 到 `main`；不要只提交暂存区而漏掉工作树中的最终内容。
-3. 在 GitHub Actions 手动运行 **Build and Publish macOS PKG**，分支选择 `main`，`release_sha` 填已推送提交的完整 40 位 SHA，设置 `publish=false`。确认 arm64 与 x64 两个架构的原生预览构建、载荷与校验全部通过；此步骤不得创建 tag、draft 或 GitHub Release。
+1. 对当前最新工作树执行 WSL 完整回归，重点复核下载脚本模拟、PKG 构建/校验、工作流测试、Copilot 选择、升级与回滚测试。真实 Mac GUI 和飞书仍标记未验证。
+2. 完整回归通过且用户确认后，复核最终 `git diff --cached`、`git diff` 和当前 `docs/HANDOFF.md`，确认全部最终内容与文件模式。保留现有修改，不包含任何个人配置、日志、凭据或生成包。随后统一 `git add`、`commit`、`push` 到 `main`；不要只提交暂存区而漏掉工作树中的最终内容。
+3. 在 GitHub Actions 手动运行 **Build and Publish macOS PKG**，分支选择 `main`，`release_sha` 填已推送提交的完整 40 位 SHA，设置 `publish=false`。确认 arm64 与 x64 两个架构的原生预览构建、载荷与校验全部通过，仅内置 Copilot 启动探针允许 warning；此步骤不得创建 tag、draft 或 GitHub Release。
 4. 在个人 Mac 的隔离环境中使用独立测试飞书应用和凭据完成原生验收，验证 PKG 安装、两条等价升级路径、回滚、GUI 启动与真实飞书闭环。不得停止、改配或覆盖正式应用，不得接触个人主机名、凭据或其他私密信息。
 5. 只有个人 Mac 隔离验收通过并获得后续发布决策后，才使用相同提交运行 `publish=true`，发布未签名、未公证的 `v0.1.2` prerelease。个人 Mac 验收前不发布 Release。
 6. Release 应包含 5 个资产：arm64 PKG、x64 PKG、两份对应 `.pkg.sha256`、`download-pkg.sh`。发布后实际下载并核对文件名、清单与校验，再记录结果。

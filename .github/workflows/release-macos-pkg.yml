@@ -411,7 +411,8 @@ jobs:
             CI=true \
             LC_ALL=C \
             "$INSTALLED_NODE" --version
-          env -i \
+          COPILOT_PROBE_LOG="$SANDBOX/copilot-version.log"
+          if env -i \
             HOME="$HOME_DIR" \
             COPILOT_HOME="$HOME_DIR/.copilot" \
             XDG_CONFIG_HOME="$HOME_DIR/.config" \
@@ -419,7 +420,28 @@ jobs:
             PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
             CI=true \
             LC_ALL=C \
-            "$INSTALLED_COPILOT" --version
+            "$INSTALLED_COPILOT" --version >"$COPILOT_PROBE_LOG" 2>&1; then
+            cat "$COPILOT_PROBE_LOG"
+          else
+            COPILOT_PROBE_STATUS=$?
+            cat "$COPILOT_PROBE_LOG"
+            echo "::warning title=Bundled Copilot CLI optional probe failed::Exit code ${COPILOT_PROBE_STATUS}. Install or update the system Copilot CLI as a normal user with npm install -g @github/copilot; see README for login and Intel fallback."
+            {
+              echo "### ⚠️ Built-in Copilot CLI optional probe failed (non-blocking)"
+              echo ""
+              echo "- Exit code: \`${COPILOT_PROBE_STATUS}\`"
+              echo "- Installation, architecture, checksum, Node, package-content, and app payload checks remain hard failures."
+              echo "- Command-line fallback as a normal user (do not use sudo):"
+              echo ""
+              echo "\`\`\`bash"
+              echo "npm install -g @github/copilot"
+              echo "copilot --version"
+              echo "copilot login"
+              echo "\`\`\`"
+              echo ""
+              echo "Reopen \`/Applications/LarkBridge.app\` or rerun \`./scripts/install-mac.sh\` after installing. If the npm default still fails on Intel macOS 15, follow the README version fallback notes."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           if [[ ! -x "$APP_PATH/Contents/MacOS/LarkBridge" ]]; then
             echo "::error::Installed app launcher is missing or not executable."

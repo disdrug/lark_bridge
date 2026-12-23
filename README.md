@@ -58,7 +58,7 @@ PKG 只通过 macOS 系统安装器安装只读应用 `/Applications/LarkBridge.
 
 1. 当前登录用户的 macOS 桌面会话可用，Mac 能访问飞书、GitHub Copilot 和模型服务所需网络端点。
 2. 从源码安装时，Node.js 必须为 `22.12.0` 或更高版本。离线 ZIP 随包携带运行时，目标 Mac 不需要预装 Node。
-3. 本机已安装并持久登录正式 GitHub Copilot CLI，运行时支持协议 4。模型和推理参数沿用本机 Copilot CLI 当前配置与可用性，桥接不固定覆盖模型。
+3. 优先复用本机已安装并持久登录的正式 GitHub Copilot CLI，运行时支持协议 4。未配置显式外部 `copilotPath` 时，自动依次尝试本机 `copilot` 和包内副本。模型和推理参数沿用最终选用的 Copilot CLI 当前配置与可用性，桥接不固定覆盖模型。
 4. 已准备独立的企业自建应用机器人、应用权限、长连接事件和可用范围。
 5. 新装未绑定 `open_id` 时，飞书应用可用范围先只保留本人，避免首位有效私聊被其他人占用。
 
@@ -67,6 +67,22 @@ PKG 只通过 macOS 系统安装器安装只读应用 `/Applications/LarkBridge.
 - [安装或更新 GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
 - [认证 GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli)
 - [Copilot CLI 命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+
+### Copilot CLI 复用与兜底
+
+未配置显式外部 `copilotPath` 时，自动选择顺序为本机已安装的 `copilot`、包内副本，启动或认证失败会自动回退到其他候选。显式外部 `copilotPath` 严格生效，路径失效、启动失败或认证不满足时，安装会提示修正或清除该配置，不会静默改用其他候选。选中的路径会写入用户配置与 LaunchAgent，并在停止旧服务前完成可执行性、协议和登录检查。已有且 `copilot --version` 正常的 CLI 应直接复用，不重复安装。
+
+若 CLI 缺失或启动失败，由员工本人在普通用户环境执行官方 npm 安装、复核版本并登录：
+
+```bash
+npm install -g @github/copilot
+copilot --version
+copilot login
+```
+
+完成后重新打开 `/Applications/LarkBridge.app`；源码仓库或解包目录重新运行 `./scripts/install-mac.sh`。不要使用 `sudo` 安装。该 npm 兜底只安装系统 Copilot CLI，不替换桥接安装包或运行时载荷。
+
+本次 Intel macOS 15 原生实测中，PKG 安装成功，但包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止，因此内置 Copilot 未通过验证。npm 当前默认版本 `1.0.129` 也已有 Intel 启动失败报告。官方 issue [#5782](https://github.com/github/copilot-cli/issues/5782#issuecomment-7798561041) 的社区报告可将 `npm install -g @github/copilot@1.0.127` 作为可选 Intel 兜底，issue [#5827](https://github.com/github/copilot-cli/issues/5827) 报告 `1.0.129` 与 `1.0.130-1` 仍崩溃。该版本选择只是社区线索，存在版本兼容与后续更新风险，使用前仍须执行 `copilot --version`、登录和桥接状态检查。
 
 ## v0.1.2 发布说明与分发资产
 
@@ -82,7 +98,7 @@ LarkBridge-0.1.2-macos-x64.pkg.sha256
 
 发布说明：
 
-- **安装目标**：PKG 只把只读应用包装入 `/Applications/LarkBridge.app`，真实载荷根目录为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`，其中包含升级入口和状态脚本。系统安装完成后，常规流程是打开应用一次。已有规范配置会沿用原配置并更新用户域运行副本与 LaunchAgent，全新用户按提示初始化。安装不需要 Node、npm、`jq` 或 `sudo`。
+- **安装目标**：PKG 只把只读应用包装入 `/Applications/LarkBridge.app`，真实载荷根目录为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`，其中包含升级入口和状态脚本。系统安装完成后，常规流程是打开应用一次。已有规范配置会沿用原配置并更新用户域运行副本与 LaunchAgent，全新用户按提示初始化。安装 PKG 本身不需要 Node、npm、`jq` 或 `sudo`；若内置 Copilot 不可用并采用官方 npm 兜底，安装系统 Copilot CLI 需要 Node.js 22 或更新版本及 npm。
 - **首次身份绑定**：新装配置省略 `allowedOpenIds` 或填写空数组时，由本人发送第一条有效私聊消息绑定当前飞书应用；既有单值 `allowedOpenIds` 继续沿用，重复安装保留规范配置。
 - **平台匹配**：`download-pkg.sh` 原生 `arm64` 与 Intel `x64` 分别下载同名架构包；`x86_64` 进程通过 Rosetta 运行时识别为物理 Apple Silicon 并选择 `arm64`，避免误装 Intel 包。
 - **下载边界**：脚本只接受 HTTPS 与受信任 GitHub 发布地址，限制重定向次数并检查最终地址和 HTTP 状态；PKG 及其同名 `.pkg.sha256` 均下载到随机临时目录，文件名、格式或摘要任一不匹配都不打开。
@@ -185,7 +201,7 @@ Intel ZIP 把文件名中的 `arm64` 换成 `x64`。安装后的状态和卸载�
 - 开启工作区时 `workspace` 必填，是 Copilot 默认工作目录，也是 `<workspace>/lark_file/` 父目录。它不再强制承载输出产物。
 - `workspaceEnabled: false` 时不得填写 `workspace`，运行时改用 `~/Library/Application Support/LarkBridgeMac/workspace`。
 - `workspace` 必须是绝对路径，不能是文件系统根目录 `/`。安装器会创建缺失目录，已有目录必须真实可写。
-- `copilotPath` 是可选的 Copilot CLI 绝对路径，仅自动探测失败时需要。
+- `copilotPath` 是可选的 Copilot CLI 绝对路径。显式配置后严格生效，失效时须修正或清除；清除后才会自动探测其他候选。
 - 配置目录权限应为 `0700`，`config.json` 权限应为 `0600`，配置文件不得是符号链接或硬链接。
 - 本地配置、密钥、证书、状态、日志、依赖目录和运行数据不得提交到 Git。
 

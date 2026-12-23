@@ -631,6 +631,7 @@ test("offline install copies bundled runtime and dependencies without npm or a s
   const result = await install(
     fixture.installOptions(launchctl, {
       configMode: { type: "object", raw },
+      copilotPath: undefined,
       verifyCli: async (executable) => {
         checkedCopilotPaths.push(executable);
         return true;
@@ -828,7 +829,7 @@ test("offline upgrade preserves config, owner binding, memory and sessions", asy
   );
 
   assert.equal(result.version, fixture.nextVersion);
-  assert.equal(result.configUpdated, true);
+  assert.equal(result.configUpdated, false);
   assert.equal(fixture.npmCalls, 1);
   const afterConfig = JSON.parse(
     await fsp.readFile(fixture.layout.configPath, "utf8"),
@@ -838,10 +839,7 @@ test("offline upgrade preserves config, owner binding, memory and sessions", asy
   assert.deepEqual(afterConfig.allowedOpenIds, beforeConfig.allowedOpenIds);
   assert.equal(afterConfig.workspace, beforeConfig.workspace);
   assert.equal(afterConfig.workspaceEnabled, beforeConfig.workspaceEnabled);
-  assert.equal(
-    afterConfig.copilotPath,
-    path.join(fixture.layout.appDir, "runtime", "bin", "copilot"),
-  );
+  assert.equal(afterConfig.copilotPath, fixture.fakeCopilot);
   for (const [filePath, contents] of preservedState) {
     assert.equal(await fsp.readFile(filePath, "utf8"), contents);
   }
@@ -849,6 +847,10 @@ test("offline upgrade preserves config, owner binding, memory and sessions", asy
   const manifest = await readInstallManifest(fixture.layout.appDir);
   assert.equal(manifest.version, fixture.nextVersion);
   assert.equal(manifest.installMode, "offline");
+  assert.equal(
+    await fsp.realpath(manifest.copilotPath),
+    await fsp.realpath(fixture.fakeCopilot),
+  );
   assert.equal(await verifyInstallManifest(fixture.layout.appDir, manifest), true);
   const plist = await fsp.readFile(fixture.layout.plistPath, "utf8");
   assert.match(plist, /app\/runtime\/bin\/node/u);
@@ -874,12 +876,176 @@ test("offline upgrade preserves config, owner binding, memory and sessions", asy
   }
 });
 
+test("offline upgrade replaces a managed bundled path with a usable system Copilot", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  await install(fixture.installOptions(launchctl));
+
+  await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);
+  await enableOfflineBundle(fixture, { version: fixture.nextVersion });
+  const persisted = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  persisted.copilotPath = path.join(
+    fixture.layout.appDir,
+    "runtime",
+    "bin",
+    "copilot",
+  );
+  await fsp.writeFile(fixture.layout.configPath, `${JSON.stringify(persisted, null, 2)}\n`, {
+    mode: 0o600,
+  });
+
+  const systemBin = path.join(fixture.base, "system-bin");
+  const systemCopilot = path.join(systemBin, "copilot");
+  await fsp.mkdir(systemBin, { recursive: true });
+  await fsp.writeFile(systemCopilot, "synthetic system copilot\n", { mode: 0o700 });
+  const checked = [];
+  launchctl.state.calls.length = 0;
+  const result = await install(
+    fixture.installOptions(launchctl, {
+      configMode: { type: "preserve" },
+      copilotPath: undefined,
+      env: {
+        PATH: `${systemBin}${path.delimiter}${path.dirname(process.execPath)}`,
+        HOME: fixture.home,
+      },
+      verifyCli: async (executable) => {
+        checked.push(executable);
+        return true;
+      },
+    }),
+  );
+
+  assert.equal(result.configUpdated, true);
+  assert.equal(fixture.npmCalls, 1);
+  assert.equal(checked.length, 1);
+  assert.equal(await fsp.realpath(checked[0]), await fsp.realpath(systemCopilot));
+  const installed = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(
+    await fsp.realpath(installed.copilotPath),
+    await fsp.realpath(systemCopilot),
+  );
+  const manifest = await readInstallManifest(fixture.layout.appDir);
+  assert.equal(
+    await fsp.realpath(manifest.copilotPath),
+    await fsp.realpath(systemCopilot),
+  );
+  const plist = await fsp.readFile(fixture.layout.plistPath, "utf8");
+  assert.match(plist, new RegExp(systemBin.replaceAll("\\", "\\\\"), "u"));
+});
+
+test("offline install respects an explicit external Copilot over a usable system CLI", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  await enableOfflineBundle(fixture);
+
+  const systemBin = path.join(fixture.base, "system-bin");
+  await fsp.mkdir(systemBin, { recursive: true });
+  await fsp.writeFile(path.join(systemBin, "copilot"), "system copilot\n", {
+    mode: 0o700,
+  });
+  const explicitCopilot = path.join(fixture.base, "explicit-copilot");
+  await fsp.writeFile(explicitCopilot, "explicit copilot\n", { mode: 0o700 });
+  const checked = [];
+  await install(
+    fixture.installOptions(launchctl, {
+      configMode: {
+        type: "object",
+        raw: {
+          appId: fixture.rawConfig.appId,
+          appSecret: fixture.rawConfig.appSecret,
+          workspace: fixture.rawConfig.workspace,
+          copilotPath: explicitCopilot,
+        },
+      },
+      copilotPath: undefined,
+      env: {
+        PATH: `${systemBin}${path.delimiter}${path.dirname(process.execPath)}`,
+        HOME: fixture.home,
+      },
+      verifyCli: async (executable) => {
+        checked.push(executable);
+        return true;
+      },
+    }),
+  );
+
+  assert.equal(checked.length, 1);
+  assert.equal(await fsp.realpath(checked[0]), await fsp.realpath(explicitCopilot));
+  const installed = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(installed.copilotPath, explicitCopilot);
+});
+
+test("offline upgrade with no usable CLI fails before stopping the live service", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  await install(fixture.installOptions(launchctl));
+
+  const oldPlist = await fsp.readFile(fixture.layout.plistPath);
+  const oldIndex = await fsp.readFile(
+    path.join(fixture.layout.appDir, "src", "index.js"),
+  );
+  await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);
+  await enableOfflineBundle(fixture, { version: fixture.nextVersion });
+  const persisted = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  persisted.copilotPath = path.join(
+    fixture.layout.appDir,
+    "runtime",
+    "bin",
+    "copilot",
+  );
+  await fsp.writeFile(fixture.layout.configPath, `${JSON.stringify(persisted, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  const oldConfig = await fsp.readFile(fixture.layout.configPath);
+  launchctl.state.calls.length = 0;
+
+  await assert.rejects(
+    install(
+      fixture.installOptions(launchctl, {
+        configMode: { type: "preserve" },
+        copilotPath: undefined,
+        env: {
+          PATH: path.dirname(process.execPath),
+          HOME: fixture.home,
+        },
+        verifyCli: async () => {
+          throw new InstallerError("EXECUTABLE_RUN_FAILED", "unusable Copilot");
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.code, "COPILOT_NOT_FOUND");
+      assert.match(error.message, /npm install -g @github\/copilot/u);
+      assert.match(error.message, /README\.md/u);
+      assert.match(error.message, /copilot login/u);
+      return true;
+    },
+  );
+
+  assert.deepEqual(launchctl.state.calls, []);
+  assert.equal(fixture.npmCalls, 1);
+  assert.deepEqual(await fsp.readFile(fixture.layout.configPath), oldConfig);
+  assert.deepEqual(await fsp.readFile(fixture.layout.plistPath), oldPlist);
+  assert.deepEqual(
+    await fsp.readFile(path.join(fixture.layout.appDir, "src", "index.js")),
+    oldIndex,
+  );
+});
 test("online upgrade replaces an offline-managed Copilot path and keeps online install working", async (t) => {
   const fixture = await makeFixture(t);
   const launchctl = fakeLaunchctl();
   await enableOfflineBundle(fixture);
   await install(
     fixture.installOptions(launchctl, {
+      copilotPath: undefined,
       configMode: {
         type: "object",
         raw: {

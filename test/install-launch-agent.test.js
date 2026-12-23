@@ -12,7 +12,7 @@ import {
   createServiceEnv,
 } from "../scripts/lib/common.js";
 import { renderLaunchAgentPlist } from "../scripts/lib/plist.js";
-import { NPM_CI_ARGS } from "../scripts/lib/installer.js";
+import { NPM_CI_ARGS, selectUsableCopilot } from "../scripts/lib/installer.js";
 import {
   parseCliArgs,
   parseWorkspaceChoice,
@@ -90,6 +90,7 @@ test("interactive install checks Copilot login before asking for Feishu secrets"
         return "synthetic-secret";
       },
       resolveAutoCopilot: () => "/opt/homebrew/bin/copilot",
+      verifyCli: async () => true,
       preflightCopilotAuth: async (copilotPath) => {
         checked.push(copilotPath);
         throw new InstallerError(
@@ -131,6 +132,7 @@ test("interactive install collects config only after preflight succeeds", async 
       return "unit_secret_valid";
     },
     resolveAutoCopilot: () => "/opt/homebrew/bin/copilot",
+    verifyCli: async () => true,
     preflightCopilotAuth: async (copilotPath) => {
       events.push(`preflight:${copilotPath}`);
       return { authenticated: true, protocolVersion: 4, version: "1.0.129" };
@@ -154,7 +156,7 @@ test("interactive install collects config only after preflight succeeds", async 
   });
 });
 
-test("offline interactive install uses bundled Copilot without asking for a CLI path", async () => {
+test("offline interactive install prefers a usable system Copilot over bundled", async () => {
   const layout = createLayout("/Users/alice");
   const prompts = [];
   const checked = [];
@@ -164,9 +166,11 @@ test("offline interactive install uses bundled Copilot without asking for a CLI 
   ]);
   const raw = await prepareInteractiveConfig({
     layout,
+    resolveAutoCopilots: async () => ["/opt/homebrew/bin/copilot"],
     bundledCopilotPath: "/Volumes/LarkBridge/runtime/bin/copilot",
     configuredCopilotPath:
       "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
+    verifyCli: async () => true,
     ask: async (prompt) => {
       prompts.push(prompt);
       return responses.get(prompt) ?? "";
@@ -178,20 +182,128 @@ test("offline interactive install uses bundled Copilot without asking for a CLI 
     },
   });
 
-  assert.deepEqual(checked, ["/Volumes/LarkBridge/runtime/bin/copilot"]);
+  assert.deepEqual(checked, ["/opt/homebrew/bin/copilot"]);
   assert.deepEqual(prompts, [
     "Feishu/Lark app ID: ",
     "使用指定的 Copilot 工作区？[Y/n] ",
   ]);
-  assert.deepEqual(raw, {
-    appId: "cli_unit_valid",
-    appSecret: "unit_secret_valid",
-    workspaceEnabled: false,
-    copilotPath:
-      "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
-  });
+  assert.equal(raw.copilotPath, "/opt/homebrew/bin/copilot");
 });
 
+test("offline interactive install falls back to bundled when the system CLI cannot start", async () => {
+  const layout = createLayout("/Users/alice");
+  const checked = [];
+  const bundled = "/Volumes/LarkBridge/runtime/bin/copilot";
+  const raw = await prepareInteractiveConfig({
+    layout,
+    resolveAutoCopilots: async () => ["/opt/homebrew/bin/copilot"],
+    bundledCopilotPath: bundled,
+    configuredCopilotPath:
+      "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
+    verifyCli: async (candidate) => {
+      if (candidate !== bundled) {
+        throw new InstallerError("EXECUTABLE_RUN_FAILED", "broken system CLI");
+      }
+      return true;
+    },
+    ask: async (prompt) =>
+      prompt === "Feishu/Lark app ID: " ? "cli_unit_valid" : "n",
+    askSecret: async () => "unit_secret_valid",
+    preflightCopilotAuth: async (copilotPath) => {
+      checked.push(copilotPath);
+      return { authenticated: true, version: "1.0.129" };
+    },
+  });
+
+  assert.deepEqual(checked, [bundled]);
+  assert.equal(
+    raw.copilotPath,
+    "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
+  );
+});
+
+test("offline interactive install reports install and login guidance when no CLI is usable", async () => {
+  const layout = createLayout("/Users/alice");
+  const prompts = [];
+  await assert.rejects(
+    prepareInteractiveConfig({
+      layout,
+      resolveAutoCopilots: async () => [],
+      bundledCopilotPath: "/Volumes/LarkBridge/runtime/bin/copilot",
+      verifyCli: async () => {
+        throw new InstallerError("EXECUTABLE_RUN_FAILED", "broken bundled CLI");
+      },
+      ask: async (prompt) => {
+        prompts.push(prompt);
+        return "";
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, "COPILOT_NOT_FOUND");
+      assert.match(error.message, /npm install -g @github\/copilot/u);
+      assert.match(error.message, /README\.md/u);
+      assert.match(error.message, /copilot login/u);
+      return true;
+    },
+  );
+  assert.deepEqual(prompts, []);
+});
+
+test("Copilot selection skips a broken system candidate before trying a usable one", async () => {
+  const layout = createLayout("/Users/alice");
+  const checked = [];
+  const selected = await selectUsableCopilot(
+    [
+      {
+        sourcePath: "/opt/homebrew/bin/copilot",
+        runtimePath: "/opt/homebrew/bin/copilot",
+        configuredPath: "/opt/homebrew/bin/copilot",
+        explicit: false,
+        fromBundle: false,
+      },
+      {
+        sourcePath: "/Users/alice/.local/bin/copilot",
+        runtimePath: "/Users/alice/.local/bin/copilot",
+        configuredPath: "/Users/alice/.local/bin/copilot",
+        explicit: false,
+        fromBundle: false,
+      },
+      {
+        sourcePath: "/Volumes/LarkBridge/runtime/bin/copilot",
+        runtimePath:
+          "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
+        configuredPath:
+          "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
+        explicit: false,
+        fromBundle: true,
+      },
+    ],
+    {
+      env: { PATH: "/opt/homebrew/bin:/Users/alice/.local/bin", HOME: "/Users/alice" },
+      layout,
+      pathImpl: layout.pathImpl,
+      nodePath: "/usr/bin/node",
+      verifyCli: async (candidate) => {
+        checked.push(candidate);
+        if (candidate === "/opt/homebrew/bin/copilot") {
+          throw new InstallerError("EXECUTABLE_RUN_FAILED", "broken candidate");
+        }
+        return true;
+      },
+      preflightCopilotAuth: async (candidate) => {
+        assert.equal(candidate, "/Users/alice/.local/bin/copilot");
+        return { authenticated: true, version: "1.0.129" };
+      },
+    },
+  );
+
+  assert.deepEqual(checked, [
+    "/opt/homebrew/bin/copilot",
+    "/Users/alice/.local/bin/copilot",
+  ]);
+  assert.equal(selected.sourcePath, "/Users/alice/.local/bin/copilot");
+  assert.equal(selected.configuredPath, "/Users/alice/.local/bin/copilot");
+});
 test("renderLaunchAgentPlist emits a private KeepAlive plist without secrets", () => {
   const secret = "OFFLINE_SENTINEL_SECRET_123";
   const plist = renderLaunchAgentPlist({

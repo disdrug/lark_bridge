@@ -118,6 +118,82 @@ test("native runners build and verify a pure application PKG", () => {
   }
 });
 
+test("matrix and concurrency settings keep sibling architecture validation independent", () => {
+  assert.match(
+    workflow,
+    /concurrency:\n  group: release-macos-pkg\n  cancel-in-progress: false/u,
+  );
+  assert.match(buildJob, /strategy:\n      fail-fast: false\n      matrix:/u);
+});
+
+test("only the optional bundled Copilot CLI probe can warn and continue", () => {
+  assert.equal(workflow.includes("continue-on-error"), false);
+  assert.equal(buildJob.includes("|| true"), false);
+  assert.equal(
+    buildJob.split('"$INSTALLED_COPILOT" --version').length - 1,
+    1,
+  );
+  assert.ok(
+    buildJob.indexOf('"$INSTALLED_NODE" --version') <
+      buildJob.indexOf('COPILOT_PROBE_LOG="$SANDBOX/copilot-version.log"'),
+  );
+
+  const probeStart = buildJob.indexOf(
+    'COPILOT_PROBE_LOG="$SANDBOX/copilot-version.log"',
+  );
+  const probeEnd = buildJob.indexOf(
+    '          if [[ ! -x "$APP_PATH/Contents/MacOS/LarkBridge" ]]',
+    probeStart,
+  );
+  assert.ok(probeStart >= 0 && probeEnd > probeStart);
+  const probe = buildJob.slice(probeStart, probeEnd);
+  assert.match(
+    probe,
+    /if env -i \\\n[\s\S]*?"\$INSTALLED_COPILOT" --version >"\$COPILOT_PROBE_LOG" 2>&1; then/u,
+  );
+  assert.match(probe, /else\n            COPILOT_PROBE_STATUS=\$\?/u);
+  assert.match(
+    probe,
+    /::warning title=Bundled Copilot CLI optional probe failed::/u,
+  );
+  assert.match(probe, />> "\$GITHUB_STEP_SUMMARY"/u);
+  assert.match(probe, /npm install -g @github\/copilot/u);
+  assert.match(probe, /copilot --version/u);
+  assert.match(probe, /copilot login/u);
+  assert.match(probe, /do not use sudo/iu);
+  assert.equal(probe.includes("continue-on-error"), false);
+  assert.equal(probe.includes("set +e"), false);
+
+  for (const hardFailure of [
+    'sudo -n /usr/sbin/installer -pkg "$PKG_PATH" -target /',
+    '/usr/bin/plutil -lint "$APP_PATH/Contents/Info.plist"',
+    'Installed app architecture mismatch.',
+    'shasum -a 256 -c SHA256SUMS',
+    '"$INSTALLED_NODE" --version',
+    'appRequire.resolve("@larksuiteoapi/node-sdk")',
+  ]) {
+    assert.equal(buildJob.includes(hardFailure), true, hardFailure);
+  }
+
+  const payloadSmokeStart = buildJob.indexOf(
+    'PAYLOAD_SMOKE="$SANDBOX/payload-smoke.mjs"',
+  );
+  const payloadSmokeEnd = buildJob.indexOf(
+    '      - name: Stage flat release bundle and Actions artifact',
+    payloadSmokeStart,
+  );
+  assert.ok(payloadSmokeStart > probeEnd && payloadSmokeEnd > payloadSmokeStart);
+  const payloadSmoke = buildJob.slice(payloadSmokeStart, payloadSmokeEnd);
+  assert.match(
+    payloadSmoke,
+    /assert\.ok\(appRequire\.resolve\("@microsoft\/copilot-sdk"\)\)/u,
+  );
+  assert.equal(payloadSmoke.includes("child_process"), false);
+  assert.equal(payloadSmoke.includes("entry.main("), false);
+  assert.equal(payloadSmoke.includes("src/copilot.js"), false);
+  assert.equal(payloadSmoke.includes("--version"), false);
+});
+
 test("Actions artifacts are staged flat and downloaded by exact artifact name", () => {
   assert.equal(buildJob.includes("release-support"), false);
   assert.match(buildJob, /BUNDLE="artifacts\/release-bundle-\$\{ARCH\}"/u);

@@ -59,7 +59,7 @@
 
 PKG 的升级边界由本文件后续“升级处理”规定。离线 ZIP 的入口、校验、覆盖升级和失败回退以 [离线安装与分发](offline-install.md) 与最终打包交付为准。DMG 尚未交付。
 
-源码安装前运行不含秘密的检查：
+安装前先运行不含秘密的检查：
 
 ```bash
 sw_vers
@@ -69,17 +69,24 @@ copilot --version
 
 判定条件：
 
-- 源码安装时 Node.js 必须为 `22.12.0` 或更高版本。
-- 必须找到正式 GitHub Copilot CLI，运行时支持项目要求的协议 4。安装器和状态命令会执行协议与登录探测。
-- 员工应已通过正式 CLI 完成本机持久登录，不依赖临时 shell 环境变量中的令牌。
-- Copilot 使用本机 CLI 当前模型、推理参数、配置、工具和可用性。安装智能体不得固定、替换或猜测模型，也不得通过改全局配置绕过模型不可用。
+- 未配置显式外部 `copilotPath` 时，自动选择顺序为本机已安装的 `copilot`、包内副本。优先复用已有且 `copilot --version` 正常的正式 CLI，不重复安装。
+- 显式外部 `copilotPath` 严格生效。该路径失效、启动失败或认证不满足时，安装会提示用户修正或清除该配置，不会静默改用其他候选；清除后，系统 CLI 不可用才会自动回退到其他系统候选或包内副本。
+- 源码安装时 Node.js 必须为 `22.12.0` 或更高版本。安装 PKG 本身不要求预装 Node 或 npm。
+- 运行时必须支持项目要求的协议 4，并由员工本人完成本机持久登录，不依赖临时 shell 环境变量中的令牌。
+- Copilot 使用最终选用的 CLI 当前模型、推理参数、配置、工具和可用性。安装智能体不得固定、替换或猜测模型，也不得通过改全局配置绕过模型不可用。
 - 离线 ZIP 不得因为包内附带运行时，就绕过 Copilot 登录和协议检查。
 
-若 Copilot CLI 缺失、未登录或协议不兼容，停止安装并向员工提供官方链接，不读取登录状态文件。源码环境的官方安装命令是：
+若 `copilot --version` 缺失、启动失败或协议/登录不满足，由员工本人在普通用户环境执行官方 npm 安装，再复核版本并登录：
 
 ```bash
 npm install -g @github/copilot
+copilot --version
+copilot login
 ```
+
+完成后重新打开 `/Applications/LarkBridge.app`；源码仓库或离线解包目录重新运行 `./scripts/install-mac.sh`。不得使用 `sudo`，安装智能体不得代替员工修改全局 npm。该 npm 兜底只安装系统 Copilot CLI，不替换离线包或其运行时载荷。
+
+本次 Intel macOS 15 原生实测中，包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止，内置 Copilot 未通过，不能记为可用。npm 当前默认版本 `1.0.129` 也已有 Intel 启动失败报告。官方 issue [#5782](https://github.com/github/copilot-cli/issues/5782#issuecomment-7798561041) 的社区报告可用 `npm install -g @github/copilot@1.0.127` 作为可选 Intel 兜底；issue [#5827](https://github.com/github/copilot-cli/issues/5827) 报告 `1.0.129` 与 `1.0.130-1` 仍崩溃。该版本只是社区兼容线索，不作兼容保证，使用后仍须完成版本、登录、协议和状态检查。
 
 官方链接：
 

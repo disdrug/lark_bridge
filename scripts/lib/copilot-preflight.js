@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { checkCopilotAuthWithDeps } from "../../src/copilot-core.js";
-import { InstallerError } from "./common.js";
+import { InstallerError, COPILOT_INSTALL_HINT, copilotUnavailableMessage } from "./common.js";
 
 const PREFLIGHT_TEMP_PREFIX = "larkbridge-copilot-preflight-";
 const MAX_HEADER_BYTES = 8 * 1024;
@@ -328,7 +328,7 @@ function mapPreflightError(error) {
     case "COPILOT_PROTOCOL_ERROR":
       return new InstallerError(
         "COPILOT_PROTOCOL_UNSUPPORTED",
-        "GitHub Copilot CLI does not support the required protocol; update it with `npm install -g @github/copilot`, then rerun ./scripts/install-mac.sh",
+        `GitHub Copilot CLI does not support the required protocol; update it with ${COPILOT_INSTALL_HINT}, then rerun ./scripts/install-mac.sh`,
       );
     case "COPILOT_AUTH_TIMEOUT":
       return new InstallerError(
@@ -339,7 +339,7 @@ function mapPreflightError(error) {
     case "COPILOT_CLI_UNAVAILABLE":
       return new InstallerError(
         "COPILOT_NOT_FOUND",
-        "GitHub Copilot CLI executable was not found; install it with `npm install -g @github/copilot` or set copilotPath",
+        copilotUnavailableMessage("GitHub Copilot CLI executable was not found"),
       );
     default:
       return new InstallerError(

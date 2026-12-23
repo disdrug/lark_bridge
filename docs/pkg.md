@@ -183,17 +183,22 @@ productbuild
 
 ### 4.4 用户态升级与首次配置
 
-PKG 只负责把新版 app 安装到 `/Applications/LarkBridge.app`。安装确认后，已有配置用户由本机 Agent 或用户在普通用户会话中显式执行一次：
+PKG 只负责把新版 app 安装到 `/Applications/LarkBridge.app`。系统安装器不会切换用户配置或 Copilot CLI。未配置显式外部 `copilotPath` 时，安装器与用户态升级入口自动优先复用已安装的系统 `copilot`，失败后回退到其他系统候选或包内副本。显式外部 `copilotPath` 严格生效，失效时提示修正或清除，不会静默改用其他候选。选中路径会写入用户配置和 LaunchAgent，可执行性、协议与登录检查在停止旧服务前完成。
+
+安装确认后，已有配置用户由本机 Agent 或用户在普通用户会话中显式执行一次：
 
 ```bash
 bash "/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh" --upgrade
 ```
 
-该升级入口使用随包运行时，保留现有 `config.json`、用户记忆、状态、工作区、绑定身份和附件，停止旧服务、替换用户运行副本并启动新版 LaunchAgent。它不会由系统安装器自动调用，也不会由 root 读取用户配置。
+该升级入口使用随包 Node 运行时，并按上述规则选择或严格使用显式指定的 Copilot CLI。它保留现有 `config.json`、用户记忆、状态、工作区、绑定身份和附件，停止旧服务、替换用户运行副本并启动新版 LaunchAgent。它不会由系统安装器自动调用，也不会由 root 读取用户配置。
 
 对于没有配置的新用户，在 Finder 或启动台打开 `/Applications/LarkBridge.app`。app 入口以普通用户运行 `scripts/install.js --terminal`，打开终端并沿用现有 Copilot 登录检查、飞书凭据隐藏输入和工作区选择流程。
 
 对于已有配置的用户，直接打开 `/Applications/LarkBridge.app` 也无需修改代码或重新输入。现有入口仍运行 `scripts/install.js --terminal`，随后由现有流程执行包内 `scripts/install-mac.sh`。安装器检测到规范 `config.json` 后选择 `preserve` 模式，不会要求重新输入 Copilot 登录或飞书凭据，并会更新用户运行副本、保留配置并重启 LaunchAgent。该路径会打开终端窗口后自动关闭，属于现有交互行为。需要不经过终端窗口的显式升级时，使用上面的 `--upgrade` 命令。
+
+若本机 CLI 缺失、未登录，或包内 `runtime/bin/copilot` 启动失败，按 [README 的 Copilot CLI 复用与兜底](../README.md#copilot-cli-复用与兜底) 由员工本人执行官方 npm 安装、`copilot --version` 和 `copilot login`，再重新打开应用或重新运行上面的升级入口。不要以 `sudo` 安装，也不要把包内副本可执行误记为启动验证通过。
+
 ### 4.5 两层卸载
 
 用户态卸载和系统载荷卸载必须分开执行。
@@ -276,3 +281,9 @@ bash scripts/build-pkg.sh x64
 8. 未配置用户仅安装 PKG 时，确认系统安装阶段不创建 `config.json`、用户 LaunchAgent 或其他用户状态。
 9. 按第 4.5 节验证用户态卸载保留工作区，再验证系统 app 与收据移除。
 10. 在浏览器下载场景确认未签名包的 Gatekeeper 行为，并确认分发流程没有移除隔离属性或关闭 Gatekeeper。
+
+### 7.3 本次 Intel 原生实测记录
+
+- macOS 15 Intel runner 上 PKG 构建和系统安装成功，安装后的随包 Node 可用。
+- 安装后的 `runtime/bin/copilot --version` 启动失败，报 `dyld: failed to set up thread local variables ... unsupported thread-local, larger than 4GB`，退出码 `134`。
+- 因此包内 Copilot 尚未通过启动、协议、登录或真实集成验证，不得记录为内置验证通过。当前兜底是优先复用用户已安装且可用的系统 Copilot CLI，按第 4.4 节与 README 的官方 npm 流程安装、检查、登录并重新运行。

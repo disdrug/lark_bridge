@@ -12,15 +12,18 @@ import {
   MIN_NODE_VERSION,
   assertNodeVersion,
   assertNotRoot,
+  copilotUnavailableMessage,
   createLayout,
-  resolveCopilotExecutable,
+  resolveCopilotExecutables,
   resolveExecutable,
+  verifyExecutableRuns,
 } from "./lib/common.js";
 import { checkCopilotAuthPreflight } from "./lib/copilot-preflight.js";
 import {
   install,
   lstatOrNull,
   recoverInterruptedInstall,
+  selectUsableCopilot,
   toConfigErrorMessage,
   uninstall,
 } from "./lib/installer.js";
@@ -99,7 +102,7 @@ function printHelp() {
       "--terminal opens the interactive installer in Terminal and closes the window on success.",
       "Interactive install checks Copilot CLI login before asking for Feishu app secrets.",
       "A fresh install does not ask for open_id; the first valid private-chat user is bound automatically.",
-      "Offline packages use their bundled Node.js, Copilot CLI and dependencies without system Node.js or npm ci.",
+      "Offline packages use bundled Node.js and dependencies, prefer a usable system Copilot CLI, and retain the bundled CLI only as fallback.",
       "First install then asks whether to use a specified Copilot working directory [Y/n].",
       "Answer n to use the private Application Support workspace root.",
       "",
@@ -276,42 +279,97 @@ export async function prepareInteractiveConfig({
   askWorkspace = promptWorkspaceEnabled,
   resolveSuppliedExecutable = (candidate) =>
     resolveExecutable(candidate, pathImpl),
-  resolveAutoCopilot = () =>
-    resolveCopilotExecutable({ config: {}, env, pathImpl, layout }),
-  preflightCopilotAuth = (copilotPath) =>
-    checkCopilotAuthPreflight(copilotPath, { sourceEnv: env }),
+  resolveAutoCopilot = null,
+  resolveAutoCopilots = null,
+  verifyCli = verifyExecutableRuns,
+  preflightCopilotAuth = (copilotPath, options = {}) =>
+    checkCopilotAuthPreflight(copilotPath, {
+      sourceEnv: options.sourceEnv ?? env,
+    }),
   onPreflightSuccess = () => {},
+  nodePath = process.execPath,
   bundledCopilotPath = null,
   configuredCopilotPath = null,
 } = {}) {
-  let copilotPath;
+  const systemCandidates = async () => {
+    let paths = [];
+    if (typeof resolveAutoCopilots === "function") {
+      paths = [...(await resolveAutoCopilots())];
+    } else if (typeof resolveAutoCopilot === "function") {
+      try {
+        paths = [resolveAutoCopilot()];
+      } catch (error) {
+        if (error instanceof InstallerError && error.code === "COPILOT_NOT_FOUND") {
+          paths = [];
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      paths = resolveCopilotExecutables({ env, pathImpl, layout });
+    }
+    return paths.map((candidatePath) => ({
+      sourcePath: candidatePath,
+      runtimePath: candidatePath,
+      configuredPath: candidatePath,
+      explicit: false,
+      fromBundle: false,
+    }));
+  };
+  let candidates = [];
   if (bundledCopilotPath) {
-    copilotPath = bundledCopilotPath;
+    candidates = await systemCandidates();
+    const bundledConfiguredPath = configuredCopilotPath ?? bundledCopilotPath;
+    candidates.push({
+      sourcePath: bundledCopilotPath,
+      runtimePath: bundledConfiguredPath,
+      configuredPath: bundledConfiguredPath,
+      explicit: false,
+      fromBundle: true,
+    });
   } else {
     const copilotAnswer = await promptCopilotCliPath(ask);
-    try {
-      copilotPath = copilotAnswer
-        ? resolveSuppliedExecutable(expandHome(copilotAnswer, layout.homeDir))
-        : resolveAutoCopilot();
-    } catch (error) {
-      if (
-        error instanceof InstallerError &&
-        (error.code === "COPILOT_NOT_FOUND" ||
-          error.code === "EXECUTABLE_NOT_RUNNABLE" ||
-          error.code === "EXECUTABLE_NOT_FILE")
-      ) {
+    if (copilotAnswer) {
+      let resolvedPath;
+      try {
+        resolvedPath = resolveSuppliedExecutable(
+          expandHome(copilotAnswer, layout.homeDir),
+        );
+      } catch {
         throw new InstallerError(
           "COPILOT_NOT_FOUND",
-          "GitHub Copilot CLI executable was not found; install it with `npm install -g @github/copilot` or enter its absolute path, then rerun ./scripts/install-mac.sh",
+          copilotUnavailableMessage(
+            "configured GitHub Copilot CLI was not found or is not executable",
+          ),
         );
       }
-      throw error;
+      candidates = [
+        {
+          sourcePath: resolvedPath,
+          runtimePath: resolvedPath,
+          configuredPath: resolvedPath,
+          explicit: true,
+          fromBundle: false,
+        },
+      ];
+    } else {
+      candidates = await systemCandidates();
     }
   }
-  const auth = await preflightCopilotAuth(copilotPath);
-  await onPreflightSuccess({ copilotPath, auth });
+  const selected = await selectUsableCopilot(candidates, {
+    env,
+    layout,
+    pathImpl,
+    nodePath,
+    verifyCli,
+    preflightCopilotAuth,
+  });
+  await onPreflightSuccess({
+    copilotPath: selected.configuredPath,
+    auth: selected.auth,
+  });
   return collectInteractiveConfig(layout, {
-    copilotPath: configuredCopilotPath ?? copilotPath,
+    copilotPath: selected.configuredPath,
     ask,
     askSecret,
     askWorkspace,
@@ -392,6 +450,7 @@ async function runMain(args) {
       : null;
     const raw = await prepareInteractiveConfig({
       layout,
+      nodePath: offline?.nodePath ?? process.execPath,
       bundledCopilotPath: offline?.copilotPath,
       configuredCopilotPath,
       onPreflightSuccess: ({ auth }) => {
