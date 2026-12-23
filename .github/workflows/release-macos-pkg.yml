@@ -210,10 +210,40 @@ jobs:
             npm_config_userconfig="$HOME_DIR/.npmrc" \
             "$NODE_BIN" scripts/build-offline.js --arch "$ARCH" --output artifacts/offline --cache "$OFFLINE_CACHE"
           ZIP_NAME="lark-bridge-mac-${VERSION}-macos-${ARCH}.zip"
-          if [[ ! -f "artifacts/offline/$ZIP_NAME" ]]; then
-            echo "::error::Expected offline ZIP was not generated: $ZIP_NAME"
+          ZIP_PATH="artifacts/offline/$ZIP_NAME"
+          if [[ ! -f "$ZIP_PATH" ]]; then
+            echo "::error::Expected offline ZIP was not generated: $ZIP_PATH"
             exit 1
           fi
+          ZIP_ENTRIES="$(/usr/bin/unzip -Z1 "$ZIP_PATH")"
+          FORBIDDEN_COPILOT_ENTRY='(^|/)(runtime/bin/copilot[^/]*|copilot(\.exe)?|copilot-runtime(\.exe)?|node_modules/@github/copilot[^/]*|node_modules/@microsoft/copilot-sdk-[^/]+|node_modules/copilot|node_modules/copilot-(darwin|linux|linuxmusl|win32)[^/]*|licenses/copilot|licenses/npm/microsoft__copilot-sdk-(darwin|linux|linuxmusl|win32)[^/]*|licenses/npm/github__copilot(@|-)[^/]*)(/|$)'
+          if printf '%s\n' "$ZIP_ENTRIES" | grep -Eq "$FORBIDDEN_COPILOT_ENTRY"; then
+            echo "::error::Offline ZIP contains a forbidden bundled Copilot CLI binary, CLI package, Copilot SDK platform package, or Copilot CLI license."
+            exit 1
+          fi
+          if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Eq '(^|/)node_modules/@microsoft/copilot-sdk/package\.json$'; then
+            echo "::error::Offline ZIP is missing the required @microsoft/copilot-sdk package."
+            exit 1
+          fi
+          MANIFEST_ENTRIES="$(printf '%s\n' "$ZIP_ENTRIES" | awk '/\/offline-manifest\.json$/ {print}')"
+          MANIFEST_COUNT="$(printf '%s\n' "$MANIFEST_ENTRIES" | sed '/^$/d' | wc -l | tr -d ' ')"
+          if [[ "$MANIFEST_COUNT" -ne 1 ]]; then
+            echo "::error::Offline ZIP must contain exactly one offline-manifest.json, found $MANIFEST_COUNT."
+            exit 1
+          fi
+          /usr/bin/unzip -p "$ZIP_PATH" "$MANIFEST_ENTRIES" > "$SANDBOX/offline-manifest.json"
+          "$NODE_BIN" -e '
+          const fs = require("node:fs");
+          const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const dependencies = manifest.dependencies ?? {};
+          if (
+            Object.prototype.hasOwnProperty.call(manifest, "copilot") ||
+            Object.prototype.hasOwnProperty.call(dependencies, "platformPackage")
+          ) {
+            console.error("offline-manifest.json still describes a bundled Copilot CLI or Copilot SDK platform package");
+            process.exit(1);
+          }
+          ' "$SANDBOX/offline-manifest.json"
 
       - name: Build native PKG after the offline ZIP
         shell: bash
@@ -299,23 +329,33 @@ jobs:
             exit 1
           fi
           NODE_IN_PKG="$PAYLOAD_ROOT/runtime/bin/node"
-          COPILOT_IN_PKG="$PAYLOAD_ROOT/runtime/bin/copilot"
-          for required in offline-manifest.json SHA256SUMS runtime/bin/node runtime/bin/copilot; do
+          for required in offline-manifest.json SHA256SUMS runtime/bin/node node_modules/@microsoft/copilot-sdk/package.json; do
             if [[ ! -f "$PAYLOAD_ROOT/$required" ]]; then
               echo "::error::PKG payload root is missing $required: $PAYLOAD_ROOT"
               exit 1
             fi
           done
-          if [[ ! -x "$NODE_IN_PKG" || ! -x "$COPILOT_IN_PKG" ]]; then
-            echo "::error::PKG payload node and Copilot CLI must be executable."
+          if [[ ! -x "$NODE_IN_PKG" ]]; then
+            echo "::error::PKG payload node must be executable."
             exit 1
           fi
           NODE_ARCHS="$(/usr/bin/lipo -archs "$NODE_IN_PKG" | tr -d '\n')"
-          COPILOT_ARCHS="$(/usr/bin/lipo -archs "$COPILOT_IN_PKG" | tr -d '\n')"
-          if [[ "$NODE_ARCHS" != "$EXPECTED_FILE_ARCH" || "$COPILOT_ARCHS" != "$EXPECTED_FILE_ARCH" ]]; then
-            echo "::error::PKG binary architecture mismatch. Expected $EXPECTED_FILE_ARCH, got node=$NODE_ARCHS copilot=$COPILOT_ARCHS."
+          if [[ "$NODE_ARCHS" != "$EXPECTED_FILE_ARCH" ]]; then
+            echo "::error::PKG node architecture mismatch. Expected $EXPECTED_FILE_ARCH, got node=$NODE_ARCHS."
             exit 1
           fi
+          node -e '
+          const fs = require("node:fs");
+          const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const dependencies = manifest.dependencies ?? {};
+          if (
+            Object.prototype.hasOwnProperty.call(manifest, "copilot") ||
+            Object.prototype.hasOwnProperty.call(dependencies, "platformPackage")
+          ) {
+            console.error("PKG offline-manifest.json still describes a bundled Copilot CLI or Copilot SDK platform package");
+            process.exit(1);
+          }
+          ' "$PAYLOAD_ROOT/offline-manifest.json"
           (
             cd "$PAYLOAD_ROOT"
             shasum -a 256 -c SHA256SUMS
@@ -342,6 +382,25 @@ jobs:
               exit 1
             fi
           done
+          BUNDLED_COPILOT_MATCHES="$(find "$PAYLOAD_ROOT" \( \
+            -path '*/runtime/bin/copilot*' -o \
+            -name 'copilot' -o \
+            -name 'copilot.exe' -o \
+            -name 'copilot-runtime' -o \
+            -name 'copilot-runtime.exe' -o \
+            -path '*/node_modules/@github/copilot*' -o \
+            -path '*/node_modules/@microsoft/copilot-sdk-*' -o \
+            -path '*/node_modules/copilot' -o \
+            -path '*/node_modules/copilot-*' -o \
+            -path '*/licenses/copilot*' -o \
+            -path '*/licenses/npm/microsoft__copilot-sdk-*' -o \
+            -path '*/licenses/npm/github__copilot*' \
+          \) -print)"
+          if [[ -n "$BUNDLED_COPILOT_MATCHES" ]]; then
+            echo "::error::PKG payload contains a forbidden bundled Copilot CLI binary, CLI package, Copilot SDK platform package, or Copilot CLI license."
+            printf '%s\n' "$BUNDLED_COPILOT_MATCHES"
+            exit 1
+          fi
 
       - name: Install PKG on the ephemeral runner and smoke test bundled binaries
         shell: bash
@@ -377,25 +436,23 @@ jobs:
 
           INSTALLED_APP_ROOT="$APP_PATH/Contents/Resources/LarkBridge"
           INSTALLED_NODE="$INSTALLED_APP_ROOT/runtime/bin/node"
-          INSTALLED_COPILOT="$INSTALLED_APP_ROOT/runtime/bin/copilot"
           if [[ ! -d "$INSTALLED_APP_ROOT" ]]; then
             echo "::error::Installed app payload root must be /Applications/LarkBridge.app/Contents/Resources/LarkBridge."
             exit 1
           fi
-          for required in offline-manifest.json SHA256SUMS runtime/bin/node runtime/bin/copilot; do
+          for required in offline-manifest.json SHA256SUMS runtime/bin/node node_modules/@microsoft/copilot-sdk/package.json; do
             if [[ ! -f "$INSTALLED_APP_ROOT/$required" ]]; then
               echo "::error::Installed app payload is missing $required: $INSTALLED_APP_ROOT"
               exit 1
             fi
           done
-          if [[ ! -x "$INSTALLED_NODE" || ! -x "$INSTALLED_COPILOT" ]]; then
-            echo "::error::Installed app node and Copilot CLI must be executable."
+          if [[ ! -x "$INSTALLED_NODE" ]]; then
+            echo "::error::Installed app node must be executable."
             exit 1
           fi
           NODE_ARCHS="$(/usr/bin/lipo -archs "$INSTALLED_NODE" | tr -d '\n')"
-          COPILOT_ARCHS="$(/usr/bin/lipo -archs "$INSTALLED_COPILOT" | tr -d '\n')"
-          if [[ "$NODE_ARCHS" != "$EXPECTED_FILE_ARCH" || "$COPILOT_ARCHS" != "$EXPECTED_FILE_ARCH" ]]; then
-            echo "::error::Installed app architecture mismatch. Expected $EXPECTED_FILE_ARCH, got node=$NODE_ARCHS copilot=$COPILOT_ARCHS."
+          if [[ "$NODE_ARCHS" != "$EXPECTED_FILE_ARCH" ]]; then
+            echo "::error::Installed app node architecture mismatch. Expected $EXPECTED_FILE_ARCH, got node=$NODE_ARCHS."
             exit 1
           fi
           SANDBOX="$RUNNER_TEMP/larkbridge-smoke-$ARCH"
@@ -411,38 +468,6 @@ jobs:
             CI=true \
             LC_ALL=C \
             "$INSTALLED_NODE" --version
-          COPILOT_PROBE_LOG="$SANDBOX/copilot-version.log"
-          if env -i \
-            HOME="$HOME_DIR" \
-            COPILOT_HOME="$HOME_DIR/.copilot" \
-            XDG_CONFIG_HOME="$HOME_DIR/.config" \
-            TMPDIR="$TMP_DIR" \
-            PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
-            CI=true \
-            LC_ALL=C \
-            "$INSTALLED_COPILOT" --version >"$COPILOT_PROBE_LOG" 2>&1; then
-            cat "$COPILOT_PROBE_LOG"
-          else
-            COPILOT_PROBE_STATUS=$?
-            cat "$COPILOT_PROBE_LOG"
-            echo "::warning title=Bundled Copilot CLI optional probe failed::Exit code ${COPILOT_PROBE_STATUS}. Install or update the system Copilot CLI as a normal user with npm install -g @github/copilot; see README for login and Intel fallback."
-            {
-              echo "### ⚠️ Built-in Copilot CLI optional probe failed (non-blocking)"
-              echo ""
-              echo "- Exit code: \`${COPILOT_PROBE_STATUS}\`"
-              echo "- Installation, architecture, checksum, Node, package-content, and app payload checks remain hard failures."
-              echo "- Command-line fallback as a normal user (do not use sudo):"
-              echo ""
-              echo "\`\`\`bash"
-              echo "npm install -g @github/copilot"
-              echo "copilot --version"
-              echo "copilot login"
-              echo "\`\`\`"
-              echo ""
-              echo "Reopen \`/Applications/LarkBridge.app\` or rerun \`./scripts/install-mac.sh\` after installing. If the npm default still fails on Intel macOS 15, follow the README version fallback notes."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
           if [[ ! -x "$APP_PATH/Contents/MacOS/LarkBridge" ]]; then
             echo "::error::Installed app launcher is missing or not executable."
             exit 1
@@ -503,7 +528,7 @@ jobs:
               appId: "cli_synthetic_smoke",
               appSecret: "synthetic_secret_smoke_value",
               workspaceEnabled: false,
-              copilotPath: path.join(appRoot, "runtime/bin/copilot"),
+              copilotPath: path.join(smokeHome, "external-bin", "copilot"),
             },
             {
               homeDir: smokeHome,
@@ -512,6 +537,7 @@ jobs:
             },
           );
           assert.equal(syntheticConfig.workspaceEnabled, false);
+          assert.ok(!syntheticConfig.copilotPath.startsWith(appRoot));
           assert.equal(
             syntheticConfig.workingDirectory,
             directories.managedWorkingDirectory,
@@ -751,6 +777,16 @@ jobs:
           shasum -a 256 -c ${X64_PKG}.sha256
           \`\`\`
 
+          ## 外部 Copilot CLI
+
+          本安装包不内置 Copilot CLI，也不携带 \`@microsoft/copilot-sdk\` 的 macOS 平台运行时包。LarkBridge 保留 \`@microsoft/copilot-sdk\` 本体，用于连接员工自行安装的外部 CLI。请由员工本人以普通用户身份执行以下命令，不要使用 \`sudo\`：
+
+          \`\`\`bash
+          npm install -g @github/copilot
+          copilot --version
+          copilot login
+          \`\`\`
+
           ## 安装与首次启动
 
           本 PKG 为纯应用安装包，不含系统安装脚本，不会在系统安装阶段升级用户域。
@@ -764,7 +800,7 @@ jobs:
 
           ## 验证范围
 
-          Mac 自动化在独立的 GitHub 托管 runner 上运行，使用临时 HOME，不读取个人配置，不启动 GUI，不连接真实飞书、Copilot 或付费服务。验证包括源码自动化测试、下载脚本离线 mock、\`scripts/build-offline.js\` 离线包构建、Apple \`pkgutil\` 展开与纯应用载荷检查、临时系统安装到 \`/Applications/LarkBridge.app\`、内置 \`node --version\` 与 Copilot CLI \`--version\` 烟测，以及已安装应用入口和核心模块的离线烟测。干净系统安装不会创建个人配置、LaunchAgent、启动飞书或启动 GUI。
+          Mac 自动化在独立的 GitHub 托管 runner 上运行，使用临时 HOME，不读取个人配置，不启动 GUI，不连接真实飞书、Copilot 或付费服务。验证包括源码自动化测试、下载脚本离线 mock、\`scripts/build-offline.js\` 离线包构建、Apple \`pkgutil\` 展开与纯应用载荷检查、临时系统安装到 \`/Applications/LarkBridge.app\`、内置 \`node --version\` 硬校验、拒绝离线包和 PKG 中出现内置 Copilot CLI、\`@github/copilot\` 或 \`@microsoft/copilot-sdk\` 平台运行时包并确认保留 SDK 本体，以及已安装应用入口和核心模块的离线烟测。干净系统安装不会创建个人配置、LaunchAgent、启动飞书或启动 GUI。
           EOF
 
       - name: Create draft, upload all assets, verify then publish prerelease

@@ -196,7 +196,6 @@ for required in \
   prompt.md \
   offline-manifest.json \
   runtime/bin/node \
-  runtime/bin/copilot \
   scripts/install-mac.sh \
   scripts/install.js \
   scripts/lib/select-node.sh \
@@ -206,25 +205,36 @@ for required in \
 done
 for executable in \
   runtime/bin/node \
-  runtime/bin/copilot \
   scripts/install-mac.sh; do
   [ -x "$APP_SOURCE/$executable" ] || die "offline payload executable bit is missing: $executable"
 done
+
+[ ! -e "$APP_SOURCE/runtime/bin/copilot" ] || die "offline payload must not contain bundled Copilot CLI"
+[ ! -e "$APP_SOURCE/licenses/copilot" ] || die "offline payload must not contain bundled Copilot CLI licenses"
+[ -d "$APP_SOURCE/node_modules" ] || die "offline payload is missing node_modules"
+BUNDLED_COPILOT_PACKAGE=$(find "$APP_SOURCE/node_modules" \( \
+  -path '*/node_modules/@microsoft/copilot-sdk-*' -o \
+  -path '*/node_modules/@github/copilot' -o \
+  -path '*/node_modules/@github/copilot-*' -o \
+  -path '*/node_modules/copilot' -o \
+  -path '*/node_modules/copilot-*' \) -print | sed -n '1p')
+[ -z "$BUNDLED_COPILOT_PACKAGE" ] || die "offline payload contains a bundled Copilot CLI dependency"
 grep -q 'select-node.sh' "$APP_SOURCE/scripts/install-mac.sh" || die "install-mac.sh does not use select-node.sh"
 grep -q 'resolve_larkbridge_node' "$APP_SOURCE/scripts/lib/select-node.sh" || die "select-node.sh is missing its node resolver"
 
 MANIFEST="$APP_SOURCE/offline-manifest.json"
 MANIFEST_VERSION=$(plutil -extract version raw -o - "$MANIFEST") || die "unable to read manifest version"
 MANIFEST_ARCH=$(plutil -extract arch raw -o - "$MANIFEST") || die "unable to read manifest architecture"
+if plutil -extract copilot raw -o - "$MANIFEST" >/dev/null 2>&1; then
+  die "offline payload manifest must not declare a bundled Copilot CLI"
+fi
 PAYLOAD_VERSION=$(plutil -extract version raw -o - "$APP_SOURCE/package.json") || die "unable to read payload version"
 [ "$MANIFEST_VERSION" = "$VERSION" ] || die "offline payload version does not match package.json"
 [ "$PAYLOAD_VERSION" = "$VERSION" ] || die "packaged package.json version does not match repository package.json"
 [ "$MANIFEST_ARCH" = "$TARGET_ARCH" ] || die "offline payload architecture does not match requested architecture"
 
 NODE_ARCHS=$(lipo -archs "$APP_SOURCE/runtime/bin/node" 2>/dev/null) || die "unable to inspect bundled Node.js architecture"
-COPILOT_ARCHS=$(lipo -archs "$APP_SOURCE/runtime/bin/copilot" 2>/dev/null) || die "unable to inspect bundled Copilot CLI architecture"
 [ "$NODE_ARCHS" = "$MACHO_ARCH" ] || die "bundled Node.js does not match $MACHO_ARCH"
-[ "$COPILOT_ARCHS" = "$MACHO_ARCH" ] || die "bundled Copilot CLI does not match $MACHO_ARCH"
 
 PAYLOAD_ROOT="$WORK_DIR/payload"
 APP_BUNDLE="$PAYLOAD_ROOT/Applications/LarkBridge.app"
@@ -302,7 +312,6 @@ find "$APP_BUNDLE" -type f -exec sh -c '
 chmod 0755 \
   "$APP_BUNDLE/Contents/MacOS/LarkBridge" \
   "$APP_RESOURCES/LarkBridge/runtime/bin/node" \
-  "$APP_RESOURCES/LarkBridge/runtime/bin/copilot" \
   "$APP_RESOURCES/LarkBridge/scripts/install-mac.sh" \
   "$APP_RESOURCES/LarkBridge/scripts/status-mac.sh" \
   "$APP_RESOURCES/LarkBridge/scripts/uninstall-mac.sh" \
@@ -362,7 +371,6 @@ for expected_payload_path in \
   Applications/LarkBridge.app/Contents/MacOS/LarkBridge \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/offline-manifest.json \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/node \
-  Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/copilot \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/lib/select-node.sh \
   Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install.js; do
   grep -Eq "^(\./|/)?${expected_payload_path}$" "$WORK_DIR/payload-files.txt" \

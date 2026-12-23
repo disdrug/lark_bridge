@@ -30,6 +30,19 @@ function safeCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function isPathInside(pathImpl, parent, candidate) {
+  if (typeof candidate !== "string" || !pathImpl.isAbsolute(candidate)) {
+    return false;
+  }
+  const relative = pathImpl.relative(parent, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${pathImpl.sep}`) &&
+      !pathImpl.isAbsolute(relative))
+  );
+}
+
 function safeTimestamp(value) {
   return typeof value === "string" && ISO_PATTERN.test(value) ? value : null;
 }
@@ -339,17 +352,23 @@ export async function collectStatus(options) {
   let copilotPath = null;
   if (config) {
     try {
-      const preferredCopilotPath =
-        config.copilotPath ?? manifest?.copilotPath;
-      copilotPath =
-        preferredCopilotPath && pathImpl.isAbsolute(preferredCopilotPath)
-          ? resolveExecutable(preferredCopilotPath, pathImpl)
-          : resolveCopilotExecutable({
-              config,
-              env,
-              pathImpl,
-              layout,
-            });
+      const preferredCopilotPath = [
+        config.copilotPath,
+        manifest?.copilotPath,
+      ].find(
+        (candidate) =>
+          typeof candidate === "string" &&
+          pathImpl.isAbsolute(candidate) &&
+          !isPathInside(pathImpl, layout.appDir, candidate),
+      );
+      copilotPath = preferredCopilotPath
+        ? resolveExecutable(preferredCopilotPath, pathImpl)
+        : resolveCopilotExecutable({
+            config: { ...config, copilotPath: undefined },
+            env,
+            pathImpl,
+            layout,
+          });
       copilotOk = true;
     } catch {
       copilotOk = false;

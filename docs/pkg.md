@@ -51,7 +51,7 @@ artifacts/pkg/LarkBridge-0.1.2-macos-x64.pkg
 5. 校验 `SHA256SUMS` 的每一行，使用固定位置解析 64 位小写哈希、两个空格和完整相对路径。路径允许空格，拒绝绝对路径、反斜杠和 `..` 路径段。该校验不依赖 `NF == 2`，也不使用 BSD awk 兼容性不稳定的区间量词。
 6. 运行 `shasum -a 256 -c SHA256SUMS`，核对完整载荷。
 7. 核对 `offline-manifest.json`、载荷内 `package.json` 和仓库 `package.json` 的版本一致，manifest 架构与命令参数一致。
-8. 使用 `lipo -archs` 核对 `runtime/bin/node` 与 `runtime/bin/copilot` 的真实 Mach-O 架构，`arm64` 只接受 `arm64`，`x64` 只接受 `x86_64`。
+8. 使用 `lipo -archs` 核对 `runtime/bin/node` 的真实 Mach-O 架构，`arm64` 只接受 `arm64`，`x64` 只接受 `x86_64`。ZIP 与 PKG 不包含 `runtime/bin/copilot`。
 9. 确认官方 ZIP 中的 `scripts/lib/select-node.sh` 存在且导出 `resolve_larkbridge_node`，并确认 `scripts/install-mac.sh` 继续引用该文件。
 
 ## 3. .app 载荷布局与配置入口
@@ -79,7 +79,6 @@ PKG 的实际系统载荷根目录为：
         SHA256SUMS
         THIRD_PARTY_NOTICES.md
         runtime/bin/node
-        runtime/bin/copilot
         src/
         scripts/
           install-mac.sh
@@ -183,7 +182,7 @@ productbuild
 
 ### 4.4 用户态升级与首次配置
 
-PKG 只负责把新版 app 安装到 `/Applications/LarkBridge.app`。系统安装器不会切换用户配置或 Copilot CLI。未配置显式外部 `copilotPath` 时，安装器与用户态升级入口自动优先复用已安装的系统 `copilot`，失败后回退到其他系统候选或包内副本。显式外部 `copilotPath` 严格生效，失效时提示修正或清除，不会静默改用其他候选。选中路径会写入用户配置和 LaunchAgent，可执行性、协议与登录检查在停止旧服务前完成。
+PKG 只负责把新版 app 安装到 `/Applications/LarkBridge.app`。系统安装器不会切换用户配置或 Copilot CLI。ZIP 与 PKG 只包含 Node、SDK 和生产依赖，不包含 Copilot CLI。已有可用系统 `copilot` 直接复用；显式外部 `copilotPath` 严格生效，失效时提示修正或清除，不会静默改用其他路径。选中路径会写入用户配置和 LaunchAgent，可执行性、协议与登录检查在停止旧服务前完成；检查失败不得停止现有服务。
 
 安装确认后，已有配置用户由本机 Agent 或用户在普通用户会话中显式执行一次：
 
@@ -191,13 +190,13 @@ PKG 只负责把新版 app 安装到 `/Applications/LarkBridge.app`。系统安�
 bash "/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh" --upgrade
 ```
 
-该升级入口使用随包 Node 运行时，并按上述规则选择或严格使用显式指定的 Copilot CLI。它保留现有 `config.json`、用户记忆、状态、工作区、绑定身份和附件，停止旧服务、替换用户运行副本并启动新版 LaunchAgent。它不会由系统安装器自动调用，也不会由 root 读取用户配置。
+该升级入口使用随包 Node 运行时，并复用已安装的系统 Copilot CLI，或严格使用显式指定的外部路径。它保留现有 `config.json`、用户记忆、状态、工作区、绑定身份和附件，在确认新运行前提可用后停止旧服务、替换用户运行副本并启动新版 LaunchAgent。预检或安装失败时不得停止现有服务。它不会由系统安装器自动调用，也不会由 root 读取用户配置。
 
 对于没有配置的新用户，在 Finder 或启动台打开 `/Applications/LarkBridge.app`。app 入口以普通用户运行 `scripts/install.js --terminal`，打开终端并沿用现有 Copilot 登录检查、飞书凭据隐藏输入和工作区选择流程。
 
 对于已有配置的用户，直接打开 `/Applications/LarkBridge.app` 也无需修改代码或重新输入。现有入口仍运行 `scripts/install.js --terminal`，随后由现有流程执行包内 `scripts/install-mac.sh`。安装器检测到规范 `config.json` 后选择 `preserve` 模式，不会要求重新输入 Copilot 登录或飞书凭据，并会更新用户运行副本、保留配置并重启 LaunchAgent。该路径会打开终端窗口后自动关闭，属于现有交互行为。需要不经过终端窗口的显式升级时，使用上面的 `--upgrade` 命令。
 
-若本机 CLI 缺失、未登录，或包内 `runtime/bin/copilot` 启动失败，按 [README 的 Copilot CLI 复用与兜底](../README.md#copilot-cli-复用与兜底) 由员工本人执行官方 npm 安装、`copilot --version` 和 `copilot login`，再重新打开应用或重新运行上面的升级入口。不要以 `sudo` 安装，也不要把包内副本可执行误记为启动验证通过。
+若本机没有可用 Copilot CLI 且已有 npm，由员工本人按 [README 的 Copilot CLI 前提与安装](../README.md#copilot-cli-前提与安装) 运行唯一安装命令 `npm install -g @github/copilot`，再单独检查 `copilot --version` 并完成登录，最后重新打开应用或重新运行上面的升级入口。不要以 `sudo` 安装。ZIP 与 PKG 不再提供 Copilot CLI 副本，也不得把其他架构或旧候选的内置结果记为当前验证通过。
 
 ### 4.5 两层卸载
 
@@ -264,7 +263,7 @@ bash scripts/build-pkg.sh x64
 - `pkgutil --expand-full` 后没有 Scripts 目录或任何系统安装脚本。
 - 系统载荷只出现在 `/Applications/LarkBridge.app`，没有 `Users/`、LaunchAgent 或配置文件。
 - 载荷根为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`。
-- `runtime/bin/node` 和 `runtime/bin/copilot` 的 `lipo -archs` 分别匹配 `arm64` 或 `x86_64`。
+- `runtime/bin/node` 的 `lipo -archs` 匹配 `arm64` 或 `x86_64`，载荷中不存在 `runtime/bin/copilot`。
 - 在载荷根运行 `shasum -a 256 -c SHA256SUMS` 全部通过。
 
 ### 7.2 目标 Mac
@@ -282,8 +281,9 @@ bash scripts/build-pkg.sh x64
 9. 按第 4.5 节验证用户态卸载保留工作区，再验证系统 app 与收据移除。
 10. 在浏览器下载场景确认未签名包的 Gatekeeper 行为，并确认分发流程没有移除隔离属性或关闭 Gatekeeper。
 
-### 7.3 本次 Intel 原生实测记录
+### 7.3 GitHub 托管 Intel 实测、个人 Mac 首次测试与当前决策
 
-- macOS 15 Intel runner 上 PKG 构建和系统安装成功，安装后的随包 Node 可用。
-- 安装后的 `runtime/bin/copilot --version` 启动失败，报 `dyld: failed to set up thread local variables ... unsupported thread-local, larger than 4GB`，退出码 `134`。
-- 因此包内 Copilot 尚未通过启动、协议、登录或真实集成验证，不得记录为内置验证通过。当前兜底是优先复用用户已安装且可用的系统 Copilot CLI，按第 4.4 节与 README 的官方 npm 流程安装、检查、登录并重新运行。
+- GitHub 托管 Intel macOS 15 第 2 次构建的旧候选已完成 PKG 构建和系统安装，随包 Node 可用，但包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。该失败属于 GitHub 托管 Intel 构建。
+- 个人 Mac 是 arm64，系统 Copilot 可用。个人 Mac 首次测试为 `351/367`，其中 14 项来自临时目录路径别名，2 项来自真实 Copilot 干扰；两类问题已在 `92e738d` 修复，当前复测中。
+- 内置 Copilot 失败与个人 Mac 测试分开记录。当前 ZIP 与 PKG 完全移除 Copilot CLI，只携带 Node、SDK 和生产依赖。已有可用系统 CLI 直接复用；缺少时由用户在已有 npm 的环境执行 `npm install -g @github/copilot`，登录另按提示完成。
+- 新打包方案尚未完成个人 Mac 复测。不承诺所有 Intel 版本兼容；在复测和预览构建通过前不得发布或记录为验证通过。

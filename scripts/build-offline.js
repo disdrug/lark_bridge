@@ -21,13 +21,6 @@ const CHECKSUM_NAME = "SHA256SUMS";
 const NOTICE_NAME = "THIRD_PARTY_NOTICES.md";
 
 export const NODE_VERSION = "26.15.1";
-export const COPILOT_VERSION = "1.0.129";
-export const COPILOT_LICENSE = Object.freeze({
-  version: COPILOT_VERSION,
-  path: "licenses/copilot/LICENSE.md",
-  url: `https://raw.githubusercontent.com/github/copilot-cli/v${COPILOT_VERSION}/LICENSE.md`,
-  sha256: "c694e2d9b3f3bb40704ca9bdc823dc90269999ab4c013dfd8a52c407046074b4",
-});
 
 export const RELEASE_TARGETS = Object.freeze({
   arm64: Object.freeze({
@@ -38,13 +31,6 @@ export const RELEASE_TARGETS = Object.freeze({
       url: `https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-arm64.tar.gz`,
       archiveSha256: "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515",
     }),
-    copilot: Object.freeze({
-      version: COPILOT_VERSION,
-      tag: `v${COPILOT_VERSION}`,
-      archiveName: `copilot-darwin-arm64.tar.gz`,
-      url: `https://github.com/github/copilot-cli/releases/download/v${COPILOT_VERSION}/copilot-darwin-arm64.tar.gz`,
-      archiveSha256: "27bfe735803d9b3aabfe1d56a56467e25b651314219c57f7c4657742d6cf1397",
-    }),
   }),
   x64: Object.freeze({
     node: Object.freeze({
@@ -53,13 +39,6 @@ export const RELEASE_TARGETS = Object.freeze({
       archiveName: `node-v${NODE_VERSION}-darwin-x64.tar.gz`,
       url: `https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-x64.tar.gz`,
       archiveSha256: "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32",
-    }),
-    copilot: Object.freeze({
-      version: COPILOT_VERSION,
-      tag: `v${COPILOT_VERSION}`,
-      archiveName: `copilot-darwin-x64.tar.gz`,
-      url: `https://github.com/github/copilot-cli/releases/download/v${COPILOT_VERSION}/copilot-darwin-x64.tar.gz`,
-      archiveSha256: "43244295147a8cd36826374d5869d2b81bbf54feab27632fc54ac0dc0c6dc4db",
     }),
   }),
 });
@@ -347,6 +326,42 @@ function normalizeArchs(value) {
   return archs;
 }
 
+function matchesBundledCopilotPackage(parts, start) {
+  const first = parts[start];
+  if (!first) return false;
+  if (first === "@microsoft") {
+    return typeof parts[start + 1] === "string" && parts[start + 1].startsWith("copilot-sdk-");
+  }
+  if (first === "@github") {
+    const child = parts[start + 1];
+    return child === "copilot" || (typeof child === "string" && child.startsWith("copilot-"));
+  }
+  return first === "copilot" || /^copilot-(?:darwin|linux|linuxmusl|win32)/.test(first);
+}
+
+export function isForbiddenCopilotDependencyPath(relativePath) {
+  const parts = String(relativePath).split("/").filter(Boolean);
+  if (matchesBundledCopilotPackage(parts, 0)) return true;
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    if (parts[index] === "node_modules" && matchesBundledCopilotPackage(parts, index + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isForbiddenCopilotArchiveEntry(entryName) {
+  if (!entryName.startsWith(`${ARCHIVE_ROOT}/`)) return false;
+  const relative = entryName.slice(ARCHIVE_ROOT.length + 1);
+  if (relative === "runtime/bin/copilot" || relative === "runtime/bin/copilot.exe") return true;
+  if (relative === "licenses/copilot" || relative.startsWith("licenses/copilot/")) return true;
+  if (/^licenses\/npm\/microsoft__copilot-sdk-(?:darwin|linux|linuxmusl|win32)/.test(relative)) return true;
+  if (/^licenses\/npm\/github__copilot(?:@|-)/.test(relative)) return true;
+  if (isForbiddenCopilotDependencyPath(relative)) return true;
+  const base = path.posix.basename(relative).toLowerCase();
+  return base === "copilot" || base === "copilot.exe" || base === "copilot-runtime" || base === "copilot-runtime.exe";
+}
+
 async function downloadVerified(url, destination, expectedSha256, label, log) {
   if (await pathExists(destination)) {
     const actual = await sha256File(destination);
@@ -425,13 +440,6 @@ function selectNodeArchiveMembers(entries) {
   return { binary, license };
 }
 
-function selectCopilotArchiveMember(entries) {
-  const matches = entries.filter((entry) => !entry.endsWith("/") && path.posix.basename(entry) === "copilot");
-  if (matches.length !== 1) {
-    throw new Error(`Copilot archive must contain exactly one copilot file, found ${matches.length}`);
-  }
-  return matches[0];
-}
 async function prepareOfficialInputs({ arch, spec, cacheDir, workDir, log }) {
   const inputsRoot = path.join(workDir, "inputs");
   const archiveDir = path.join(cacheDir, "downloads");
@@ -443,35 +451,14 @@ async function prepareOfficialInputs({ arch, spec, cacheDir, workDir, log }) {
     `${arch} Node`,
     log,
   );
-  const copilotArchive = await downloadVerified(
-    spec.copilot.url,
-    path.join(archiveDir, spec.copilot.archiveName),
-    spec.copilot.archiveSha256,
-    `${arch} Copilot CLI`,
-    log,
-  );
-  const copilotLicense = await downloadVerified(
-    COPILOT_LICENSE.url,
-    path.join(archiveDir, `copilot-${COPILOT_VERSION}-LICENSE.md`),
-    COPILOT_LICENSE.sha256,
-    `${arch} Copilot license`,
-    log,
-  );
   const nodeRoot = path.join(inputsRoot, "node");
-  const copilotRoot = path.join(inputsRoot, "copilot");
   await fsp.mkdir(nodeRoot, { recursive: true });
-  await fsp.mkdir(copilotRoot, { recursive: true });
   const nodeMembers = selectNodeArchiveMembers(listTarGz(nodeArchive));
-  const copilotMember = selectCopilotArchiveMember(listTarGz(copilotArchive));
   extractTarMembers(nodeArchive, nodeRoot, [nodeMembers.binary, nodeMembers.license]);
-  extractTarMembers(copilotArchive, copilotRoot, [copilotMember]);
   return {
     nodeBinaryPath: path.join(nodeRoot, ...nodeMembers.binary.split("/")),
     nodeLicensePath: path.join(nodeRoot, ...nodeMembers.license.split("/")),
-    copilotBinaryPath: path.join(copilotRoot, ...copilotMember.split("/")),
-    copilotLicensePath: copilotLicense,
     nodeVersion: spec.node.version,
-    copilotVersion: spec.copilot.version,
   };
 }
 
@@ -496,10 +483,8 @@ async function resolveNpmInvocation() {
   throw new Error("unable to locate npm-cli.js relative to the active Node.js installation");
 }
 
-async function stageDependenciesWithNpm({ stageRoot, arch, cacheDir, log }) {
-  const npmCache = path.join(cacheDir, "npm-cache");
-  await fsp.mkdir(npmCache, { recursive: true });
-  const args = [
+export function offlineNpmCiArgs(arch, npmCache) {
+  return [
     "ci",
     "--omit=dev",
     "--ignore-scripts",
@@ -510,6 +495,59 @@ async function stageDependenciesWithNpm({ stageRoot, arch, cacheDir, log }) {
     "--cache",
     npmCache,
   ];
+}
+
+async function isRealDirectory(target) {
+  try {
+    const stats = await fsp.lstat(target);
+    return !stats.isSymbolicLink() && stats.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export async function pruneBundledCopilotRuntimePackages(nodeModulesRoot) {
+  const removed = [];
+  async function visit(nodeModulesDirectory) {
+    const entries = await fsp.readdir(nodeModulesDirectory, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name, "en"));
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith("@")) {
+        const scopeDirectory = path.join(nodeModulesDirectory, entry.name);
+        const scopedEntries = await fsp.readdir(scopeDirectory, { withFileTypes: true });
+        scopedEntries.sort((left, right) => left.name.localeCompare(right.name, "en"));
+        for (const child of scopedEntries) {
+          if (!child.isDirectory()) continue;
+          const packagePath = path.join(scopeDirectory, child.name);
+          if (entry.name === "@microsoft" && child.name.startsWith("copilot-sdk-")) {
+            await fsp.rm(packagePath, { recursive: true, force: true });
+            removed.push(
+              path
+                .relative(path.dirname(nodeModulesRoot), packagePath)
+                .split(path.sep)
+                .join("/"),
+            );
+            continue;
+          }
+          const nestedNodeModules = path.join(packagePath, "node_modules");
+          if (await isRealDirectory(nestedNodeModules)) await visit(nestedNodeModules);
+        }
+        continue;
+      }
+      const packagePath = path.join(nodeModulesDirectory, entry.name);
+      const nestedNodeModules = path.join(packagePath, "node_modules");
+      if (await isRealDirectory(nestedNodeModules)) await visit(nestedNodeModules);
+    }
+  }
+  await visit(nodeModulesRoot);
+  return removed.sort((left, right) => left.localeCompare(right, "en"));
+}
+
+async function stageDependenciesWithNpm({ stageRoot, arch, cacheDir, log }) {
+  const npmCache = path.join(cacheDir, "npm-cache");
+  await fsp.mkdir(npmCache, { recursive: true });
+  const args = offlineNpmCiArgs(arch, npmCache);
   const npm = await resolveNpmInvocation();
   log(`${arch}: running npm ci for darwin-${arch}`);
   const result = spawnSync(npm.command, [...npm.prefix, ...args], {
@@ -522,65 +560,47 @@ async function stageDependenciesWithNpm({ stageRoot, arch, cacheDir, log }) {
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`npm ci failed (${result.status}): ${result.stderr || result.stdout}`);
-}
-async function pruneForeignArchitectureDirectories(nodeModulesRoot, arch) {
-  const foreignDirectory = arch === "arm64" ? "darwin-x64" : "darwin-arm64";
-  const removed = [];
-  async function visit(current, relative) {
-    const entries = await fsp.readdir(current, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const nextRelative = relative ? `${relative}/${entry.name}` : entry.name;
-      const absolute = path.join(current, entry.name);
-      const parentName = path.basename(current);
-      if (entry.name === foreignDirectory && (parentName === "bin" || parentName === "prebuilds")) {
-        await fsp.rm(absolute, { recursive: true, force: true });
-        removed.push(`node_modules/${nextRelative}`);
-        continue;
-      }
-      await visit(absolute, nextRelative);
-    }
+  const pruned = await pruneBundledCopilotRuntimePackages(path.join(stageRoot, "node_modules"));
+  if (pruned.length > 0) {
+    log(`${arch}: removed bundled Copilot runtime packages: ${pruned.join(", ")}`);
   }
-  await visit(nodeModulesRoot, "");
-  return removed.sort();
 }
-
-async function cleanDependencyTree(nodeModulesRoot, arch) {
+async function cleanDependencyTree(nodeModulesRoot) {
   await fsp.rm(path.join(nodeModulesRoot, ".bin"), { recursive: true, force: true });
   await fsp.rm(path.join(nodeModulesRoot, ".package-lock.json"), { force: true });
   await fsp.rm(path.join(nodeModulesRoot, ".cache"), { recursive: true, force: true });
-  return pruneForeignArchitectureDirectories(nodeModulesRoot, arch);
 }
+
 async function scanDependencyTree(nodeModulesRoot, arch) {
-  const required = [
-    "@larksuiteoapi/node-sdk",
-    "@microsoft/copilot-sdk",
-    `@microsoft/copilot-sdk-darwin-${arch}`,
-  ];
+  const required = ["@larksuiteoapi/node-sdk", "@microsoft/copilot-sdk"];
   for (const packageName of required) {
     await assertRegularFile(
       path.join(nodeModulesRoot, ...packageName.split("/"), "package.json"),
       `required dependency ${packageName}`,
     );
   }
-  const microsoftRoot = path.join(nodeModulesRoot, "@microsoft");
-  const microsoftEntries = await fsp.readdir(microsoftRoot, { withFileTypes: true });
-  const platformNames = microsoftEntries
-    .filter((entry) => entry.isDirectory() && /^copilot-sdk-(?:darwin|win32|linux)/.test(entry.name))
-    .map((entry) => entry.name);
-  if (platformNames.length !== 1 || platformNames[0] !== `copilot-sdk-darwin-${arch}`) {
-    throw new Error(`dependency tree contains wrong SDK runtime platforms: ${platformNames.join(", ") || "none"}`);
-  }
   const files = await walkFiles(nodeModulesRoot);
-  const targetPlatformSegment = `/copilot-sdk-darwin-${arch}/`;
-  const knownPlatformBinary = /(?:copilot-(?:runtime|launcher)|(?:^|\/)(?:rg|tgrep|myna)$)/;
+  const forbiddenCopilotPath = files.find(isForbiddenCopilotDependencyPath);
+  if (forbiddenCopilotPath) {
+    throw new Error(`dependency tree contains bundled Copilot CLI payload: node_modules/${forbiddenCopilotPath}`);
+  }
+  const hasKoffiPackage = files.some(
+    (relative) => relative === "koffi/package.json" || relative.endsWith("/koffi/package.json"),
+  );
+  const koffiPlatformSegment = `@koromix/koffi-darwin-${arch}/`;
+  const hasTargetKoffiNative = files.some(
+    (relative) =>
+      relative.includes(koffiPlatformSegment) &&
+      path.posix.basename(relative) === "koffi.node",
+  );
+  if (!hasKoffiPackage || !hasTargetKoffiNative) {
+    throw new Error(
+      `dependency tree is missing the Koffi runtime for darwin-${arch}; optional dependencies must not be omitted globally`,
+    );
+  }
   const candidateNativeFiles = files.filter((relative) => {
     const lower = relative.toLowerCase();
-    return (
-      lower.endsWith(".node") ||
-      lower.endsWith(".dylib") ||
-      (relative.includes(targetPlatformSegment) && knownPlatformBinary.test(relative))
-    );
+    return lower.endsWith(".node") || lower.endsWith(".dylib");
   });
   const machOByPath = new Map();
   for (const relative of candidateNativeFiles) {
@@ -593,32 +613,8 @@ async function scanDependencyTree(nodeModulesRoot, arch) {
     }
     if (info.fileType === 2) machOByPath.set(`node_modules/${relative}`, info);
   }
-
-  // Also validate every Mach-O found anywhere inside the target SDK platform package,
-  // including auth libraries whose names do not end in .node or .dylib.
-  const platformPackageFiles = files.filter((relative) => relative.includes(targetPlatformSegment));
-  for (const relative of platformPackageFiles) {
-    if (candidateNativeFiles.includes(relative)) continue;
-    const info = await readMachOInfo(path.join(nodeModulesRoot, ...relative.split("/")));
-    if (!info) continue;
-    if (!info.architectures.includes(arch)) {
-      throw new Error(
-        `native payload ${relative} does not support ${arch} (found ${info.architectures.join(", ") || "unknown"})`,
-      );
-    }
-    if (info.fileType === 2) machOByPath.set(`node_modules/${relative}`, info);
-  }
-
-  const koffiNames = files
-    .flatMap((relative) => relative.split("/"))
-    .filter((part) => /^koffi-(?:darwin|win32|linux)/.test(part));
-  const uniqueKoffiNames = [...new Set(koffiNames)];
-  const wrongKoffi = uniqueKoffiNames.filter((name) => name !== `koffi-darwin-${arch}`);
-  if (wrongKoffi.length > 0) throw new Error(`dependency tree contains wrong Koffi platforms: ${wrongKoffi.join(", ")}`);
-  if (!uniqueKoffiNames.includes(`koffi-darwin-${arch}`)) {
-    throw new Error(`dependency tree is missing koffi-darwin-${arch}`);
-  }
-  return { files, machOByPath };}
+  return { files, machOByPath };
+}
 
 async function copyWhitelistedSource(sourceRoot, stageRoot) {
   const files = await collectWhitelistedSourceFiles(sourceRoot);
@@ -712,11 +708,10 @@ function markdownEscape(value) {
   return String(value).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }
 
-async function collectLicenses({ stageRoot, inputs, nodeLicensePath, copilotLicensePath }) {
+async function collectLicenses({ stageRoot, nodeLicensePath, nodeVersion }) {
   const licensesRoot = path.join(stageRoot, "licenses");
   await fsp.mkdir(licensesRoot, { recursive: true });
   await copyRegularFile(nodeLicensePath, path.join(licensesRoot, "node", "LICENSE"));
-  await copyRegularFile(copilotLicensePath, path.join(licensesRoot, "copilot", "LICENSE.md"));
   const packages = await discoverNpmPackages(path.join(stageRoot, "node_modules"));
   const noticeRows = [];
   for (const packageInfo of packages) {
@@ -743,8 +738,7 @@ async function collectLicenses({ stageRoot, inputs, nodeLicensePath, copilotLice
     "",
     "## Runtime distributions",
     "",
-    `- Node.js ${inputs.nodeVersion}: \`licenses/node/LICENSE\``,
-    `- GitHub Copilot CLI ${inputs.copilotVersion}: \`licenses/copilot/LICENSE.md\``,
+    `- Node.js ${nodeVersion}: \`licenses/node/LICENSE\``,
     "",
     "## npm production dependencies",
     "",
@@ -771,7 +765,6 @@ async function collectLicenses({ stageRoot, inputs, nodeLicensePath, copilotLice
 function modeForStagePath(relativePath, machOByPath) {
   if (
     relativePath === "runtime/bin/node" ||
-    relativePath === "runtime/bin/copilot" ||
     relativePath === INSTALL_COMMAND_NAME ||
     (relativePath.startsWith("scripts/") && relativePath.endsWith(".sh")) ||
     machOByPath.get(relativePath)?.fileType === 2
@@ -1095,6 +1088,9 @@ async function verifyGeneratedArchive({ zipPath, version, arch, requiredModes })
   const names = new Set(entries.map((entry) => entry.name));
   const allowedTopLevel = new Set(ARTIFACT_TOP_LEVEL);
   for (const entry of entries) {
+    if (isForbiddenCopilotArchiveEntry(entry.name)) {
+      throw new Error(`generated archive contains bundled Copilot CLI payload: ${entry.name}`);
+    }
     if (entry.name === `${ARCHIVE_ROOT}/`) continue;
     if (!entry.name.startsWith(`${ARCHIVE_ROOT}/`)) {
       throw new Error(`archive entry escapes ${ARCHIVE_ROOT}: ${entry.name}`);
@@ -1110,7 +1106,6 @@ async function verifyGeneratedArchive({ zipPath, version, arch, requiredModes })
     `${ARCHIVE_ROOT}/package-lock.json`,
     `${ARCHIVE_ROOT}/prompt.md`,
     `${ARCHIVE_ROOT}/runtime/bin/node`,
-    `${ARCHIVE_ROOT}/runtime/bin/copilot`,
     `${ARCHIVE_ROOT}/node_modules/`,
     `${ARCHIVE_ROOT}/scripts/install-mac.sh`,
     `${ARCHIVE_ROOT}/scripts/install.js`,
@@ -1141,7 +1136,9 @@ async function verifyGeneratedArchive({ zipPath, version, arch, requiredModes })
     manifest.version !== version ||
     manifest.arch !== arch ||
     manifest.node?.path !== "runtime/bin/node" ||
-    manifest.copilot?.path !== "runtime/bin/copilot"
+    Object.hasOwn(manifest, "copilot") ||
+    Object.hasOwn(manifest.dependencies ?? {}, "platformPackage") ||
+    Object.hasOwn(manifest.dependencies ?? {}, "prunedForeignArchitecturePaths")
   ) {
     throw new Error("generated offline-manifest.json failed schema validation");
   }
@@ -1177,33 +1174,24 @@ async function buildOneArch({ sourceRoot, outputDir, cacheDir, arch, version, op
 
     const nodeModulesRoot = path.join(stageRoot, "node_modules");
     await assertDirectory(nodeModulesRoot, "staged node_modules");
-    const prunedDependencyPaths = await cleanDependencyTree(nodeModulesRoot, arch);
+    await cleanDependencyTree(nodeModulesRoot);
     const dependencyScan = await scanDependencyTree(nodeModulesRoot, arch);
 
     const nodeDestination = path.join(stageRoot, "runtime", "bin", "node");
-    const copilotDestination = path.join(stageRoot, "runtime", "bin", "copilot");
     await copyRegularFile(inputs.nodeBinaryPath, nodeDestination);
-    await copyRegularFile(inputs.copilotBinaryPath, copilotDestination);
     const nodeValidation = await validateRuntimeBinary(nodeDestination, arch, `${arch} Node binary`);
-    const copilotValidation = await validateRuntimeBinary(copilotDestination, arch, `${arch} Copilot CLI binary`);
 
     const licenseSummary = await collectLicenses({
       stageRoot,
-      inputs,
       nodeLicensePath: inputs.nodeLicensePath,
-      copilotLicensePath: inputs.copilotLicensePath,
+      nodeVersion: inputs.nodeVersion,
     });
 
     const machOByPath = new Map(dependencyScan.machOByPath);
     const nodeRelative = "runtime/bin/node";
-    const copilotRelative = "runtime/bin/copilot";
     machOByPath.set(nodeRelative, { architectures: nodeValidation.info.architectures, fileType: nodeValidation.info.fileType });
-    machOByPath.set(copilotRelative, {
-      architectures: copilotValidation.info.architectures,
-      fileType: copilotValidation.info.fileType,
-    });
 
-    for (const relative of ["licenses/node/LICENSE", "licenses/copilot/LICENSE.md", NOTICE_NAME]) {
+    for (const relative of ["licenses/node/LICENSE", NOTICE_NAME]) {
       await assertRegularFile(path.join(stageRoot, ...relative.split("/")), relative);
     }
 
@@ -1237,24 +1225,10 @@ async function buildOneArch({ sourceRoot, outputDir, cacheDir, arch, version, op
         mode: "0755",
         architectures: nodeValidation.info.architectures,
       },
-      copilot: {
-        version: String(inputs.copilotVersion).replace(/^v/, ""),
-        path: copilotRelative,
-        sourceUrl: spec.copilot.url,
-        archiveSha256: spec.copilot.archiveSha256,
-        sha256: await sha256File(copilotDestination),
-        size: copilotValidation.stats.size,
-        mode: "0755",
-        architectures: copilotValidation.info.architectures,
-        licensePath: COPILOT_LICENSE.path,
-        licenseSha256: await sha256File(path.join(stageRoot, "licenses", "copilot", "LICENSE.md")),
-      },
       dependencies: {
         path: "node_modules",
         lockfileSha256: lockAfter,
         packageCount: licenseSummary.length,
-        platformPackage: `@microsoft/copilot-sdk-darwin-${arch}`,
-        prunedForeignArchitecturePaths: prunedDependencyPaths,
       },
       source: sourceMetadata(sourceRoot, sourceFingerprint),
       files: payloadFiles,
@@ -1278,7 +1252,6 @@ async function buildOneArch({ sourceRoot, outputDir, cacheDir, arch, version, op
     fileModes.set(CHECKSUM_NAME, 0o644);
     fileModes.set(INSTALL_COMMAND_NAME, 0o755);
     fileModes.set("runtime/bin/node", 0o755);
-    fileModes.set("runtime/bin/copilot", 0o755);
 
     const artifactName = `lark-bridge-mac-${version}-macos-${arch}.zip`;
     const zipPath = path.join(outputDir, artifactName);
@@ -1295,7 +1268,6 @@ async function buildOneArch({ sourceRoot, outputDir, cacheDir, arch, version, op
       requiredModes: {
         [INSTALL_COMMAND_NAME]: 0o755,
         "runtime/bin/node": 0o755,
-        "runtime/bin/copilot": 0o755,
         "scripts/install-mac.sh": 0o755,
         "scripts/status-mac.sh": 0o755,
         "scripts/uninstall-mac.sh": 0o755,
@@ -1313,7 +1285,6 @@ async function buildOneArch({ sourceRoot, outputDir, cacheDir, arch, version, op
         version: manifest.version,
         arch: manifest.arch,
         nodeVersion: manifest.node.version,
-        copilotVersion: manifest.copilot.version,
       },
     };
   } finally {
@@ -1368,7 +1339,7 @@ function printHelp() {
       "  --source <dir>         Source repository (default: this repository)",
       "  -h, --help             Show this help",
       "",
-      `Pinned versions: Node.js ${NODE_VERSION}, GitHub Copilot CLI ${COPILOT_VERSION}`,
+      `Pinned versions: Node.js ${NODE_VERSION}`,
       "",
     ].join("\n"),
   );

@@ -24,11 +24,6 @@ const BASE_MANIFEST = {
     path: "runtime/bin/node",
     mode: "0755",
   },
-  copilot: {
-    version: "1.0.129",
-    path: "runtime/bin/copilot",
-    mode: "0755",
-  },
 };
 
 test("offline manifest validates the pack contract and package version", () => {
@@ -45,11 +40,21 @@ test("offline manifest validates the pack contract and package version", () => {
       version: "26.15.1",
       relativePath: "runtime/bin/node",
     },
-    copilot: {
-      version: "1.0.129",
-      relativePath: "runtime/bin/copilot",
-    },
   });
+
+  assert.deepEqual(
+    parseOfflineManifest(
+      JSON.stringify({
+        ...BASE_MANIFEST,
+        copilot: {
+          version: "1.0.129",
+          path: "runtime/bin/copilot",
+          mode: "0755",
+        },
+      }),
+    ),
+    parsed,
+  );
 
   assert.throws(
     () =>

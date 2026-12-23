@@ -785,11 +785,20 @@ test('delivery tool stays scoped to the active turn and allows multiple files', 
     return 'sent';
   });
   assert.equal(result.text, 'done');
-  assert.deepEqual(sends, [
-    [relativePath, true],
-    [relativePath, true],
-    [absolutePath, true],
-  ]);
+  assert.deepEqual(sends.slice(0, 1), [[relativePath, true]]);
+  const concurrentSends = sends.slice(1);
+  assert.equal(concurrentSends.length, 2);
+  assert.deepEqual(
+    concurrentSends.sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    ),
+    [
+      [relativePath, true],
+      [absolutePath, true],
+    ].sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    ),
+  );
   assert.equal(checkActive(), false);
   assert.deepEqual(attempts, [
     'approve-once',

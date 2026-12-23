@@ -375,20 +375,12 @@ async function copyOfflineRuntimeFiles(offline, stageDir) {
     );
   }
 
-  const copied = [];
-  const tools = [
-    [offline.node, offline.nodePath],
-    [offline.copilot, offline.copilotPath],
-  ];
-  for (const [tool, source] of tools) {
-    const destination = path.join(
-      stageDir,
-      ...tool.relativePath.split("/"),
-    );
-    await copyRequiredRegularFile(source, destination, 0o700);
-    copied.push(tool.relativePath);
-  }
-  return copied.sort();
+  const destination = path.join(
+    stageDir,
+    ...offline.node.relativePath.split("/"),
+  );
+  await copyRequiredRegularFile(offline.nodePath, destination, 0o700);
+  return [offline.node.relativePath].sort();
 }
 
 export async function applyOwnerOnlyPermissions(rootDirectory) {
@@ -754,7 +746,6 @@ async function prepareStagedRuntime({
   nodePath,
   npmPath,
   copilotPath,
-  copilotFromBundle,
   npmEnv,
   checkEnv,
   posixSecurity,
@@ -789,12 +780,8 @@ async function prepareStagedRuntime({
       await fsp.rm(temporaryDirectory, { recursive: true, force: true });
     }
     await applyOwnerOnlyPermissions(stageDir);
-    const stagedCopilotPath =
-      offline && copilotFromBundle
-        ? path.join(stageDir, ...offline.copilot.relativePath.split("/"))
-        : copilotPath;
     await withProcessEnvironment(checkEnv, () =>
-      checkCopilotAuth(stageDir, stagedCopilotPath),
+      checkCopilotAuth(stageDir, copilotPath),
     );
     const version = await readPackageVersion(repoRoot);
     const manifest = await writeManifest(stageDir, {
@@ -1316,7 +1303,7 @@ export async function install(options) {
   });
   const configHadCopilotPath = config.copilotPath !== undefined;
   const originalCopilotPath = config.copilotPath;
-  const configCopilotWasOfflineManaged =
+  const configCopilotWasManaged =
     configHadCopilotPath &&
     isRelativeInside(pathImpl, layout.appDir, originalCopilotPath);
 
@@ -1332,14 +1319,11 @@ export async function install(options) {
       ? resolveExecutable(suppliedNpmPath, pathImpl)
       : resolveNpmExecutable({ nodePath, env, pathImpl, layout });
 
-  const bundledDestinationPath = offline
-    ? pathImpl.join(layout.appDir, ...offline.copilot.relativePath.split("/"))
-    : null;
   const explicitCopilotInputs = [];
   if (suppliedCopilotPath) {
     explicitCopilotInputs.push({ rawPath: suppliedCopilotPath, preserveConfig: false });
   }
-  if (configHadCopilotPath && !configCopilotWasOfflineManaged) {
+  if (configHadCopilotPath && !configCopilotWasManaged) {
     explicitCopilotInputs.push({ rawPath: originalCopilotPath, preserveConfig: true });
   }
   const explicitCopilotCandidates = [];
@@ -1360,33 +1344,18 @@ export async function install(options) {
       runtimePath: resolvedPath,
       configuredPath: input.preserveConfig ? input.rawPath : resolvedPath,
       explicit: true,
-      fromBundle: false,
     });
   }
   const copilotCandidates = explicitCopilotCandidates.length > 0
     ? explicitCopilotCandidates
-    : [
-        ...resolveCopilotExecutables({ env, pathImpl, layout }).map(
-          (candidatePath) => ({
-            sourcePath: candidatePath,
-            runtimePath: candidatePath,
-            configuredPath: candidatePath,
-            explicit: false,
-            fromBundle: false,
-          }),
-        ),
-        ...(offline
-          ? [
-              {
-                sourcePath: offline.copilotPath,
-                runtimePath: bundledDestinationPath,
-                configuredPath: bundledDestinationPath,
-                explicit: false,
-                fromBundle: true,
-              },
-            ]
-          : []),
-      ];
+    : resolveCopilotExecutables({ env, pathImpl, layout }).map(
+        (candidatePath) => ({
+          sourcePath: candidatePath,
+          runtimePath: candidatePath,
+          configuredPath: candidatePath,
+          explicit: false,
+        }),
+      );
   const selectedCopilot = await selectUsableCopilot(copilotCandidates, {
     env,
     layout,
@@ -1419,7 +1388,6 @@ export async function install(options) {
     nodePath,
     npmPath,
     copilotPath,
-    copilotFromBundle: selectedCopilot.fromBundle,
     npmEnv,
     checkEnv: selectedCopilot.checkEnv,
     posixSecurity,

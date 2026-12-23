@@ -7,13 +7,13 @@ import { getBridgeDirectories } from "../../src/config.js";
 
 export const LABEL = "com.larkbridge.mac";
 export const MIN_NODE_VERSION = "22.12.0";
-export const COPILOT_INSTALL_HINT =
-  "`npm install -g @github/copilot` (on Intel Mac, use the compatible command in README.md) and `copilot login`";
+export const COPILOT_INSTALL_COMMAND = "npm install -g @github/copilot";
+export const COPILOT_INSTALL_HINT = `\`${COPILOT_INSTALL_COMMAND}\``;
 
 export function copilotUnavailableMessage(
   subject = "GitHub Copilot CLI is unavailable",
 ) {
-  return `${subject}; run ${COPILOT_INSTALL_HINT}, then rerun ./scripts/install-mac.sh`;
+  return `${subject}; install it with ${COPILOT_INSTALL_HINT}, then rerun ./scripts/install-mac.sh`;
 }
 export const STATUS_EXIT = Object.freeze({
   healthy: 0,

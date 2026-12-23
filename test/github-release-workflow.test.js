@@ -126,54 +126,101 @@ test("matrix and concurrency settings keep sibling architecture validation indep
   assert.match(buildJob, /strategy:\n      fail-fast: false\n      matrix:/u);
 });
 
-test("only the optional bundled Copilot CLI probe can warn and continue", () => {
+test("bundled Copilot CLI and SDK platform packages are hard-rejected while the SDK remains", () => {
   assert.equal(workflow.includes("continue-on-error"), false);
   assert.equal(buildJob.includes("|| true"), false);
+  assert.equal(workflow.includes("@github/copilot-sdk"), false);
+
+  const patternMatch = buildJob.match(/FORBIDDEN_COPILOT_ENTRY='([^']+)'/u);
+  assert.ok(patternMatch);
+  const forbiddenCopilotEntry = new RegExp(patternMatch[1], "u");
+  for (const rejectedEntry of [
+    "LarkBridge/runtime/bin/copilot",
+    "LarkBridge/runtime/bin/copilot.exe",
+    "LarkBridge/prebuilds/darwin-arm64/copilot-runtime",
+    "LarkBridge/node_modules/@github/copilot/package.json",
+    "LarkBridge/node_modules/@github/copilot-cli/package.json",
+    "LarkBridge/node_modules/@github/copilot-darwin-arm64/copilot",
+    "LarkBridge/node_modules/@microsoft/copilot-sdk-darwin-arm64/package.json",
+    "LarkBridge/node_modules/@microsoft/copilot-sdk/node_modules/@microsoft/copilot-sdk-darwin-x64/package.json",
+    "LarkBridge/node_modules/copilot/package.json",
+    "LarkBridge/node_modules/copilot-darwin-arm64/copilot",
+    "LarkBridge/licenses/copilot/LICENSE.md",
+    "LarkBridge/licenses/npm/microsoft__copilot-sdk-darwin-arm64/LICENSE",
+    "LarkBridge/licenses/npm/github__copilot@1.0.129/LICENSE.md",
+  ]) {
+    assert.equal(forbiddenCopilotEntry.test(rejectedEntry), true, rejectedEntry);
+  }
+  for (const allowedEntry of [
+    "LarkBridge/runtime/bin/node",
+    "LarkBridge/node_modules/@microsoft/copilot-sdk/package.json",
+    "LarkBridge/node_modules/@larksuiteoapi/node-sdk/package.json",
+  ]) {
+    assert.equal(forbiddenCopilotEntry.test(allowedEntry), false, allowedEntry);
+  }
+
+  for (const requiredHardCheck of [
+    'ZIP_ENTRIES="$(/usr/bin/unzip -Z1 "$ZIP_PATH")"',
+    "Offline ZIP contains a forbidden bundled Copilot CLI",
+    "Offline ZIP is missing the required @microsoft/copilot-sdk package.",
+    "offline-manifest.json still describes a bundled Copilot CLI or Copilot SDK platform package",
+    "PKG payload contains a forbidden bundled Copilot CLI",
+    "-path '*/runtime/bin/copilot*'",
+    "-name 'copilot-runtime'",
+    "-path '*/node_modules/@github/copilot*'",
+    "-path '*/node_modules/@microsoft/copilot-sdk-*'",
+    "-path '*/node_modules/copilot-*'",
+    "-path '*/licenses/copilot*'",
+    "-path '*/licenses/npm/microsoft__copilot-sdk-*'",
+    "-path '*/licenses/npm/github__copilot*'",
+    "node_modules/@microsoft/copilot-sdk/package.json",
+  ]) {
+    assert.equal(buildJob.includes(requiredHardCheck), true, requiredHardCheck);
+  }
   assert.equal(
-    buildJob.split('"$INSTALLED_COPILOT" --version').length - 1,
-    1,
+    buildJob.match(
+      /Object\.prototype\.hasOwnProperty\.call\(manifest, "copilot"\)/gu,
+    )?.length,
+    2,
   );
-  assert.ok(
-    buildJob.indexOf('"$INSTALLED_NODE" --version') <
-      buildJob.indexOf('COPILOT_PROBE_LOG="$SANDBOX/copilot-version.log"'),
+  assert.equal(
+    buildJob.match(
+      /Object\.prototype\.hasOwnProperty\.call\(dependencies, "platformPackage"\)/gu,
+    )?.length,
+    2,
   );
 
-  const probeStart = buildJob.indexOf(
-    'COPILOT_PROBE_LOG="$SANDBOX/copilot-version.log"',
-  );
-  const probeEnd = buildJob.indexOf(
-    '          if [[ ! -x "$APP_PATH/Contents/MacOS/LarkBridge" ]]',
-    probeStart,
-  );
-  assert.ok(probeStart >= 0 && probeEnd > probeStart);
-  const probe = buildJob.slice(probeStart, probeEnd);
-  assert.match(
-    probe,
-    /if env -i \\\n[\s\S]*?"\$INSTALLED_COPILOT" --version >"\$COPILOT_PROBE_LOG" 2>&1; then/u,
-  );
-  assert.match(probe, /else\n            COPILOT_PROBE_STATUS=\$\?/u);
-  assert.match(
-    probe,
-    /::warning title=Bundled Copilot CLI optional probe failed::/u,
-  );
-  assert.match(probe, />> "\$GITHUB_STEP_SUMMARY"/u);
-  assert.match(probe, /npm install -g @github\/copilot/u);
-  assert.match(probe, /copilot --version/u);
-  assert.match(probe, /copilot login/u);
-  assert.match(probe, /do not use sudo/iu);
-  assert.equal(probe.includes("continue-on-error"), false);
-  assert.equal(probe.includes("set +e"), false);
+  for (const removedBundledAssumption of [
+    "INSTALLED_COPILOT",
+    "COPILOT_IN_PKG",
+    "COPILOT_ARCHS",
+    "COPILOT_PROBE_LOG",
+    "COPILOT_PROBE_STATUS",
+    "Bundled Copilot CLI optional probe failed",
+    "Copilot CLI must be executable",
+    "node and Copilot CLI must be executable",
+    "copilot=$COPILOT_ARCHS",
+    "PKG binary architecture mismatch.",
+    "Installed app architecture mismatch.",
+  ]) {
+    assert.equal(buildJob.includes(removedBundledAssumption), false, removedBundledAssumption);
+  }
 
   for (const hardFailure of [
     'sudo -n /usr/sbin/installer -pkg "$PKG_PATH" -target /',
     '/usr/bin/plutil -lint "$APP_PATH/Contents/Info.plist"',
-    'Installed app architecture mismatch.',
-    'shasum -a 256 -c SHA256SUMS',
+    "PKG node architecture mismatch.",
+    "Installed app node architecture mismatch.",
+    "shasum -a 256 -c SHA256SUMS",
     '"$INSTALLED_NODE" --version',
     'appRequire.resolve("@larksuiteoapi/node-sdk")',
   ]) {
     assert.equal(buildJob.includes(hardFailure), true, hardFailure);
   }
+  assert.equal(
+    buildJob.split('"$INSTALLED_NODE" --version').length - 1,
+    1,
+  );
 
   const payloadSmokeStart = buildJob.indexOf(
     'PAYLOAD_SMOKE="$SANDBOX/payload-smoke.mjs"',
@@ -182,16 +229,28 @@ test("only the optional bundled Copilot CLI probe can warn and continue", () => 
     '      - name: Stage flat release bundle and Actions artifact',
     payloadSmokeStart,
   );
-  assert.ok(payloadSmokeStart > probeEnd && payloadSmokeEnd > payloadSmokeStart);
+  assert.ok(payloadSmokeStart >= 0 && payloadSmokeEnd > payloadSmokeStart);
   const payloadSmoke = buildJob.slice(payloadSmokeStart, payloadSmokeEnd);
   assert.match(
     payloadSmoke,
     /assert\.ok\(appRequire\.resolve\("@microsoft\/copilot-sdk"\)\)/u,
   );
+  assert.match(
+    payloadSmoke,
+    /copilotPath: path\.join\(smokeHome, "external-bin", "copilot"\)/u,
+  );
+  assert.match(
+    payloadSmoke,
+    /assert\.ok\(!syntheticConfig\.copilotPath\.startsWith\(appRoot\)\)/u,
+  );
   assert.equal(payloadSmoke.includes("child_process"), false);
   assert.equal(payloadSmoke.includes("entry.main("), false);
   assert.equal(payloadSmoke.includes("src/copilot.js"), false);
   assert.equal(payloadSmoke.includes("--version"), false);
+
+  assert.match(publishJob, /npm install -g @github\/copilot/u);
+  assert.match(publishJob, /本安装包不内置 Copilot CLI/u);
+  assert.equal(publishJob.includes("Copilot CLI \\`--version\\` 烟测"), false);
 });
 
 test("Actions artifacts are staged flat and downloaded by exact artifact name", () => {
@@ -272,6 +331,12 @@ test("Chinese notes describe the one-open install flow and Agent command equival
     "/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade",
     "scripts/status-mac.sh",
     "普通用户无需在打开应用之外再执行该命令",
+    "本安装包不内置 Copilot CLI",
+    "普通用户身份",
+    "npm install -g @github/copilot",
+    "copilot --version",
+    "copilot login",
+    "@microsoft/copilot-sdk",
   ]) {
     assert.equal(publishJob.includes(phrase), true, phrase);
   }

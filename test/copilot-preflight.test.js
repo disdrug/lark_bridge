@@ -122,8 +122,9 @@ test("preflight rejects a missing executable safely", async (t) => {
     (error) => {
       assert.equal(error.code, "COPILOT_NOT_FOUND");
       assert.match(error.message, /npm install -g @github\/copilot/u);
-      assert.match(error.message, /README\.md/u);
-      assert.match(error.message, /copilot login/u);
+      assert.equal(error.message.includes("README.md"), false);
+      assert.equal(error.message.includes("copilot login"), false);
+      assert.equal(error.message.includes("sudo"), false);
       return true;
     },
   );

@@ -177,13 +177,6 @@ export function parseOfflineManifest(text, { expectedVersion } = {}) {
     );
   }
   const node = validateToolEntry(parsed.node, "node");
-  const copilot = validateToolEntry(parsed.copilot, "copilot");
-  if (node.relativePath === copilot.relativePath) {
-    throw offlineError(
-      "OFFLINE_MANIFEST_INVALID",
-      "node and copilot must use different paths",
-    );
-  }
   return {
     schemaVersion: 1,
     version: parsed.version,
@@ -191,7 +184,6 @@ export function parseOfflineManifest(text, { expectedVersion } = {}) {
     platform: parsed.platform,
     rootDirectory: parsed.rootDirectory,
     node,
-    copilot,
   };
 }
 
@@ -380,11 +372,6 @@ export async function detectOfflinePackage(
   const nodePath = await requireRegularFile(root, manifest.node.relativePath, {
     executable: true,
   });
-  const copilotPath = await requireRegularFile(
-    root,
-    manifest.copilot.relativePath,
-    { executable: true },
-  );
   const nodeModulesPath = await requireDirectory(root, "node_modules");
 
   if (requireBundledNode) {
@@ -419,9 +406,7 @@ export async function detectOfflinePackage(
     root,
     manifest,
     nodePath,
-    copilotPath,
     nodeModulesPath,
     node: manifest.node,
-    copilot: manifest.copilot,
   };
 }

@@ -10,6 +10,8 @@ import {
   buildOfflineArtifacts,
   inspectZip,
   machOHeaderBytes,
+  offlineNpmCiArgs,
+  pruneBundledCopilotRuntimePackages,
   readZipEntry,
 } from "../scripts/build-offline.js";
 
@@ -97,19 +99,14 @@ async function createFixture({ version = "0.1.2" } = {}) {
 
   for (const arch of ["arm64", "x64"]) {
     await writeFile(inputsRoot, `node-${arch}`, machOHeaderBytes(arch, 2));
-    await writeFile(inputsRoot, `copilot-${arch}`, machOHeaderBytes(arch, 2));
     await writeFile(inputsRoot, `node-${arch}.LICENSE`, `Node license ${arch}\n`);
-    await writeFile(inputsRoot, `copilot-${arch}.LICENSE.md`, `Copilot license ${arch}\n`);
   }
 
   async function prepareInputs({ arch, spec }) {
     return {
       nodeBinaryPath: path.join(inputsRoot, `node-${arch}`),
       nodeLicensePath: path.join(inputsRoot, `node-${arch}.LICENSE`),
-      copilotBinaryPath: path.join(inputsRoot, `copilot-${arch}`),
-      copilotLicensePath: path.join(inputsRoot, `copilot-${arch}.LICENSE.md`),
       nodeVersion: spec.node.version,
-      copilotVersion: spec.copilot.version,
     };
   }
 
@@ -125,25 +122,34 @@ async function createFixture({ version = "0.1.2" } = {}) {
     await createPackage(
       root,
       "@microsoft/copilot-sdk",
-      { name: "@microsoft/copilot-sdk", version: "2.0.16", license: "MIT" },
+      {
+        name: "@microsoft/copilot-sdk",
+        version: "2.0.16",
+        license: "MIT",
+        dependencies: {
+          koffi: "3.3.8",
+          "lossless-json": "4.3.3",
+          "vscode-jsonrpc": "10.0.0",
+          zod: "4.6.7",
+        },
+        optionalDependencies: {
+          "@microsoft/copilot-sdk-darwin-arm64": "2.0.16",
+          "@microsoft/copilot-sdk-darwin-x64": "2.0.16",
+        },
+      },
       { LICENSE: "MIT Copilot SDK license\n", "dist/index.js": "export {};\n" },
     );
     await createPackage(
-      root,
-      `@microsoft/copilot-sdk-darwin-${arch}`,
-      { name: `@microsoft/copilot-sdk-darwin-${arch}`, version: "2.0.16", license: "MIT" },
-      {
-        [`prebuilds/darwin-${arch}/runtime.node`]: machOHeaderBytes(arch, 8),
-        [`prebuilds/darwin-${arch}/copilot-runtime`]: machOHeaderBytes(arch, 2),
-        [`ripgrep/bin/darwin-${otherArch}/rg`]: machOHeaderBytes(otherArch, 2),
-        "prebuilds/OneAuthInterop.LICENSE.txt": "Microsoft component notice\n",
-      },
+      path.join(root, "@microsoft/copilot-sdk/node_modules"),
+      "koffi",
+      { name: "koffi", version: "3.3.8", license: "MIT" },
+      { LICENSE: "MIT Koffi license\n", "index.js": "export {};\n" },
     );
     await createPackage(
-      path.join(root, "@microsoft/copilot-sdk/node_modules"),
-      `@koromix/koffi-darwin-${arch}`,
+      path.join(root, "@microsoft/copilot-sdk/node_modules/@koromix"),
+      `koffi-darwin-${arch}`,
       { name: `@koromix/koffi-darwin-${arch}`, version: "3.3.8", license: "MIT" },
-      { "darwin/dummy.node": machOHeaderBytes(arch, 8), LICENSE: "MIT Koffi license\n" },
+      { [`darwin_${arch}/koffi.node`]: machOHeaderBytes(arch, 8) },
     );
     await writeFile(root, ".bin/lark-bridge", "should be removed\n");
     await writeFile(root, ".package-lock.json", "{}\n");
@@ -217,7 +223,6 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
       const byName = new Map(entries.map((entry) => [entry.name, entry]));
       assert.equal(byName.get("LarkBridge/安装.command")?.mode, 0o755);
       assert.equal(byName.get("LarkBridge/runtime/bin/node")?.mode, 0o755);
-      assert.equal(byName.get("LarkBridge/runtime/bin/copilot")?.mode, 0o755);
       assert.equal(byName.get("LarkBridge/scripts/install-mac.sh")?.mode, 0o755);
       assert.equal(byName.get("LarkBridge/scripts/status-mac.sh")?.mode, 0o755);
       assert.equal(byName.get("LarkBridge/scripts/uninstall-mac.sh")?.mode, 0o755);
@@ -236,9 +241,12 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
         "LarkBridge/scripts/status-mac.sh",
         "LarkBridge/scripts/uninstall-mac.sh",
         "LarkBridge/licenses/node/LICENSE",
-        "LarkBridge/licenses/copilot/LICENSE.md",
         "LarkBridge/licenses/npm/larksuiteoapi__node-sdk@1.78.0/LICENSE",
-        "LarkBridge/licenses/npm/microsoft__copilot-sdk-darwin-${arch}@2.0.16/prebuilds/OneAuthInterop.LICENSE.txt".replace("${arch}", artifact.arch),
+        "LarkBridge/licenses/npm/microsoft__copilot-sdk@2.0.16/LICENSE",
+        "LarkBridge/licenses/npm/koffi@3.3.8/LICENSE",
+        "LarkBridge/node_modules/@microsoft/copilot-sdk/package.json",
+        `LarkBridge/node_modules/@microsoft/copilot-sdk/node_modules/@koromix/koffi-darwin-${artifact.arch}/package.json`,
+        `LarkBridge/node_modules/@microsoft/copilot-sdk/node_modules/@koromix/koffi-darwin-${artifact.arch}/darwin_${artifact.arch}/koffi.node`,
         "LarkBridge/THIRD_PARTY_NOTICES.md",
         "LarkBridge/offline-manifest.json",
         "LarkBridge/SHA256SUMS",
@@ -258,6 +266,10 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
         "LarkBridge/scripts/build-offline.js",
         "LarkBridge/node_modules/.bin/lark-bridge",
         "LarkBridge/node_modules/.package-lock.json",
+        "LarkBridge/runtime/bin/copilot",
+        "LarkBridge/licenses/copilot/LICENSE.md",
+        "LarkBridge/node_modules/@microsoft/copilot-sdk-darwin-${artifact.arch}/package.json".replace("${arch}", artifact.arch),
+        "LarkBridge/node_modules/@github/copilot/package.json",
       ]) {
         assert.equal(byName.has(forbidden), false, `unexpected ${forbidden}`);
       }
@@ -277,21 +289,24 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
       assert.equal(manifest.node.version, "26.15.1");
       assert.equal(manifest.node.path, "runtime/bin/node");
       assert.equal(manifest.node.mode, "0755");
-      assert.equal(manifest.copilot.version, "1.0.129");
-      assert.equal(manifest.copilot.path, "runtime/bin/copilot");
-      assert.equal(manifest.copilot.mode, "0755");
-      const otherArch = artifact.arch === "arm64" ? "x64" : "arm64";
-      assert.ok(
-        manifest.dependencies.prunedForeignArchitecturePaths.includes(
-          `node_modules/@microsoft/copilot-sdk-darwin-${artifact.arch}/ripgrep/bin/darwin-${otherArch}`,
-        ),
-      );
+      assert.equal(Object.hasOwn(manifest, "copilot"), false);
+      assert.equal(Object.hasOwn(manifest.dependencies, "platformPackage"), false);
+      assert.equal(Object.hasOwn(manifest.dependencies, "prunedForeignArchitecturePaths"), false);
       assert.equal(
         entries.some((entry) =>
-          entry.name.includes(`copilot-sdk-darwin-${artifact.arch}/ripgrep/bin/darwin-${otherArch}/`),
+          /runtime\/bin\/copilot(?:$|\.exe$)|licenses\/copilot\/|node_modules\/(?:@microsoft\/copilot-sdk-|@github\/copilot(?:@|-|\/)|copilot(?:@|-|\/))/.test(
+            entry.name.replace(/^LarkBridge\//, ""),
+          ),
         ),
         false,
       );
+      const notices = (
+        await readZipEntry(artifact.zipPath, entries, "LarkBridge/THIRD_PARTY_NOTICES.md")
+      ).toString("utf8");
+      assert.match(notices, /Node\.js 26\.15\.1/);
+      assert.match(notices, /@microsoft\/copilot-sdk/);
+      assert.match(notices, /koffi/);
+      assert.equal(notices.includes("GitHub Copilot CLI"), false);
       assert.equal(manifest.artifact.name, expectedName);
       assert.ok(manifest.files.length > 0);
       assert.ok(manifest.files.every((entry) => /^[0-9a-f]{64}$/.test(entry.sha256)));
@@ -350,6 +365,116 @@ test("offline builder rejects a runtime binary with the wrong Mach-O architectur
   }
 });
 
+test("offline npm staging keeps non-Copilot optional runtime packages", () => {
+  assert.deepEqual(offlineNpmCiArgs("x64", "/tmp/npm-cache"), [
+    "ci",
+    "--omit=dev",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--os=darwin",
+    "--cpu=x64",
+    "--cache",
+    "/tmp/npm-cache",
+  ]);
+});
+
+test("staging prunes only bundled Copilot SDK runtime packages", async () => {
+  const workspace = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-prune-copilot-"));
+  try {
+    const nodeModulesRoot = path.join(workspace, "node_modules");
+    await createPackage(
+      nodeModulesRoot,
+      "@microsoft/copilot-sdk",
+      { name: "@microsoft/copilot-sdk", version: "2.0.16" },
+    );
+    await createPackage(
+      nodeModulesRoot,
+      "@microsoft/copilot-sdk-darwin-arm64",
+      { name: "@microsoft/copilot-sdk-darwin-arm64", version: "2.0.16" },
+    );
+    await createPackage(
+      path.join(nodeModulesRoot, "@microsoft/copilot-sdk/node_modules/@microsoft"),
+      "copilot-sdk-darwin-x64",
+      { name: "@microsoft/copilot-sdk-darwin-x64", version: "2.0.16" },
+    );
+    await createPackage(
+      path.join(nodeModulesRoot, "@microsoft/copilot-sdk/node_modules"),
+      "koffi",
+      { name: "koffi", version: "3.3.8" },
+    );
+    await createPackage(
+      path.join(nodeModulesRoot, "@microsoft/copilot-sdk/node_modules/@koromix"),
+      "koffi-darwin-arm64",
+      { name: "@koromix/koffi-darwin-arm64", version: "3.3.8" },
+      { "darwin_arm64/koffi.node": machOHeaderBytes("arm64", 8) },
+    );
+    await createPackage(
+      path.join(nodeModulesRoot, "@github"),
+      "copilot",
+      { name: "@github/copilot", version: "1.0.0" },
+    );
+
+    const removed = await pruneBundledCopilotRuntimePackages(nodeModulesRoot);
+    assert.deepEqual(removed, [
+      "node_modules/@microsoft/copilot-sdk-darwin-arm64",
+      "node_modules/@microsoft/copilot-sdk/node_modules/@microsoft/copilot-sdk-darwin-x64",
+    ]);
+    await assert.rejects(
+      fsp.access(path.join(nodeModulesRoot, "@microsoft", "copilot-sdk-darwin-arm64")),
+    );
+    await assert.rejects(
+      fsp.access(
+        path.join(
+          nodeModulesRoot,
+          "@microsoft",
+          "copilot-sdk",
+          "node_modules",
+          "@microsoft",
+          "copilot-sdk-darwin-x64",
+        ),
+      ),
+    );
+    await fsp.access(
+      path.join(
+        nodeModulesRoot,
+        "@microsoft",
+        "copilot-sdk",
+        "node_modules",
+        "@koromix",
+        "koffi-darwin-arm64",
+        "darwin_arm64",
+        "koffi.node",
+      ),
+    );
+    await fsp.access(path.join(nodeModulesRoot, "@github", "copilot", "package.json"));
+  } finally {
+    await fsp.rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("pinned Copilot SDK exposes CLI runtimes only as optional dependencies", async () => {
+  const lock = JSON.parse(await fsp.readFile("package-lock.json", "utf8"));
+  const sdk = lock.packages["node_modules/@microsoft/copilot-sdk"];
+  assert.ok(sdk);
+  assert.deepEqual(Object.keys(sdk.dependencies).sort(), [
+    "koffi",
+    "lossless-json",
+    "vscode-jsonrpc",
+    "zod",
+  ]);
+  assert.equal(sdk.dependencies["@github/copilot"], undefined);
+  assert.equal(sdk.optionalDependencies["@microsoft/copilot-sdk-darwin-arm64"], "2.0.16");
+  assert.equal(sdk.optionalDependencies["@microsoft/copilot-sdk-darwin-x64"], "2.0.16");
+  const koffi = lock.packages["node_modules/@microsoft/copilot-sdk/node_modules/koffi"];
+  assert.ok(koffi.optionalDependencies["@koromix/koffi-darwin-arm64"]);
+  assert.ok(koffi.optionalDependencies["@koromix/koffi-darwin-x64"]);
+  assert.equal(
+    Object.keys(lock.packages).some((name) => name.includes("@github/copilot")),
+    false,
+  );
+});
+
 test("offline builder rejects a dependency native module with the wrong architecture", async () => {
   const fixture = await createFixture();
   try {
@@ -363,16 +488,9 @@ test("offline builder rejects a dependency native module with the wrong architec
           prepareInputs: fixture.prepareInputs,
           stageDependencies: async (args) => {
             await fixture.stageDependencies(args);
-            await fsp.writeFile(
-              path.join(
-                args.stageRoot,
-                "node_modules",
-                "@microsoft",
-                "copilot-sdk-darwin-arm64",
-                "prebuilds",
-                "darwin-arm64",
-                "runtime.node",
-              ),
+            await writeFile(
+              path.join(args.stageRoot, "node_modules", "native-fixture"),
+              "native.node",
               machOHeaderBytes("x64", 8),
             );
           },
@@ -381,5 +499,54 @@ test("offline builder rejects a dependency native module with the wrong architec
     );
   } finally {
     await fsp.rm(fixture.workspace, { recursive: true, force: true });
+  }
+});
+
+test("offline builder rejects bundled Copilot CLI packages and binaries", async () => {
+  for (const forbiddenPath of [
+    "node_modules/@microsoft/copilot-sdk-darwin-arm64/package.json",
+    "node_modules/@microsoft/copilot-sdk/node_modules/@github/copilot/package.json",
+  ]) {
+    const fixture = await createFixture();
+    try {
+      await assert.rejects(
+        () =>
+          buildOfflineArtifacts({
+            sourceRoot: fixture.sourceRoot,
+            outputDir: fixture.outputDir,
+            cacheDir: fixture.cacheDir,
+            archs: ["arm64"],
+            prepareInputs: fixture.prepareInputs,
+            stageDependencies: async (args) => {
+              await fixture.stageDependencies(args);
+              await writeFile(args.stageRoot, forbiddenPath, "{}\n");
+            },
+          }),
+        /dependency tree contains bundled Copilot CLI payload/,
+      );
+    } finally {
+      await fsp.rm(fixture.workspace, { recursive: true, force: true });
+    }
+  }
+
+  const binaryFixture = await createFixture();
+  try {
+    await assert.rejects(
+      () =>
+        buildOfflineArtifacts({
+          sourceRoot: binaryFixture.sourceRoot,
+          outputDir: binaryFixture.outputDir,
+          cacheDir: binaryFixture.cacheDir,
+          archs: ["arm64"],
+          prepareInputs: binaryFixture.prepareInputs,
+          stageDependencies: async (args) => {
+            await binaryFixture.stageDependencies(args);
+            await writeFile(args.stageRoot, "runtime/bin/copilot", machOHeaderBytes("arm64", 2), 0o755);
+          },
+        }),
+      /generated archive contains bundled Copilot CLI payload/,
+    );
+  } finally {
+    await fsp.rm(binaryFixture.workspace, { recursive: true, force: true });
   }
 });

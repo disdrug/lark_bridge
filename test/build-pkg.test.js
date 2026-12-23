@@ -84,15 +84,15 @@ if [ "$1" != "-extract" ] || [ "$3" != "raw" ] || [ "$4" != "-o" ] || [ "$5" != 
 fi
 KEY=$2
 FILE=$6
-sed -n "s/^[[:space:]]*\\\"$KEY\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p" "$FILE" | sed -n '1p'
+VALUE=$(sed -n "s/^[[:space:]]*\\\"$KEY\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p" "$FILE" | sed -n '1p')
+if [ -z "$VALUE" ]; then exit 1; fi
+printf '%s\n' "$VALUE"
 `),
     lipo: fakeTool("lipo", `
 FILE=\${!#}
 BASE=$(basename "$FILE")
 if [ "$BASE" = "node" ] && [ -f "$SELF_DIR/node-arch" ]; then
   cat "$SELF_DIR/node-arch"
-elif [ "$BASE" = "copilot" ] && [ -f "$SELF_DIR/copilot-arch" ]; then
-  cat "$SELF_DIR/copilot-arch"
 else
   echo "unexpected architecture probe for $FILE" >&2
   exit 92
@@ -189,7 +189,8 @@ const DEFAULT_PAYLOAD_PATHS = [
   "./Applications/LarkBridge.app/Contents/MacOS/LarkBridge",
   "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/offline-manifest.json",
   "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/node",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/copilot",
+  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/node_modules/@microsoft/copilot-sdk/package.json",
+  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/node_modules/@microsoft/copilot-sdk/node_modules/koffi/package.json",
   "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/lib/select-node.sh",
   "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install.js",
 ];
@@ -200,7 +201,6 @@ async function createFixture(options = {}) {
   const manifestVersion = options.manifestVersion ?? version;
   const manifestArch = options.manifestArch ?? arch;
   const nodeArch = options.nodeArch ?? (arch === "arm64" ? "arm64" : "x86_64");
-  const copilotArch = options.copilotArch ?? (arch === "arm64" ? "arm64" : "x86_64");
   const workspace = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-pkg-test-"));
   const repo = path.join(workspace, "repo");
   const offlineDir = path.join(repo, "artifacts", "offline");
@@ -236,14 +236,44 @@ async function createFixture(options = {}) {
     `${JSON.stringify({ name: "lark-bridge-mac", version, lockfileVersion: 3 }, null, 2)}\n`,
   );
   await writeFile(extractRoot, "prompt.md", "prompt {{WORKSPACE_PATH}}\n");
+  const manifest = { schemaVersion: 1, version: manifestVersion, arch: manifestArch };
+  if (options.manifestCopilot) manifest.copilot = "synthetic bundled copilot";
   await writeFile(
     extractRoot,
     "offline-manifest.json",
-    `${JSON.stringify({ schemaVersion: 1, version: manifestVersion, arch: manifestArch }, null, 2)}\n`,
+    `${JSON.stringify(manifest, null, 2)}\n`,
   );
   await writeFile(extractRoot, "runtime/bin/node", "synthetic bundled node\n", 0o755);
-  await writeFile(extractRoot, "runtime/bin/copilot", "synthetic bundled copilot\n", 0o755);
   await writeFile(extractRoot, "runtime/bin/Copilot Helper", "synthetic spaced path\n", 0o755);
+  await writeFile(
+    extractRoot,
+    "node_modules/@microsoft/copilot-sdk/package.json",
+    `${JSON.stringify({ name: "@microsoft/copilot-sdk", version: "2.0.16" }, null, 2)}\n`,
+  );
+  await writeFile(
+    extractRoot,
+    "node_modules/@microsoft/copilot-sdk/node_modules/koffi/package.json",
+    `${JSON.stringify({ name: "koffi", version: "3.3.8" }, null, 2)}\n`,
+  );
+  await writeFile(
+    extractRoot,
+    `node_modules/@microsoft/copilot-sdk/node_modules/@koromix/koffi-darwin-${arch}/package.json`,
+    `${JSON.stringify({ name: `@koromix/koffi-darwin-${arch}`, version: "3.3.8" }, null, 2)}\n`,
+  );
+  await writeFile(
+    extractRoot,
+    `node_modules/@microsoft/copilot-sdk/node_modules/@koromix/koffi-darwin-${arch}/darwin_${arch}/koffi.node`,
+    "synthetic koffi native module\n",
+  );
+  if (options.runtimeCopilot) {
+    await writeFile(extractRoot, "runtime/bin/copilot", "synthetic bundled copilot\n", 0o755);
+  }
+  if (options.copilotLicense) {
+    await writeFile(extractRoot, "licenses/copilot/LICENSE.md", "synthetic bundled license\n");
+  }
+  for (const relative of options.bundledCopilotPackages ?? []) {
+    await writeFile(extractRoot, relative, "{}\n");
+  }
   await writeFile(
     extractRoot,
     "scripts/install-mac.sh",
@@ -279,8 +309,11 @@ async function createFixture(options = {}) {
     "prompt.md",
     "offline-manifest.json",
     "runtime/bin/node",
-    "runtime/bin/copilot",
     "runtime/bin/Copilot Helper",
+    "node_modules/@microsoft/copilot-sdk/package.json",
+    "node_modules/@microsoft/copilot-sdk/node_modules/koffi/package.json",
+    `node_modules/@microsoft/copilot-sdk/node_modules/@koromix/koffi-darwin-${arch}/package.json`,
+    `node_modules/@microsoft/copilot-sdk/node_modules/@koromix/koffi-darwin-${arch}/darwin_${arch}/koffi.node`,
     "scripts/install-mac.sh",
     "scripts/install.js",
     "scripts/lib/select-node.sh",
@@ -315,7 +348,6 @@ async function createFixture(options = {}) {
   }
 
   await writeFile(fakeBin, "node-arch", nodeArch);
-  await writeFile(fakeBin, "copilot-arch", copilotArch);
   await writeFile(
     fakeBin,
     "payload-paths.txt",
@@ -540,6 +572,36 @@ test("invalid architecture, unsupported platform, checksum tamper, architecture 
     await fsp.rm(badShaFormat.workspace, { recursive: true, force: true });
   }
 
+});
+
+test("bundled Copilot CLI binaries, licenses, packages, and manifest keys are rejected", async () => {
+  for (const [name, options, expected] of [
+    ["runtime binary", { runtimeCopilot: true }, /must not contain bundled Copilot CLI/],
+    ["license", { copilotLicense: true }, /must not contain bundled Copilot CLI licenses/],
+    [
+      "@microsoft runtime package",
+      { bundledCopilotPackages: ["node_modules/@microsoft/copilot-sdk-darwin-arm64/package.json"] },
+      /bundled Copilot CLI dependency/,
+    ],
+    [
+      "@github Copilot package",
+      { bundledCopilotPackages: ["node_modules/@github/copilot/package.json"] },
+      /bundled Copilot CLI dependency/,
+    ],
+    ["manifest key", { manifestCopilot: true }, /manifest must not declare a bundled Copilot CLI/],
+  ]) {
+    const fixture = await createFixture(options);
+    try {
+      const result = runBuilder(fixture);
+      assert.notEqual(result.status, 0, `${name} unexpectedly passed`);
+      assert.match(result.stderr, expected, `${name}: ${result.stderr}`);
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml")),
+      );
+    } finally {
+      await fsp.rm(fixture.workspace, { recursive: true, force: true });
+    }
+  }
 });
 
 test("AppleDouble, .DS_Store, __MACOSX, unsafe archive paths, and out-of-scope payloads are rejected", async () => {

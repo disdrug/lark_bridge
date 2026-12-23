@@ -84,16 +84,11 @@ function fakeLaunchctl() {
 }
 
 async function verifyFixtureCopilot(fixture, executable, onAccepted = () => {}) {
-  const [actual, fakeCopilot, bundledCopilot] = await Promise.all([
+  const [actual, fakeCopilot] = await Promise.all([
     fsp.realpath(executable).catch(() => null),
     fsp.realpath(fixture.fakeCopilot).catch(() => null),
-    fsp.realpath(path.join(fixture.repo, "runtime", "bin", "copilot"))
-      .catch(() => null),
   ]);
-  if (
-    !actual ||
-    (actual !== fakeCopilot && actual !== bundledCopilot)
-  ) {
+  if (!actual || actual !== fakeCopilot) {
     throw new InstallerError(
       "EXECUTABLE_RUN_FAILED",
       "host Copilot is disabled in lifecycle tests",
@@ -286,10 +281,6 @@ async function enableOfflineBundle(
   await Promise.all([
     fsp.writeFile(path.join(repo, "runtime", "bin", "node"), "fixture node\n"),
     fsp.writeFile(
-      path.join(repo, "runtime", "bin", "copilot"),
-      "fixture copilot\n",
-    ),
-    fsp.writeFile(
       path.join(repo, "node_modules", "@microsoft", "copilot-sdk", "index.js"),
       "export default true;\n",
     ),
@@ -334,11 +325,6 @@ async function enableOfflineBundle(
             path: "runtime/bin/node",
             mode: "0755",
           },
-          copilot: {
-            version: "1.0.129",
-            path: "runtime/bin/copilot",
-            mode: "0755",
-          },
         },
         null,
         2,
@@ -346,7 +332,6 @@ async function enableOfflineBundle(
     ),
   ]);
   await fsp.chmod(path.join(repo, "runtime", "bin", "node"), 0o755);
-  await fsp.chmod(path.join(repo, "runtime", "bin", "copilot"), 0o755);
   for (const relativePath of omit) {
     await fsp.rm(path.join(repo, ...relativePath.split("/")), {
       recursive: true,
@@ -637,7 +622,7 @@ test("fresh installs accept omitted or empty allowedOpenIds without selecting an
   }
 });
 
-test("offline install copies bundled runtime and dependencies without npm or a system Copilot", async (t) => {
+test("offline install copies bundled Node and dependencies and records an external Copilot", async (t) => {
   const fixture = await makeFixture(t);
   const launchctl = fakeLaunchctl();
   const checkedCopilotPaths = [];
@@ -647,11 +632,16 @@ test("offline install copies bundled runtime and dependencies without npm or a s
     appSecret: fixture.rawConfig.appSecret,
     workspace: fixture.rawConfig.workspace,
   };
+  const installEnv = {
+    PATH: `${fixture.base}${path.delimiter}${path.dirname(process.execPath)}`,
+    HOME: fixture.home,
+  };
 
   const result = await install(
     fixture.installOptions(launchctl, {
       configMode: { type: "object", raw },
       copilotPath: undefined,
+      env: installEnv,
       verifyCli: (executable) =>
         verifyFixtureCopilot(fixture, executable, (accepted) => {
           checkedCopilotPaths.push(accepted);
@@ -665,9 +655,11 @@ test("offline install copies bundled runtime and dependencies without npm or a s
     serverRestarted: true,
   });
   assert.equal(fixture.npmCalls, 0);
-  assert.deepEqual(checkedCopilotPaths, [
-    path.join(fixture.repo, "runtime", "bin", "copilot"),
-  ]);
+  assert.equal(checkedCopilotPaths.length, 1);
+  assert.equal(
+    await fsp.realpath(checkedCopilotPaths[0]),
+    await fsp.realpath(fixture.fakeCopilot),
+  );
 
   const manifest = await readInstallManifest(fixture.layout.appDir);
   assert.equal(manifest.version, fixture.currentVersion);
@@ -677,14 +669,13 @@ test("offline install copies bundled runtime and dependencies without npm or a s
     path.join(fixture.layout.appDir, "runtime", "bin", "node"),
   );
   assert.equal(
-    manifest.copilotPath,
-    path.join(fixture.layout.appDir, "runtime", "bin", "copilot"),
+    await fsp.realpath(manifest.copilotPath),
+    await fsp.realpath(fixture.fakeCopilot),
   );
   assert.equal(await verifyInstallManifest(fixture.layout.appDir, manifest), true);
   for (const relativePath of [
     "prompt.md",
     "runtime/bin/node",
-    "runtime/bin/copilot",
     "node_modules/@microsoft/copilot-sdk/index.js",
     "node_modules/@larksuiteoapi/node-sdk/index.js",
     "src/memory.js",
@@ -696,6 +687,9 @@ test("offline install copies bundled runtime and dependencies without npm or a s
       true,
     );
   }
+  await assert.rejects(
+    fsp.lstat(path.join(fixture.layout.appDir, "runtime", "bin", "copilot")),
+  );
 
   const config = JSON.parse(
     await fsp.readFile(fixture.layout.configPath, "utf8"),
@@ -714,7 +708,7 @@ test("offline install copies bundled runtime and dependencies without npm or a s
   const status = await collectStatus({
     layout: fixture.layout,
     repoRoot: fixture.repo,
-    env: { PATH: path.dirname(process.execPath), HOME: fixture.home },
+    env: installEnv,
     launchctl,
     posixForbiddenWorkspaceRoots: [],
     uid: process.geteuid(),
@@ -727,6 +721,59 @@ test("offline install copies bundled runtime and dependencies without npm or a s
   assert.equal(status.configValid, true);
   assert.equal(status.nodeOk, true);
   assert.equal(status.copilotOk, true);
+});
+
+test("status ignores legacy managed Copilot paths and resolves an external CLI", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  await enableOfflineBundle(fixture);
+  await install(fixture.installOptions(launchctl));
+
+  const managedCopilotPath = path.join(
+    fixture.layout.appDir,
+    "runtime",
+    "bin",
+    "copilot",
+  );
+  const config = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  config.copilotPath = managedCopilotPath;
+  await fsp.writeFile(
+    fixture.layout.configPath,
+    `${JSON.stringify(config, null, 2)}\n`,
+  );
+  const manifest = await readInstallManifest(fixture.layout.appDir);
+  manifest.copilotPath = managedCopilotPath;
+  await fsp.writeFile(
+    path.join(fixture.layout.appDir, "install-manifest.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+
+  let probedCopilotPath = null;
+  const status = await collectStatus({
+    layout: fixture.layout,
+    env: {
+      PATH: `${fixture.base}${path.delimiter}${path.dirname(process.execPath)}`,
+      HOME: fixture.home,
+    },
+    launchctl,
+    posixForbiddenWorkspaceRoots: [],
+    uid: process.geteuid(),
+    countInstances: () => 1,
+    checkInstalledCopilot: async (_layout, copilotPath) => {
+      probedCopilotPath = copilotPath;
+      return true;
+    },
+    readCopilotVersion: async () => "1.0.129",
+  });
+
+  assert.equal(status.copilotOk, true);
+  assert.equal(status.copilotLoginOk, true);
+  assert.equal(
+    await fsp.realpath(probedCopilotPath),
+    await fsp.realpath(fixture.fakeCopilot),
+  );
 });
 
 test("offline install rejects wrong architecture and incomplete bundles before changing the install", async (t) => {
@@ -743,14 +790,6 @@ test("offline install rejects wrong architecture and incomplete bundles before c
       setup: async (fixture) =>
         enableOfflineBundle(fixture, { omit: ["offline-manifest.json"] }),
       code: "OFFLINE_MANIFEST_MISSING",
-    },
-    {
-      label: "missing bundled Copilot",
-      setup: async (fixture) =>
-        enableOfflineBundle(fixture, {
-          omit: ["runtime/bin/copilot"],
-        }),
-      code: "OFFLINE_BUNDLE_INCOMPLETE",
     },
     {
       label: "missing required runtime module",
@@ -1044,8 +1083,9 @@ test("offline upgrade with no usable CLI fails before stopping the live service"
     (error) => {
       assert.equal(error.code, "COPILOT_NOT_FOUND");
       assert.match(error.message, /npm install -g @github\/copilot/u);
-      assert.match(error.message, /README\.md/u);
-      assert.match(error.message, /copilot login/u);
+      assert.equal(error.message.includes("README.md"), false);
+      assert.equal(error.message.includes("copilot login"), false);
+      assert.equal(error.message.includes("sudo"), false);
       return true;
     },
   );
@@ -1059,22 +1099,25 @@ test("offline upgrade with no usable CLI fails before stopping the live service"
     oldIndex,
   );
 });
-test("online upgrade replaces an offline-managed Copilot path and keeps online install working", async (t) => {
+test("online upgrade replaces a legacy managed Copilot path and keeps online install working", async (t) => {
   const fixture = await makeFixture(t);
   const launchctl = fakeLaunchctl();
   await enableOfflineBundle(fixture);
-  await install(
-    fixture.installOptions(launchctl, {
-      copilotPath: undefined,
-      configMode: {
-        type: "object",
-        raw: {
-          appId: fixture.rawConfig.appId,
-          appSecret: fixture.rawConfig.appSecret,
-          workspace: fixture.rawConfig.workspace,
-        },
-      },
-    }),
+  await install(fixture.installOptions(launchctl));
+
+  const persisted = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  persisted.copilotPath = path.join(
+    fixture.layout.appDir,
+    "runtime",
+    "bin",
+    "copilot",
+  );
+  await fsp.writeFile(
+    fixture.layout.configPath,
+    `${JSON.stringify(persisted, null, 2)}\n`,
+    { mode: 0o600 },
   );
 
   await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);

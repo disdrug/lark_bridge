@@ -21,7 +21,7 @@
 
 ## 安装与绑定
 
-- 本版最终用户分发采用离线 macOS ZIP，包内含 Node、锁定生产依赖和独立 Copilot CLI，源码仓库不存放大包。入口、命令、校验和升级方式以 [离线安装与分发](offline-install.md) 和实际打包交付为准。DMG/PKG 目前只有方案。
+- 用户分发采用 Node、SDK 和生产依赖随包的 ZIP/PKG，不携带 Copilot CLI。已有可用系统 `copilot` 直接复用，缺少时唯一安装命令为 `npm install -g @github/copilot`（需要本机已有 npm，登录按提示另行完成）。入口、校验和升级方式以 [离线安装与分发](offline-install.md) 和实际打包交付为准，`0.1.2` 尚未发布。
 - 使用源码仓库联调时可在仓库执行 `./scripts/install-mac.sh`，先检查 Copilot 登录，再按提示填 App ID、隐藏输入的 App Secret 和工作区。智能体代开终端可加 `--terminal`。
 - 新装不填写本人 `open_id`。可用范围先设为本人，安装完成后由本人发送第一条有效私聊，发送者自动绑定并立即持久化。旧配置中的单值 `allowedOpenIds` 继续沿用。
 - 安装后随登录启动。关闭终端不影响运行，睡眠或注销期间不可用。

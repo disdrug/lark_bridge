@@ -156,7 +156,7 @@ test("interactive install collects config only after preflight succeeds", async 
   });
 });
 
-test("offline interactive install prefers a usable system Copilot over bundled", async () => {
+test("interactive install uses a detected system Copilot CLI", async () => {
   const layout = createLayout("/Users/alice");
   const prompts = [];
   const checked = [];
@@ -167,9 +167,6 @@ test("offline interactive install prefers a usable system Copilot over bundled",
   const raw = await prepareInteractiveConfig({
     layout,
     resolveAutoCopilots: async () => ["/opt/homebrew/bin/copilot"],
-    bundledCopilotPath: "/Volumes/LarkBridge/runtime/bin/copilot",
-    configuredCopilotPath:
-      "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
     verifyCli: async () => true,
     ask: async (prompt) => {
       prompts.push(prompt);
@@ -184,54 +181,53 @@ test("offline interactive install prefers a usable system Copilot over bundled",
 
   assert.deepEqual(checked, ["/opt/homebrew/bin/copilot"]);
   assert.deepEqual(prompts, [
+    "Copilot CLI absolute path (blank to auto-detect): ",
     "Feishu/Lark app ID: ",
     "使用指定的 Copilot 工作区？[Y/n] ",
   ]);
   assert.equal(raw.copilotPath, "/opt/homebrew/bin/copilot");
 });
 
-test("offline interactive install falls back to bundled when the system CLI cannot start", async () => {
+test("interactive install respects an explicit CLI path without falling back", async () => {
   const layout = createLayout("/Users/alice");
+  const explicitPath = "/Applications/Copilot/copilot";
   const checked = [];
-  const bundled = "/Volumes/LarkBridge/runtime/bin/copilot";
-  const raw = await prepareInteractiveConfig({
-    layout,
-    resolveAutoCopilots: async () => ["/opt/homebrew/bin/copilot"],
-    bundledCopilotPath: bundled,
-    configuredCopilotPath:
-      "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
-    verifyCli: async (candidate) => {
-      if (candidate !== bundled) {
-        throw new InstallerError("EXECUTABLE_RUN_FAILED", "broken system CLI");
-      }
+  await assert.rejects(
+    prepareInteractiveConfig({
+      layout,
+      resolveAutoCopilots: async () => ["/opt/homebrew/bin/copilot"],
+      resolveSuppliedExecutable: (candidate) => candidate,
+      verifyCli: async (candidate) => {
+        checked.push(candidate);
+        throw new InstallerError("EXECUTABLE_RUN_FAILED", "broken explicit CLI");
+      },
+      preflightCopilotAuth: async () => {
+        throw new Error("authentication must not run for a broken executable");
+      },
+      ask: async () => explicitPath,
+    }),
+    (error) => {
+      assert.equal(error.code, "COPILOT_NOT_FOUND");
+      assert.match(error.message, /npm install -g @github\/copilot/u);
+      assert.equal(error.message.includes("copilot login"), false);
       return true;
     },
-    ask: async (prompt) =>
-      prompt === "Feishu/Lark app ID: " ? "cli_unit_valid" : "n",
-    askSecret: async () => "unit_secret_valid",
-    preflightCopilotAuth: async (copilotPath) => {
-      checked.push(copilotPath);
-      return { authenticated: true, version: "1.0.129" };
-    },
-  });
-
-  assert.deepEqual(checked, [bundled]);
-  assert.equal(
-    raw.copilotPath,
-    "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
   );
+  assert.deepEqual(checked, [explicitPath]);
 });
 
-test("offline interactive install reports install and login guidance when no CLI is usable", async () => {
+test("interactive install reports install-only guidance when no system Copilot CLI exists", async () => {
   const layout = createLayout("/Users/alice");
   const prompts = [];
   await assert.rejects(
     prepareInteractiveConfig({
       layout,
       resolveAutoCopilots: async () => [],
-      bundledCopilotPath: "/Volumes/LarkBridge/runtime/bin/copilot",
       verifyCli: async () => {
-        throw new InstallerError("EXECUTABLE_RUN_FAILED", "broken bundled CLI");
+        throw new Error("verification must not run without a candidate");
+      },
+      preflightCopilotAuth: async () => {
+        throw new Error("authentication must not run without a candidate");
       },
       ask: async (prompt) => {
         prompts.push(prompt);
@@ -241,12 +237,13 @@ test("offline interactive install reports install and login guidance when no CLI
     (error) => {
       assert.equal(error.code, "COPILOT_NOT_FOUND");
       assert.match(error.message, /npm install -g @github\/copilot/u);
-      assert.match(error.message, /README\.md/u);
-      assert.match(error.message, /copilot login/u);
+      assert.equal(error.message.includes("README.md"), false);
+      assert.equal(error.message.includes("copilot login"), false);
+      assert.equal(error.message.includes("sudo"), false);
       return true;
     },
   );
-  assert.deepEqual(prompts, []);
+  assert.deepEqual(prompts, ["Copilot CLI absolute path (blank to auto-detect): "]);
 });
 
 test("Copilot selection skips a broken system candidate before trying a usable one", async () => {
@@ -259,23 +256,12 @@ test("Copilot selection skips a broken system candidate before trying a usable o
         runtimePath: "/opt/homebrew/bin/copilot",
         configuredPath: "/opt/homebrew/bin/copilot",
         explicit: false,
-        fromBundle: false,
       },
       {
         sourcePath: "/Users/alice/.local/bin/copilot",
         runtimePath: "/Users/alice/.local/bin/copilot",
         configuredPath: "/Users/alice/.local/bin/copilot",
         explicit: false,
-        fromBundle: false,
-      },
-      {
-        sourcePath: "/Volumes/LarkBridge/runtime/bin/copilot",
-        runtimePath:
-          "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
-        configuredPath:
-          "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
-        explicit: false,
-        fromBundle: true,
       },
     ],
     {

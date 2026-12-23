@@ -54,7 +54,7 @@
 先由员工确认使用哪一种介质：
 
 - **GitHub 预发布 PKG（0.1.2 内测）**：已有 `0.1.0` 用户优先使用仓库 README 的固定 SHA-256 一键命令，或双击已核对来源和 SHA-256 的 `LarkBridge-0.1.2-macos-<arch>.pkg`。系统安装器只把只读应用包安装到 `/Applications/LarkBridge.app`，仍须员工手动完成系统审批，PKG 不会自动切换用户域运行副本或 LaunchAgent。PKG 未签名、未公证，可能被 Gatekeeper 或公司设备策略拦截。
-- **离线 macOS ZIP**：由打包工具按架构生成，包内带 Node、锁定生产依赖和独立 Copilot CLI，源码仓库不存放大包。安装入口和具体命令只在打包产物落盘并确认后使用。不要自行拼接 ZIP、手工复制 Node 或用 npm 在线替代离线包。
+- **离线 macOS ZIP**：由打包工具按架构生成，包内带 Node、锁定生产依赖和 SDK，不携带 Copilot CLI，源码仓库不存放大包。安装入口和具体命令只在打包产物落盘并确认后使用。不要自行拼接 ZIP、手工复制 Node 或用 npm 在线替代离线包。
 - **源码仓库安装**：开发或内部联调使用，目标 Mac 需要已有 Node、npm 和已登录的本地 Copilot CLI。
 
 PKG 的升级边界由本文件后续“升级处理”规定。离线 ZIP 的入口、校验、覆盖升级和失败回退以 [离线安装与分发](offline-install.md) 与最终打包交付为准。DMG 尚未交付。
@@ -69,24 +69,22 @@ copilot --version
 
 判定条件：
 
-- 未配置显式外部 `copilotPath` 时，自动选择顺序为本机已安装的 `copilot`、包内副本。优先复用已有且 `copilot --version` 正常的正式 CLI，不重复安装。
-- 显式外部 `copilotPath` 严格生效。该路径失效、启动失败或认证不满足时，安装会提示用户修正或清除该配置，不会静默改用其他候选；清除后，系统 CLI 不可用才会自动回退到其他系统候选或包内副本。
-- 源码安装时 Node.js 必须为 `22.12.0` 或更高版本。安装 PKG 本身不要求预装 Node 或 npm。
+- 用户已有且 `copilot --version` 正常的正式 CLI 直接复用，不重复安装。ZIP 与 PKG 只携带 Node、SDK 和生产依赖，不携带 Copilot CLI。
+- 显式外部 `copilotPath` 严格生效；路径失效、启动失败或认证不满足时，安装提示修正或清除，不会静默改用其他路径。清除后只重新探测本机系统 `copilot`。
+- 安装器在停止旧服务前检查当前 CLI 的可用性、协议和登录；任一检查失败时不得停止现有可用服务或破坏已有配置。
+- 源码安装时 Node.js 必须为 `22.12.0` 或更高版本。PKG 与 ZIP 安装本身不要求预装 Node 或 npm。
 - 运行时必须支持项目要求的协议 4，并由员工本人完成本机持久登录，不依赖临时 shell 环境变量中的令牌。
-- Copilot 使用最终选用的 CLI 当前模型、推理参数、配置、工具和可用性。安装智能体不得固定、替换或猜测模型，也不得通过改全局配置绕过模型不可用。
-- 离线 ZIP 不得因为包内附带运行时，就绕过 Copilot 登录和协议检查。
+- Copilot 使用系统 CLI 当前模型、推理参数、配置、工具和可用性。安装智能体不得固定、替换或猜测模型，也不得通过改全局配置绕过模型不可用。
 
-若 `copilot --version` 缺失、启动失败或协议/登录不满足，由员工本人在普通用户环境执行官方 npm 安装，再复核版本并登录：
+若 `copilot --version` 缺失，且本机已有 npm，由员工本人在普通用户环境运行唯一安装命令：
 
 ```bash
 npm install -g @github/copilot
-copilot --version
-copilot login
 ```
 
-完成后重新打开 `/Applications/LarkBridge.app`；源码仓库或离线解包目录重新运行 `./scripts/install-mac.sh`。不得使用 `sudo`，安装智能体不得代替员工修改全局 npm。该 npm 兜底只安装系统 Copilot CLI，不替换离线包或其运行时载荷。
+安装后单独运行 `copilot --version` 复核版本，再按第二步处理登录。不得使用 `sudo`，安装智能体不得代替员工修改全局 npm。npm 是该前置条件所需的现有工具，未对所有 Intel 版本完成实测，不承诺覆盖所有 Intel 版本兼容性。
 
-本次 Intel macOS 15 原生实测中，包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止，内置 Copilot 未通过，不能记为可用。npm 当前默认版本 `1.0.129` 也已有 Intel 启动失败报告。官方 issue [#5782](https://github.com/github/copilot-cli/issues/5782#issuecomment-7798561041) 的社区报告可用 `npm install -g @github/copilot@1.0.127` 作为可选 Intel 兜底；issue [#5827](https://github.com/github/copilot-cli/issues/5827) 报告 `1.0.129` 与 `1.0.130-1` 仍崩溃。该版本只是社区兼容线索，不作兼容保证，使用后仍须完成版本、登录、协议和状态检查。
+GitHub 托管 Intel macOS 15 第 2 次构建的旧候选曾携带 `runtime/bin/copilot`，PKG 安装和随包 Node 启动成功，但 Copilot 启动报 `dyld: ... unsupported thread-local, larger than 4GB` 并以退出码 `134` 中止。个人 Mac 为 arm64 且系统 Copilot 可用，首次测试 `351/367` 的两类问题已在 `92e738d` 修复并复测中。当前方案不再打包 Copilot CLI，仍需完成个人 Mac 复测。
 
 官方链接：
 
@@ -145,7 +143,7 @@ LarkBridge 配置、状态、日志和 plist 均不得保存 Copilot 令牌。
 
 ### 使用离线 ZIP 时
 
-本版生成器已落盘，`0.1.2` 的真实 ZIP 位于 `artifacts/offline/` 时可直接按 [离线安装与分发](offline-install.md) 分发。先确认介质来源、目标架构和版本属于 `0.1.2`，再核对 `lark-bridge-mac-0.1.2-macos-<arch>.zip.sha256`。目标 Mac 上使用 `ditto` 解包，进入 `LarkBridge/` 后校验 `SHA256SUMS`，再运行或双击 `安装.command`。不要自行拼接 ZIP、替换包内运行时或让员工安装未确认的入口。
+本版生成器已落盘，`0.1.2` 的真实 ZIP 位于 `artifacts/offline/` 时可直接按 [离线安装与分发](offline-install.md) 分发。先确认介质来源、目标架构和版本属于 `0.1.2`，再核对 `lark-bridge-mac-0.1.2-macos-<arch>.zip.sha256`。目标 Mac 上使用 `ditto` 解包，进入 `LarkBridge/` 后校验 `SHA256SUMS`，再运行或双击 `安装.command`。不要自行拼接 ZIP、替换包内运行时或让员工安装未确认的入口。npm 只用于用户侧安装系统 Copilot CLI，不替代 ZIP/PKG 载荷。
 
 ### 使用源码仓库时
 
@@ -242,6 +240,7 @@ plutil -extract CFBundleShortVersionString raw -o - /Applications/LarkBridge.app
 - 系统安装完成后，常规流程是打开应用一次。已有规范配置会沿用，全新用户按提示初始化。已有配置的 Agent 可用普通用户 `install-mac.sh --upgrade` 与状态核验作为等价步骤，二者择一。
 - 升级会保留规范配置、工作区、绑定身份、用户数据、状态、记忆、日志和 LaunchAgent。旧 `inbox` 不迁移，新附件只写 `lark_file`。
 - 用户域升级只能在确认 `/Applications/LarkBridge.app` 已是 `0.1.2` 后执行。不能用 `0.1.0` 应用内脚本升级到 `0.1.2`，也不能把 PKG 安装当作已经完成用户域升级。
+- 旧安装或新版预检失败时不得停止现有服务。升级必须先验证外部或系统 Copilot CLI 的可用性、协议和登录，再切换用户域副本与 LaunchAgent。
 - 升级严禁 `--uninstall`、`reset` 和 `--purge`。`--purge` 会删除规范配置、状态和运行数据，不属于升级步骤，也不是签名或 Gatekeeper 拦截的修复方法。
 - PKG 未签名、未公证。不得修改隔离属性、关闭 Gatekeeper、放宽 TLS、使用 `sudo` 或绕开组织设备策略。系统安全拦截必须由员工或 IT 按正规策略处理。
 - 飞书后台菜单从旧推送事件改为可切换菜单“发送文字”。旧菜单故障交给 [旧菜单按钮链路诊断](button-diagnosis.md) 处理。
