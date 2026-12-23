@@ -1,6 +1,6 @@
 {
   "name": "lark-bridge-mac",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "User-level Lark private-chat bridge to an existing GitHub Copilot CLI session.",
   "type": "module",

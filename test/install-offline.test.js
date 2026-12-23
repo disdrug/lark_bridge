@@ -15,7 +15,7 @@ import {
 
 const BASE_MANIFEST = {
   schemaVersion: 1,
-  version: "0.1.1",
+  version: "0.1.2",
   arch: "arm64",
   platform: "darwin",
   rootDirectory: "LarkBridge",
@@ -33,11 +33,11 @@ const BASE_MANIFEST = {
 
 test("offline manifest validates the pack contract and package version", () => {
   const parsed = parseOfflineManifest(JSON.stringify(BASE_MANIFEST), {
-    expectedVersion: "0.1.1",
+    expectedVersion: "0.1.2",
   });
   assert.deepEqual(parsed, {
     schemaVersion: 1,
-    version: "0.1.1",
+    version: "0.1.2",
     arch: "arm64",
     platform: "darwin",
     rootDirectory: "LarkBridge",
@@ -55,7 +55,7 @@ test("offline manifest validates the pack contract and package version", () => {
     () =>
       parseOfflineManifest(
         JSON.stringify({ ...BASE_MANIFEST, version: "0.1.0" }),
-        { expectedVersion: "0.1.1" },
+        { expectedVersion: "0.1.2" },
       ),
     (error) => error.code === "OFFLINE_VERSION_MISMATCH",
   );

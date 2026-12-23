@@ -1,6 +1,6 @@
 # LarkBridge 离线安装与分发方案
 
-- 基线：`lark_bridge_mac@ee2dc61`，分发版本 `0.1.1`
+- 基线：`lark_bridge_mac@ee2dc61`，分发版本 `0.1.2`
 - 调研/实施日期：2026-12-23
 - 范围：macOS arm64 与 x64；本阶段实现 ZIP 打包工具和离线测试，DMG/PKG 仅做方案调研，不生成安装包。
 - 已确认决策：保留现有外部 Copilot CLI 子进程架构；ZIP 内同时携带 Node、独立 Copilot CLI 和已安装的项目生产依赖；源码仓库只提交生成器、测试、脚本入口和文档，不提交大包。
@@ -10,8 +10,8 @@
 
 `scripts/build-offline.js` 在开发机生成两个架构的 ZIP：
 
-- `artifacts/offline/lark-bridge-mac-0.1.1-macos-arm64.zip`
-- `artifacts/offline/lark-bridge-mac-0.1.1-macos-x64.zip`
+- `artifacts/offline/lark-bridge-mac-0.1.2-macos-arm64.zip`
+- `artifacts/offline/lark-bridge-mac-0.1.2-macos-x64.zip`
 - 每个 ZIP 同级生成 `<zip-name>.sha256`。
 
 打包器固定以下官方运行时来源：
@@ -104,12 +104,12 @@ exec "$SCRIPT_DIR/scripts/install-mac.sh" "$@"
 ```json
 {
   "schemaVersion": 1,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "arch": "arm64",
   "platform": "darwin",
   "rootDirectory": "LarkBridge",
   "artifact": {
-    "name": "lark-bridge-mac-0.1.1-macos-arm64.zip",
+    "name": "lark-bridge-mac-0.1.2-macos-arm64.zip",
     "format": "zip"
   },
   "node": {
@@ -160,7 +160,7 @@ exec "$SCRIPT_DIR/scripts/install-mac.sh" "$@"
 
 说明：
 
-- `version`、ZIP 文件名和 manifest 均动态读取 `package.json` 的 `0.1.1`；构建前还会确认 `package.json`、`package-lock.json` 顶层和根包版本一致。
+- `version`、ZIP 文件名和 manifest 均动态读取 `package.json` 的 `0.1.2`；构建前还会确认 `package.json`、`package-lock.json` 顶层和根包版本一致。
 - `node.version` 和 `copilot.version` 为不带前缀 `v` 的版本字符串；`path` 始终是相对 `LarkBridge/` 的 POSIX 路径。
 - `files` 列出除 `offline-manifest.json` 和 `SHA256SUMS` 自身外的全部载荷文件；`mode` 是该条目权限的十进制数，`modeOctal` 用于人工核对。
 - `SHA256SUMS` 采用 macOS `shasum` 兼容格式 `<64位哈希><两个空格><相对路径>`，并包含 `offline-manifest.json`，不包含 `SHA256SUMS` 自身。
@@ -171,13 +171,13 @@ exec "$SCRIPT_DIR/scripts/install-mac.sh" "$@"
 
 ```bash
 cd artifacts/offline
-shasum -a 256 -c lark-bridge-mac-0.1.1-macos-arm64.zip.sha256
+shasum -a 256 -c lark-bridge-mac-0.1.2-macos-arm64.zip.sha256
 ```
 
 在目标 Mac 上推荐用 `ditto` 解包，以保留符号/权限和扩展属性：
 
 ```bash
-ditto -x -k lark-bridge-mac-0.1.1-macos-arm64.zip .
+ditto -x -k lark-bridge-mac-0.1.2-macos-arm64.zip .
 cd LarkBridge
 shasum -a 256 -c SHA256SUMS
 ./安装.command
@@ -187,7 +187,7 @@ shasum -a 256 -c SHA256SUMS
 只查看 ZIP 结构而不解包：
 
 ```bash
-unzip -l lark-bridge-mac-0.1.1-macos-arm64.zip
+unzip -l lark-bridge-mac-0.1.2-macos-arm64.zip
 ```
 
 注意：从浏览器、聊天软件或邮件下载的未签名 ZIP 可能触发 Gatekeeper 隔离；这是签名/公证问题，不是 `SHA256SUMS` 能消除的权限限制。

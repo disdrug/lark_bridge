@@ -32,7 +32,7 @@ function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
-async function createFixture({ version = "0.1.1" } = {}) {
+async function createFixture({ version = "0.1.2" } = {}) {
   const workspace = await fsp.mkdtemp(path.join(os.tmpdir(), "lark offline 中文 "));
   const sourceRoot = path.join(workspace, "source");
   const inputsRoot = path.join(workspace, "inputs");
@@ -159,16 +159,41 @@ async function createFixture({ version = "0.1.1" } = {}) {
   };
 }
 
-test("package and lockfile versions are 0.1.1", async () => {
+test("package, lockfile, README, and downloader share the 0.1.2 release version", async () => {
   const packageJson = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package.json"), "utf8"));
   const lock = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package-lock.json"), "utf8"));
-  assert.equal(packageJson.version, "0.1.1");
-  assert.equal(lock.version, "0.1.1");
-  assert.equal(lock.packages[""].version, "0.1.1");
+  const version = packageJson.version;
+  assert.equal(version, "0.1.2");
+  assert.equal(lock.version, version);
+  assert.equal(lock.packages[""].version, version);
+
+  const downloaderBytes = await fsp.readFile(
+    path.join(REPO_ROOT_FROM_TEST, "scripts", "download-pkg.sh"),
+  );
+  const downloader = downloaderBytes.toString("utf8");
+  assert.ok(downloader.includes(`RELEASE_TAG="v${version}"`));
+  assert.ok(downloader.includes(`RELEASE_VERSION="${version}"`));
+
+  const readme = await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "README.md"), "utf8");
+  assert.ok(readme.startsWith(`# LarkBridge for Mac ${version}`));
+  assert.ok(
+    readme.includes(
+      `https://github.com/disdrug/lark_bridge/releases/download/v${version}/download-pkg.sh`,
+    ),
+  );
+  for (const asset of [
+    `LarkBridge-${version}-macos-arm64.pkg`,
+    `LarkBridge-${version}-macos-x64.pkg`,
+    `lark-bridge-mac-${version}-macos-arm64.zip`,
+    `lark-bridge-mac-${version}-macos-x64.zip`,
+  ]) {
+    assert.ok(readme.includes(asset), `README is missing ${asset}`);
+  }
+  assert.ok(readme.includes(`'${sha256(downloaderBytes)}'`), "README downloader pin is stale");
 });
 
 test("offline builder creates deterministic arm64 and x64 archives with strict whitelist and manifest", async () => {
-  const fixture = await createFixture({ version: "0.1.1" });
+  const fixture = await createFixture({ version: "0.1.2" });
   try {
     const result = await buildOfflineArtifacts({
       sourceRoot: fixture.sourceRoot,
@@ -179,12 +204,12 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
       stageDependencies: fixture.stageDependencies,
     });
 
-    assert.equal(result.version, "0.1.1");
+    assert.equal(result.version, "0.1.2");
     assert.equal(result.artifacts.length, 2);
     assert.deepEqual(result.artifacts.map((artifact) => artifact.arch), ["arm64", "x64"]);
 
     for (const artifact of result.artifacts) {
-      const expectedName = `lark-bridge-mac-0.1.1-macos-${artifact.arch}.zip`;
+      const expectedName = `lark-bridge-mac-0.1.2-macos-${artifact.arch}.zip`;
       assert.equal(path.basename(artifact.zipPath), expectedName);
       assert.deepEqual(await inspectZip(artifact.zipPath), await inspectZip(artifact.zipPath));
 
@@ -245,7 +270,7 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
         (await readZipEntry(artifact.zipPath, entries, "LarkBridge/offline-manifest.json")).toString("utf8"),
       );
       assert.equal(manifest.schemaVersion, 1);
-      assert.equal(manifest.version, "0.1.1");
+      assert.equal(manifest.version, "0.1.2");
       assert.equal(manifest.arch, artifact.arch);
       assert.equal(manifest.platform, "darwin");
       assert.equal(manifest.rootDirectory, "LarkBridge");

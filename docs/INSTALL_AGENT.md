@@ -1,18 +1,33 @@
-# 员工智能体安装指引（0.1.1）
+# 员工智能体安装与升级指引（0.1.2）
 
-本文件用于指导员工本机上的智能体协助安装 LarkBridge for Mac `0.1.1`。它不是开发任务书，不授权修改产品范围、PRD、代码、测试、脚本、依赖或他人的文件。
+本文件用于指导员工本机上的 Codex、Copilot 等智能体协助安装 LarkBridge for Mac `0.1.2`，并把已有 `0.1.0` 用户升级到 `0.1.2`。它不是开发任务书，不授权修改产品范围、PRD、代码、测试、脚本、依赖或他人的文件。
+
+## 一句话升级入口
+
+员工在只有 `0.1.0` 旧目录或没有本地仓库的电脑上，对 Codex 或 Copilot 说下面一句话即可触发升级：
+
+> 更新 Lark Bridge 到 0.1.2，先读取 https://github.com/disdrug/lark_bridge/blob/main/README.md 并严格按其中固定校验流程下载和打开 PKG，等我在系统安装器中确认完成后打开 `/Applications/LarkBridge.app` 一次，或改用 README 中面向本机 Agent 的普通用户 `install-mac.sh --upgrade` 与状态核验步骤，保留已有规范配置、工作区、绑定身份和 LaunchAgent，不要使用 `--purge`。
+
+智能体应把“更新 Lark Bridge”解释为把当前用户升级到 `0.1.2`，不得解释为卸载、重置、清理配置或运行 `--purge`。即使本机存在 `0.1.0` 旧目录，也必须以 GitHub 线上当前仓库 README 为准：
+
+1. 读取 `https://github.com/disdrug/lark_bridge/blob/main/README.md`，原样执行其中经固定 SHA-256 校验的 macOS 一键命令。不要依赖旧目录文档，不要自行拼接下载地址，不要把 `curl` 输出直接交给 shell，也不要改成 `--download-only`。
+2. 一键命令只下载、校验并打开 macOS 系统安装器。员工必须在系统安装器中手动点击并完成系统要求的审批。智能体不得声称下载命令会自动安装或绕过 Gatekeeper。
+3. 等待系统安装器真正完成。PKG 只安装 `/Applications/LarkBridge.app`。
+4. 常规流程是打开 `/Applications/LarkBridge.app` 一次。已有规范配置会沿用原配置，无需重填；全新用户按提示初始化。
+5. 对已有配置的老用户，本机 Agent 可用普通用户命令行等价步骤替代第 4 步：运行应用内 `install-mac.sh --upgrade`，成功后运行应用内 `status-mac.sh` 核验。打开应用一次和运行命令行等价步骤二选一，不要重复执行。员工也可以自行复制这一条升级命令。
 
 ## 安装目标
 
 在当前登录的普通用户 Mac 上安装用户级 LaunchAgent `com.larkbridge.mac`，并确认：
 
-- 安装副本位于 `~/Library/Application Support/LarkBridgeMac/app`。
+- 使用 GitHub PKG 时，系统安装器把只读应用包安装到 `/Applications/LarkBridge.app`，真实载荷根目录为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`。
+- 用户域安装副本位于 `~/Library/Application Support/LarkBridgeMac/app`。
 - 规范配置位于 `~/Library/Application Support/LarkBridgeMac/config.json`。
 - 用户级 LaunchAgent 位于 `~/Library/LaunchAgents/com.larkbridge.mac.plist`。
 - 日志目录位于 `~/Library/Logs/LarkBridgeMac`。
 - 桥接只有一个运行实例。
 - 配置、工作区、Copilot 登录前提和运行状态通过检查。
-- 新装保持未绑定状态，等待本人在飞书私聊发送第一条有效消息完成自动绑定。
+- 新装保持未绑定状态，等待本人在飞书私聊发送第一条有效消息完成自动绑定。已有 `0.1.0` 配置升级后继续沿用原应用、身份绑定、工作区和用户数据。
 
 安装完成后，向员工交接安全、准确的使用说明。不要索取、展示、记录或转发任何秘密。
 
@@ -27,18 +42,22 @@
 5. 修改源码、脚本、测试、依赖、锁文件、Git 历史、PRD 或其他人的文件。
 6. 关闭 TLS 校验、放宽目录权限、改用未锁定依赖、运行原生编译或绕过安装器检查。
 7. 修改桥接权限策略，绕过 `managedApprovalRequired`、沙箱绕过阻止或未授权文件回传拒绝，或添加 `--allow-all-tools`、`--yolo` 等额外参数。
-8. 在未经员工明确要求时卸载、使用 `--purge`、删除工作区或清理用户文件。
+8. 升级过程中严禁执行卸载、`reset` 或 `--purge`，也不得删除工作区、用户记忆、状态、日志或用户文件。只有员工另行明确提出清理要求时，才可进入独立的确认与清理流程。
 9. 把桥接或本机 Copilot 描述为 Office/图片解析器。桥接没有内置 Office/图片解析，完整 Agent 能否处理取决于本机 Copilot CLI 和已授权工具。
 10. 复述已经暴露的凭据。发现真实 `appSecret` 等进入聊天、代码或工单时，立即停止安装并提醒员工在开发者后台重置或撤销授权。
+11. 宣称下载命令会代替员工点击系统安装器、自动完成系统审批或绕过 Gatekeeper。系统安装器、管理员审批和组织设备策略必须由用户按正规流程处理。
+12. 把已安装的 `0.1.0` 应用内旧脚本当作 `0.1.2` 升级载荷。旧文件只能重复旧版行为，必须先安装新版 PKG，之后才可使用新版应用内脚本修复用户域安装。
+13. 以 root 身份运行应用、安装器脚本、状态脚本或 `--upgrade`。系统和用户域升级必须保持当前登录普通用户身份，不得通过 `sudo` 模拟员工身份。
 
 ## 第一步：确认分发介质与运行前提
 
 先由员工确认使用哪一种介质：
 
-- **离线 macOS ZIP**：本版选定的最终用户分发方式，由打包工具按架构生成，包内带 Node、锁定生产依赖和独立 Copilot CLI，源码仓库不存放大包。安装入口和具体命令只在打包产物落盘并确认后使用。不要自行拼接 ZIP、手工复制 Node 或用 npm 在线替代离线包。
+- **GitHub 预发布 PKG（0.1.2 内测）**：已有 `0.1.0` 用户优先使用仓库 README 的固定 SHA-256 一键命令，或双击已核对来源和 SHA-256 的 `LarkBridge-0.1.2-macos-<arch>.pkg`。系统安装器只把只读应用包安装到 `/Applications/LarkBridge.app`，仍须员工手动完成系统审批，PKG 不会自动切换用户域运行副本或 LaunchAgent。PKG 未签名、未公证，可能被 Gatekeeper 或公司设备策略拦截。
+- **离线 macOS ZIP**：由打包工具按架构生成，包内带 Node、锁定生产依赖和独立 Copilot CLI，源码仓库不存放大包。安装入口和具体命令只在打包产物落盘并确认后使用。不要自行拼接 ZIP、手工复制 Node 或用 npm 在线替代离线包。
 - **源码仓库安装**：开发或内部联调使用，目标 Mac 需要已有 Node、npm 和已登录的本地 Copilot CLI。
 
-离线包的入口、校验、覆盖升级和失败回退以 [离线安装与分发](offline-install.md) 与最终打包交付为准。DMG 和 PKG 目前只有方案，不能当作已交付安装包。
+PKG 的升级边界由本文件后续“升级处理”规定。离线 ZIP 的入口、校验、覆盖升级和失败回退以 [离线安装与分发](offline-install.md) 与最终打包交付为准。DMG 尚未交付。
 
 源码安装前运行不含秘密的检查：
 
@@ -96,11 +115,30 @@ LarkBridge 配置、状态、日志和 plist 均不得保存 Copilot 令牌。
 
 智能体可确认规范配置是否存在，或确认员工是否提供 `--config` 的本地绝对路径，但不得打开、搜索、打印或转述配置内容。
 
-## 第四步：运行安装器
+## 第四步：运行安装器与升级
+
+### 使用 GitHub 发布 PKG 时
+
+已有 `0.1.0` 用户升级和全新用户安装都使用仓库 README 顶部的一键命令。智能体必须原样使用 README 中的固定 tag、URL、脚本 SHA-256 和 `shasum -a 256 -c -` 校验，不要自行拼接或简化命令。`download-pkg.sh` 会识别物理芯片、下载对应 PKG 和同名 `.pkg.sha256`、验证摘要并调用系统 `open`；下载或校验失败不会打开安装器。`--download-only` 只用于测试下载，不会升级。
+
+已手动取得并核对来源与 SHA-256 的 `LarkBridge-0.1.2-macos-<arch>.pkg` 也可以直接在 Finder 双击。它和 README 一键命令最终都进入 macOS 系统安装器，不会绕过系统审批。
+
+系统安装器打开后，智能体应等待员工手动点击并完成审批。PKG 只更新 `/Applications/LarkBridge.app`，不会自动替换用户域运行副本、规范配置或 LaunchAgent。系统安装器完成后：
+
+- **常规流程**：打开 `/Applications/LarkBridge.app` 一次。已有有效规范配置会按现有启动入口自动 preserve，不重复填写；全新用户按提示完成初始化。智能体不得代填秘密。
+- **Agent 命令行等价**：对已有规范配置的老用户，Agent 可用下面命令替代打开应用一次，成功后运行状态脚本核验。不要既打开应用又再次执行升级命令。
+
+```bash
+/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade
+```
+
+该命令以当前普通用户运行，直接使用已安装的 `0.1.2` 应用载荷，更新用户运行副本与 LaunchAgent，不重复填写配置，并保留工作区、绑定身份、用户数据、记忆、状态和日志。成功后按“第五步”核验。员工可自行复制这一条升级命令。全新用户没有可升级配置，应打开应用初始化，不运行 `--upgrade`。
+
+如果 `/Applications/LarkBridge.app` 仍是 `0.1.0`，运行旧脚本只会重复旧版，不能替代安装 `0.1.2` PKG。PKG 未签名、未公证，Gatekeeper 或公司策略拦截时必须停止并按组织流程处理。升级不得运行 `--uninstall`、`reset` 或 `--purge`。
 
 ### 使用离线 ZIP 时
 
-本版生成器已落盘，`0.1.1` 的真实 ZIP 位于 `artifacts/offline/` 时可直接按 [离线安装与分发](offline-install.md) 分发。先确认介质来源、目标架构和版本属于 `0.1.1`，再核对 `lark-bridge-mac-0.1.1-macos-<arch>.zip.sha256`。目标 Mac 上使用 `ditto` 解包，进入 `LarkBridge/` 后校验 `SHA256SUMS`，再运行或双击 `安装.command`。不要自行拼接 ZIP、替换包内运行时或让员工安装未确认的入口。
+本版生成器已落盘，`0.1.2` 的真实 ZIP 位于 `artifacts/offline/` 时可直接按 [离线安装与分发](offline-install.md) 分发。先确认介质来源、目标架构和版本属于 `0.1.2`，再核对 `lark-bridge-mac-0.1.2-macos-<arch>.zip.sha256`。目标 Mac 上使用 `ditto` 解包，进入 `LarkBridge/` 后校验 `SHA256SUMS`，再运行或双击 `安装.command`。不要自行拼接 ZIP、替换包内运行时或让员工安装未确认的入口。
 
 ### 使用源码仓库时
 
@@ -141,19 +179,28 @@ IT 已通过安全渠道准备本地配置时，可由员工指定绝对路径�
 
 规范配置已经存在且未传 `--config` 时，安装器默认保留现有配置并升级安装副本，不重新询问配置。
 
-## 第五步：检查安装与绑定状态
+## 第五步：检查安装、升级与绑定状态
 
-在源码仓库目录或离线 ZIP 解包后的 `LarkBridge/` 目录运行：
+PKG 升级先用只读 plist 检查系统应用版本，再运行已安装应用内的状态入口：
+
+```bash
+plutil -extract CFBundleShortVersionString raw -o - /Applications/LarkBridge.app/Contents/Info.plist
+/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/status-mac.sh
+```
+
+系统安装器完成后，第一项应输出 `0.1.2`。在打开应用一次或运行 Agent 命令行等价步骤后，第二项应说明用户域安装版本、LaunchAgent 和运行状态。不要用旧版本应用内状态脚本判断新版用户域升级结果。
+
+源码仓库或离线 ZIP 解包后的 `LarkBridge/` 目录继续运行：
 
 ```bash
 ./scripts/status-mac.sh
 ```
 
-离线包的脚本会优先使用包内 Node。状态返回 `0` 为健康、`2` 为降级、`3` 为未安装、`1` 为参数或环境错误，并输出一行 JSON。
+包内脚本会优先使用包内 Node。状态返回 `0` 为健康、`2` 为降级、`3` 为未安装、`1` 为参数或环境错误，并输出一行 JSON。
 
 只向员工汇报安全字段：
 
-- 已安装或未安装、安装版本。
+- 系统应用版本，以及用户域已安装或未安装、安装版本。
 - LaunchAgent 是否加载、是否单实例。
 - Node 和 Copilot CLI 探测结果。
 - Copilot 登录前提是否满足。
@@ -164,7 +211,7 @@ IT 已通过安全渠道准备本地配置时，可由员工指定绝对路径�
 
 不要把完整配置、消息正文、附件名、完整 `open_id`、原始错误堆栈或任何令牌放进回复。状态输出出现疑似秘密时，立即停止转述，只告知员工“状态输出包含敏感值，安装验证未通过”。
 
-健康状态不代表真实飞书、真实 Copilot 推理和真实设备验收全部通过。真实联调由专人按 `0.1.1` 集成验收另行执行。
+健康状态不代表真实飞书、真实 Copilot 推理和真实设备验收全部通过。真实联调由专人按 `0.1.2` 集成验收另行执行。
 
 ## 第六步：交接使用方式
 
@@ -183,11 +230,16 @@ IT 已通过安全渠道准备本地配置时，可由员工指定绝对路径�
 
 ## 兼容与升级处理
 
-- 旧配置含一个本人 `allowedOpenIds` 时继续沿用，不要为了升级手工加入或删除身份值。
-- 重复安装默认保留规范配置、工作区和旧 `inbox`。新附件只写 `lark_file`。
+- 旧配置含一个本人 `allowedOpenIds` 时继续沿用。升级不得为了身份迁移手工增加、删除或改写绑定值。
+- 从 `0.1.0` 升级到 `0.1.2` 时，一键命令和双击已校验 PKG 都只安装 `/Applications/LarkBridge.app`，不会自动切换用户域运行副本或 LaunchAgent。
+- 系统安装完成后，常规流程是打开应用一次。已有规范配置会沿用，全新用户按提示初始化。已有配置的 Agent 可用普通用户 `install-mac.sh --upgrade` 与状态核验作为等价步骤，二者择一。
+- 升级会保留规范配置、工作区、绑定身份、用户数据、状态、记忆、日志和 LaunchAgent。旧 `inbox` 不迁移，新附件只写 `lark_file`。
+- 用户域升级只能在确认 `/Applications/LarkBridge.app` 已是 `0.1.2` 后执行。不能用 `0.1.0` 应用内脚本升级到 `0.1.2`，也不能把 PKG 安装当作已经完成用户域升级。
+- 升级严禁 `--uninstall`、`reset` 和 `--purge`。`--purge` 会删除规范配置、状态和运行数据，不属于升级步骤，也不是签名或 Gatekeeper 拦截的修复方法。
+- PKG 未签名、未公证。不得修改隔离属性、关闭 Gatekeeper、放宽 TLS、使用 `sudo` 或绕开组织设备策略。系统安全拦截必须由员工或 IT 按正规策略处理。
 - 飞书后台菜单从旧推送事件改为可切换菜单“发送文字”。旧菜单故障交给 [旧菜单按钮链路诊断](button-diagnosis.md) 处理。
 - 使用 `/sessions` 按钮前，确认 `card.action.trigger` 已作为长连接事件订阅并完成版本发布。
-- 升级离线 ZIP 时按打包文档的覆盖流程和校验方式执行，不自行删除工作区、状态目录或记忆文件。当前 `--purge` 不包含 `config.json` 同目录的 `memory*.md`，需要清理用户记忆时另行确认。
+- 升级离线 ZIP 时按打包文档的覆盖流程和校验方式执行，不自行删除工作区、状态目录或记忆文件。
 
 ## 失败处理
 
@@ -197,4 +249,8 @@ IT 已通过安全渠道准备本地配置时，可由员工指定绝对路径�
 - 安装器给出的脱敏错误类别。
 - 员工或 IT 需要修复的具体前提。
 
-禁止通过放宽权限、删除检查、关闭 TLS、修改脚本、读取凭据、安装未锁定依赖或手写状态来“修复”问题。超出安装边界时停止操作并交给员工或 IT。
+禁止通过放宽权限、删除检查、关闭 TLS、修改脚本、读取凭据、安装未锁定依赖或手写状态来“修复”问题。升级失败时也不得卸载重装、删除配置、清理工作区或运行 `--purge`。超出安装边界时停止操作并交给员工或 IT。
+
+Gatekeeper 或公司设备策略拦截属于系统审批边界。只汇报被拦截和需要组织处理的提示，不尝试清除隔离属性、关闭安全功能或使用 `sudo` 强制安装。
+
+系统安装器完成后，已有配置用户打开应用一次，或由 Agent 使用普通用户 `install-mac.sh --upgrade` 与状态核验作为等价步骤，二者择一。如果应用仍为 `0.1.0`，返回新版 PKG 安装步骤。全新用户打开应用按提示初始化。

@@ -1134,6 +1134,53 @@ async function stopLoadedLaunchAgent(
   );
 }
 
+function runningLaunchAgentPid(info) {
+  const output = info?.loaded ? String(info.stdout ?? "") : "";
+  if (!/\bstate\s*=\s*running\b/.test(output)) {
+    return null;
+  }
+  const match = /\bpid\s*=\s*(\d+)\b/.exec(output);
+  return match && Number(match[1]) > 0 ? match[1] : null;
+}
+
+export async function verifyLaunchAgentRunning(
+  launchctl,
+  {
+    sleep = (milliseconds) =>
+      new Promise((resolve) => setTimeout(resolve, milliseconds)),
+    intervalMs = 250,
+    stableIntervals = 12,
+  } = {},
+) {
+  const pid = runningLaunchAgentPid(await launchctl.inspect());
+  if (!pid) {
+    throw new InstallerError(
+      "LAUNCHCTL_NOT_RUNNING",
+      "LaunchAgent is not running after activation",
+    );
+  }
+
+  // runtime/status.json does not identify the writing process and may retain
+  // the previous instance's connected state. Keep readiness checks bound to
+  // the new launchd PID until it proves stable for a bounded observation window.
+  for (let index = 0; index < stableIntervals; index += 1) {
+    await sleep(intervalMs);
+    const currentPid = runningLaunchAgentPid(await launchctl.inspect());
+    if (!currentPid) {
+      throw new InstallerError(
+        "LAUNCHCTL_NOT_RUNNING",
+        "LaunchAgent exited during post-activation stability validation",
+      );
+    }
+    if (currentPid !== pid) {
+      throw new InstallerError(
+        "LAUNCHCTL_NOT_RUNNING",
+        "LaunchAgent restarted during post-activation stability validation",
+      );
+    }
+  }
+}
+
 export async function install(options) {
   const {
     repoRoot,
@@ -1390,6 +1437,7 @@ export async function install(options) {
       );
       wrotePlist = true;
       await launchctl.start(layout.plistPath);
+      await verifyLaunchAgentRunning(launchctl, { sleep });
 
       const completeMarker = pathImpl.join(
         layout.appSupportDir,
@@ -1470,7 +1518,11 @@ export async function install(options) {
         await rollback(() => fsp.rename(oldPlistBackup, layout.plistPath));
         oldPlistBackup = null;
       }
-      if (wasLoaded && oldPlistBackup === null) {
+      if (
+        wasLoaded &&
+        oldPlistBackup === null &&
+        (await lstatOrNull(layout.plistPath))
+      ) {
         await rollback(() => launchctl.start(layout.plistPath));
       }
       if (rollbackFailures > 0) {

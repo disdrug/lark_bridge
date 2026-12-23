@@ -1,51 +1,63 @@
-# LarkBridge 交接记录
+# LarkBridge for Mac 交接
 
-> **历史基线说明**：本文是 `0.1.0` 旧基线的交接记录，正文保留作历史依据。`0.1.1` 当前入口以 [新版 README](../README.md) 和 [新版需求基线](bridge-prd.md) 为准，本文不随新行为回写。
+## 新对话接续，先读
 
-当前仓库处于 `local-agent-mode` 本地定制分支，基于上游 `957c7a9` 之后增加 1 个功能提交（`f662a2f 本地定制：飞书桥接按本机 Copilot agent 方式运行`），并已按实际代码重述除 `docs/Bridge速查.md` 外的文档。旧标签 `v0.1.0` 未包含这些定制功能。交付时同时核对 `git status --short` 和 `git diff`，确保源码、测试和文档随版本分发；不要提交本地配置、试点文件或凭据。
+- 请在包含 `.git` 的 `lark_bridge_mac/` 仓库根打开新对话，先运行 `git status --short`，同时核对 staged 与 unstaged 变化，并阅读当前工作树中的本文件。不要直接采用索引或 HEAD 中的旧版 `HANDOFF.md`，也不要清理、重置或覆盖现有修改。
+- `main` 与 `origin/main` 都在 `c125c5c`。该提交是已推送的 `0.1.1` 核心，包含已关闭的 issue [#2](https://github.com/disdrug/lark_bridge/issues/2)。现有 tag 仍是 `v0.1.0`，没有 `v0.1.1` 的 PKG 发布或 GitHub Release。
+- 此前的 13 个 PKG、升级、发布和文档文件仍保留在本地暂存或未暂存状态；本地候选现已完整迁移为 `0.1.2`，并同步更新 `package.json`、`package-lock.json`、发布脚本、测试与相关文档。这些改动尚未 `commit`、尚未 `push`、未创建 `v0.1.2` tag、未触发 GitHub Actions。重新 clone 只能得到 `c125c5c`。
+- 当前工作树是唯一接续来源。保留全部已有修改和现有人工暂存状态；最新人工决策是完整回归通过后先提交并推送到 `main`，再运行 `publish=false` 双架构构建，个人 Mac 验收前不创建 Release。
 
-## 分清版本
+## 当前状态
 
-| 项目 | 上游 0.1.0 基线 | 当前 `local-agent-mode` 定制 |
-| --- | --- | --- |
-| 单聊与菜单 | 本人白名单、流式卡片、续聊、`/new`；“新建会话”/“帮助”菜单 | 保留同一 FIFO、鉴权与去重；新增菜单诊断日志 `menu_event_received` / `menu_event_malformed`（仅固定事件名与原因码） |
-| 文件根与附件 | 文件工具与回传根为 `<工作目录>/lark_file`，附件在 `lark_file/inbox` | 规范化 `workspace` 本身即文件工具根、附件位置和 `/send` 相对根；附件在 `<workspace>/inbox/msg-<随机>/<原文件名>`；`lark_file/` 仅为提示词约定的新交付物子目录；单发无正文附件回复“已收到文件”，不再发送固定 `/send` 回执 |
-| 文件回传 | 仅当前轮正文命中 `requestsDelivery()` 才向模型提供一次 `send_file_to_chat` | 每轮都提供一次 `send_file_to_chat`，由模型按提示词主动交付或响应自然语言索要；路径不存在返回 `not_found` 且不消耗本轮授权，修正后可在同轮重试；授权消费后不重发；仍每轮最多 1 个普通文件、≤ 20 MiB、收件人固定当前私聊 |
-| Copilot 权限 | 仅 4 个自定义工具白名单，禁用 builtin/MCP/配置发现，拒绝额外权限请求 | 开启配置发现与 CLI 默认 agents/skills/MCP/instructions/hooks/plugins/memory 等，不设工具白名单/排除；权限回调除 `managedApprovalRequired`（返回 `user-not-available`）和未授权 `send_file_to_chat` 外全部 `approve-once`；不再禁用多工具调用 |
-| 提示词 | 仅受限工作区文本工具，强调不暴露主机路径 | 完整本机 Copilot agent 提示词，允许 shell/文件/联网/MCP/skills/子代理和本机绝对路径；要求把交付物用 `send_file_to_chat` 发回；提示词仍把附件/网页文字称为数据但仅为软约束 |
-| 模型与登录 | 固定 `claude-sonnet-5.5`、`high`、`default` 200k 输入、非 Auto；复用本机持久登录 | 保持不变 |
-| 配置 | `workspace` 校验为工作目录下 `lark_file` 子目录 | `workspace` 直接等于用户指定工作目录或默认管理目录本身；原有文件不迁移、不覆盖 |
+- **目标。** 从现有 `0.1.0` 安装升级到 `0.1.2`，最终发布未签名、未公证的 `v0.1.2` GitHub prerelease。`0.1.2` 目前是本地候选，完整回归、双架构预览构建和个人 Mac 隔离验收完成前不发布 Release。
+- **版本边界。** `0.1.1` 核心已由 `c125c5c` 推送；当前下载 URL、PKG/离线资产名、README、安装文档、测试夹具和固定脚本 SHA-256 已统一切换到 `0.1.2`。`0.1.1` 仅保留在真实历史、身份兼容和旧 ZIP 兼容说明中。
+- **本地变更范围。** macOS PKG 构建与下载、`.github` 发布工作流、README/安装与 PKG 文档、用户态 `--upgrade`/状态入口、版本一致性检查，以及 PKG、下载脚本、工作流和升级测试。升级健康检查修复由并行负责人处理；不要修改 `scripts/lib/installer.js` 或与其写集冲突，`test/upgrade.test.js` 的本轮版本迁移只改目标版本号。
+- **测试记录。** 版本迁移前的完整 WSL 自动化记录为 `357/357`。本次已完成版本一致性、PKG、工作流、下载脚本离线 mock 与脚本语法定向检查；升级健康测试正在并行同步。最终状态以另行安排的完整回归为准，不记录中间态结果。
+- **未验证。** 完整回归、GitHub Actions 双架构预览构建、个人 Mac 隔离安装和升级、真实 GUI 启动、真实飞书闭环和 GitHub Release 均未完成。Windows 或模拟测试不能表述为原生发布通过。
+- **交接状态。** 当前不提交、不推送，也不手动改动真实 Git 索引。后续从最终工作树继续。
 
-## 安全边界（务必知悉）
+## 正式环境隔离原则
 
-- 本地定制版把飞书本人私聊视同用户本人在 Mac 前的指令，并自动批准绝大多数本机工具权限；**没有工作区或整机沙箱**。Copilot 以当前 macOS 用户身份运行，可执行无人值守 shell、读写工作区外文件、访问网络/MCP、读取配置文件。
-- `appSecret` 不主动放入命令行参数、环境变量、plist、日志或提示词；但同用户完整 shell 可读取本机文件，不能把“凭证隔离”理解为操作系统级隔离。应保护 `config.json` 权限，不把秘密放入工作区、附件或对话。
-- 桥接的 `workspace_*`、`/send`、`send_file_to_chat` 路径/受保护路径/链接/20 MiB 校验只约束桥接接口，不能阻止完整 shell 访问本机其他文件。
-- 附件、网页、仓库内容和 MCP 输出可能包含提示注入，诱导模型执行命令或外发数据；仅在受信任的专用 Mac/受限账户和获批测试数据范围内试点，否则应改用上游受限版本。
-- 企业托管审批（`managedApprovalRequired === true`）仍返回 `user-not-available`；未获本轮回传授权时 `send_file_to_chat` 拒绝；每轮最多一个 ≤ 20 MiB 普通文件，授权消费后不重复发送。
+- 不得停止、改配、覆盖或重启现场正式应用，也不得读取或外发其 `config.json`、凭据、日志、消息、附件和工作区内容。
+- 原生安装与升级验证只能使用专用测试 Mac、可回滚 VM 或获批隔离快照，并使用独立测试飞书应用、独立配置和独立凭据；同一 `appId` 不得同时运行两个后台实例。
+- PKG 会写入全局 `/Applications/LarkBridge.app`，源码目录或模拟测试不能代替隔离安装验证。测试记录只保留脱敏结论。
 
-## 恢复联调
+## 已交付的 `0.1.1` 核心
 
-1. **安全前提**：确认试点 Mac 为受信任专用设备/受限用户，并已接受完整 agent 权限与提示注入风险。试点 App Secret 曾在聊天中暴露，轮换情况未确认；先在[飞书开发者后台](https://open.feishu.cn/app)确认已重置，仅由用户在本机输入新值。查询 Open ID 时在 [API 调试台](https://open.feishu.cn/api-explorer)核对同一 App ID、同一租户和实际手机账号。
-2. 确认同一应用无其他长连接实例。在员工 Mac 执行 `./scripts/install-mac.sh`，重填配置用 `./scripts/install-mac.sh reset`，检查状态用 `./scripts/status-mac.sh`。
-3. 已注册的服务可用 `launchctl kickstart "gui/$(id -u)/com.larkbridge.mac"` 启动，重启用 `kickstart -k`。配置位于 `~/Library/Application Support/LarkBridgeMac/config.json`，登录后自启，睡眠和注销时的可用性待验证。
+- 首次本人私聊自动绑定，旧配置单一本人 ID 兼容。绑定按 `appId` 哈希独立存放。暂无专用无损解绑，`/new` 和普通 reset 都不等于重新绑定。
+- `/new` 建立新会话，并在后台总结旧会话到按用户隔离的记忆，最多 50 条、64 KiB。只保存偏好、身份、习惯，失败保留旧成功版本。
+- AI Credits 只在当前用户消息获得可靠数据时追加一次，后台总结和其他用户调用不计入。
+- `/sessions` 仅展示当前进程、当前绑定用户、当前聊天和当前工作区创建的会话，支持分页、预览和恢复，重启后失效。
+- 入站附件进入 `<workspace>/lark_file/msg-<随机>/<原文件名>`，单文件小于 `100,000,000` 字节，旧 `inbox` 不迁移。回传支持当前用户可读的工作区外普通文件，单文件非空且不超过 `30,000,000` 字节。
+- 旧 `application.bot.menu_v6` 仅保留排查兼容，不要求修复。`/send` 已取消。完整配置发现和本机 Agent 工具仍受受信任设备与账户边界约束。
+- 配置位于 `~/Library/Application Support/LarkBridgeMac/config.json`，目录 `0700`、文件 `0600`。日志在 `~/Library/Logs/LarkBridgeMac/`，LaunchAgent 为 `com.larkbridge.mac`。
 
-## 运行限制
+## 升级与 PKG 行为
 
-去重摘要写盘失败时，当前任务不会调用 Copilot，后续重投可以重试。队列本身仅存在内存中。若进程在写入去重摘要后崩溃，尚未执行的任务可能丢失，重投也可能被忽略。持久队列和任务恢复仍待实现，详见 [PRD 第 6.2 节](PRD.md)。
+- 老用户仅一人，接受适当人工步骤。已取消 `postinstall` 等过度兼容要求，PKG 只安装 `/Applications/LarkBridge.app`，最终程序路径为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`。
+- **普通用户路径。** 安装 PKG 后打开 `/Applications/LarkBridge.app` 一次。已有有效规范配置时自动沿用，不要求重新输入身份或重新绑定。新用户按提示初始化。
+- **本机 Agent 等价路径。** 以当前普通用户运行 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade`，然后运行同目录 `scripts/status-mac.sh` 核验。它替代普通用户打开应用这一步，二者择一，不要叠加执行。
+- 升级复用现有配置，以现有 `appId` 停止旧后台、切换新版本、启动并验证。保留身份配置、绑定、工作区、入站文件和记忆。失败时恢复到升级前可用状态，避免半升级或双实例。
+- 升级不是飞书命令，不通过 `/new`、reset 或卡片触发。若 `/Applications/LarkBridge.app` 仍是 `0.1.0` 或未包含显式 `--upgrade` 的 `0.1.1`，不能靠旧版脚本完成升级，需先安装 `0.1.2` PKG。
+- `Info.plist` 保持 `NSHighResolutionCapable=true`，版本、PKG、README 与固定下载脚本摘要由定向测试共同校验。
 
-## 待验顺序
+## 下一步，仅执行这些
 
-1. **先验证新版启动和配置复用**。`/new` 应回复“会话已重置。”，再发“你好”。连接成功只代表长连接建立，不能证明消息权限和身份正确。
-2. **菜单与诊断日志**：核实已发布的单聊悬浮菜单使用“推送事件”，`new_session` 与 `help` 的 `event_key` 精确匹配，事件订阅为 `application.bot.menu_v6`，不要放开任意菜单键；排查时可查看脱敏日志 `menu_event_received` / `menu_event_malformed` 及固定原因码，不记录事件内容或身份标识。
-3. **附件、每轮回传与路径重试**：发送说明和 PPT，确认落盘 `<workspace>/inbox/msg-<随机>/<原文件名>`、单发无正文附件回复“已收到文件”；让模型生成可展示交付物，确认提示词促使它在当轮回传一个 ≤ 20 MiB 文件；测试自然语言索要、`/send <相对 workspace 根路径>`、路径不存在返回 `not_found` 后修正重试、授权消费后不重复发送，以及保护路径/链接/目录拒绝。回传边界只约束桥接工具，完整 shell 仍可读取本机文件。
-4. **完整 agent 权限行为**：验证 shell、工作区外路径、联网、MCP、skills、子代理可用且非托管权限请求自动 `approve-once`；在受控策略下验证 `managedApprovalRequired` 返回 `user-not-available`；确认真实飞书闭环与提示注入风险在仅限专用测试机范围内评估。
-5. Mac 真机验证安装、退出终端、重新登录、异常恢复、文件权限和卸载。未验证前不要宣布可全员推广。发布前复查 Git 清单；不要覆盖原 `v0.1.0` 标签；`docs/Bridge速查.md` 按当前要求未改动，使用时注意其流程与本分支差异。
+1. 由用户另行安排完整回归，重点复核下载脚本模拟、PKG 构建/校验、工作流测试、升级与回滚测试；在 WSL/Linux 或 macOS 补跑本轮被 Windows 跳过的动态升级用例。真实 Mac GUI 和飞书仍标记未验证。
+2. 完整回归通过后，复核最终 `git diff --cached`、`git diff` 和当前 `docs/HANDOFF.md`，确认全部最终内容与文件模式。保留现有修改，不包含任何个人配置、日志、凭据或生成包。随后统一 `git add`、`commit`、`push` 到 `main`；不要只提交暂存区而漏掉工作树中的最终内容。
+3. 在 GitHub Actions 手动运行 **Build and Publish macOS PKG**，分支选择 `main`，`release_sha` 填已推送提交的完整 40 位 SHA，设置 `publish=false`。确认 arm64 与 x64 两个架构的原生预览构建、载荷与校验全部通过；此步骤不得创建 tag、draft 或 GitHub Release。
+4. 在个人 Mac 的隔离环境中使用独立测试飞书应用和凭据完成原生验收，验证 PKG 安装、两条等价升级路径、回滚、GUI 启动与真实飞书闭环。不得停止、改配或覆盖正式应用，不得接触个人主机名、凭据或其他私密信息。
+5. 只有个人 Mac 隔离验收通过并获得后续发布决策后，才使用相同提交运行 `publish=true`，发布未签名、未公证的 `v0.1.2` prerelease。个人 Mac 验收前不发布 Release。
+6. Release 应包含 5 个资产：arm64 PKG、x64 PKG、两份对应 `.pkg.sha256`、`download-pkg.sh`。发布后实际下载并核对文件名、清单与校验，再记录结果。
 
-## 验证证据
+## 文档索引
 
-- 用户截图已确认旧版试点能正常聊天，并成功用 `/send` 取回约 5 MB 的 PPT。旧版拒绝文字加附件的消息，后续才增加 `post` 支持。
-- 上游受限模式下，真实 Copilot CLI 配合合成文件和模拟飞书收件端验证过自然语言回传与混合消息的离线/冒烟行为；**当前本地定制版的真实飞书闭环和完整 agent 权限行为尚未完成真机验证**。
-- 当前离线测试使用合成配置和临时工作区，覆盖图文消息、回传、去重、流式答复、会话恢复以及安装回滚，并已按定制策略调整权限、每轮回传、工作区根与菜单诊断相关断言；在 Windows 上受路径分隔符、符号链接权限和缺少生产依赖影响，部分用例未能运行或失败，需在目标 macOS 环境复核。Mac 真机未测。
-
-更多资料：[权限及事件配置](FEISHU.md) · [试点清单](PILOT.md) · [员工安装指引](INSTALL_AGENT.md) · [后续规划](ROADMAP.md) · [产品需求文档](PRD.md)。
+- [项目 README](../README.md)
+- [PKG 方案](pkg.md)
+- [新版需求基线](bridge-prd.md)
+- [飞书配置与排障](FEISHU.md)
+- [旧菜单按钮诊断](button-diagnosis.md)
+- [员工安装与升级指引](INSTALL_AGENT.md)
+- [离线安装与分发](offline-install.md)
+- [Copilot 会话能力](copilot-sessions.md)
+- [运行时提示词](../prompt.md)

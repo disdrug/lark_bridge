@@ -44,6 +44,9 @@ export function parseCliArgs(args) {
   if (args.length === 1 && args[0] === "--status") {
     return { command: "status" };
   }
+  if (args.length === 1 && args[0] === "--upgrade") {
+    return { command: "upgrade" };
+  }
   if (args.length === 1 && args[0] === "--terminal") {
     return { command: "terminal" };
   }
@@ -85,12 +88,14 @@ function printHelp() {
       "  ./scripts/install-mac.sh",
       "  ./scripts/install-mac.sh reset",
       "  ./scripts/install-mac.sh --config <absolute-config-path>",
+      "  ./scripts/install-mac.sh --upgrade",
       "  ./scripts/install-mac.sh --status",
       "  ./scripts/install-mac.sh --terminal",
       "  ./scripts/install-mac.sh --uninstall [--purge]",
       "",
       `Requires macOS and Node.js >=${MIN_NODE_VERSION}.`,
       "Secrets are accepted only through hidden interactive input or a config file path.",
+      "--upgrade updates the existing configured installation without prompting.",
       "--terminal opens the interactive installer in Terminal and closes the window on success.",
       "Interactive install checks Copilot CLI login before asking for Feishu app secrets.",
       "A fresh install does not ask for open_id; the first valid private-chat user is bound automatically.",
@@ -366,11 +371,17 @@ async function runMain(args) {
     requireBundledNode: true,
   });
   await recoverInterruptedInstall(layout, { uid });
+  const existingConfig = await lstatOrNull(layout.configPath);
   let configMode;
   if (parsed.configPath) {
     configMode = { type: "file", path: parsed.configPath };
-  } else if (!parsed.reset && await lstatOrNull(layout.configPath)) {
+  } else if (!parsed.reset && existingConfig) {
     configMode = { type: "preserve" };
+  } else if (parsed.command === "upgrade") {
+    throw new InstallerError(
+      "UPGRADE_CONFIG_MISSING",
+      "existing config.json is required for --upgrade; complete initial setup first",
+    );
   } else {
     requireTerminal();
     const configuredCopilotPath = offline
