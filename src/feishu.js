@@ -426,6 +426,14 @@ export function createFeishu(config, dependencies = {}) {
   const makeUuid =
     typeof dependencies.randomUUID === 'function' ? dependencies.randomUUID : randomUUID;
   const providedHttpInstance = dependencies.httpInstance || undefined;
+  // 只记录固定事件名和原因码，不记录事件内容或身份标识。
+  const diagnostic = (event, fields) => {
+    try {
+      dependencies.logger?.info?.(event, fields);
+    } catch {
+      // 诊断日志失败不能影响事件处理。
+    }
+  };
 
   let sdk = dependencies.sdk ? sdkNamespace(dependencies.sdk) : null;
   let client = dependencies.client || null;
@@ -1339,12 +1347,17 @@ export function createFeishu(config, dependencies = {}) {
       },
       'application.bot.menu_v6': (data) => {
         if (connection !== current || typeof onMenu !== 'function') return;
+        diagnostic('menu_event_received');
         const event = flattenMenuEvent(data);
         if (
           !event ||
           typeof event.event_key !== 'string' ||
           !isObject(event.operator)
         ) {
+          let reason = 'operator_missing';
+          if (!event) reason = 'payload_invalid';
+          else if (typeof event.event_key !== 'string') reason = 'event_key_missing';
+          diagnostic('menu_event_malformed', { reason });
           return;
         }
         invokeFireAndForget(onMenu, event);

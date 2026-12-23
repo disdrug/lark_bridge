@@ -10,7 +10,7 @@ import {
   isWaitingForFileReply,
 } from './attachment-context.js';
 import { isSendPath } from './files.js';
-import { parseSendCommand, requestsDelivery } from './delivery.js';
+import { parseSendCommand } from './delivery.js';
 import { parseFeishuPost } from './feishu-post.js';
 
 const DEFAULT_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -375,19 +375,18 @@ export async function createBridge(options) {
       return cancelPromise;
     }
 
-    const sendFile = requestsDelivery(caption)
-      ? (relativePath, isActive) => {
-          const run = () =>
-            deliverFile(
-              chatId,
-              relativePath,
-              () => !isCancelled() && isActive(),
-            );
-          return round
-            ? attachmentContext.runDelivery(round.id, relativePath, run)
-            : run();
-        }
-      : undefined;
+    // 本地定制：每轮都允许回传产物（仍受每轮一个文件、20 MiB 等代码限制）。
+    const sendFile = (relativePath, isActive) => {
+      const run = () =>
+        deliverFile(
+          chatId,
+          relativePath,
+          () => !isCancelled() && isActive(),
+        );
+      return round
+        ? attachmentContext.runDelivery(round.id, relativePath, run)
+        : run();
+    };
 
     try {
       const candidate = feishu.createReply(chatId);

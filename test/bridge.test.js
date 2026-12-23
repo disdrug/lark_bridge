@@ -972,7 +972,7 @@ test('unsafe relative paths are omitted while the attachment and Copilot turn st
   await harness.bridge.stop();
 });
 
-test('localized posts preserve captions; file names and formatted commands never grant delivery', async (t) => {
+test('localized posts preserve captions and every turn can deliver produced files', async (t) => {
   const turns = [];
   const h = await createHarness(t, {
     copilotHandlers: {
@@ -997,7 +997,7 @@ test('localized posts preserve captions; file names and formatted commands never
   }
   await h.bridge.flush();
   assert.deepEqual(turns.map((turn) => turn.message.text), ['说明', '说明', '/send private.txt']);
-  assert.ok(turns.every((turn) => turn.sendFile === undefined));
+  assert.ok(turns.every((turn) => typeof turn.sendFile === 'function'));
   assert.equal(h.calls.feishu.downloads.length, 3);
   assert.deepEqual(h.calls.feishu.texts, [
     { chatId: 'oc_chat_1', text: '已收到文件' },
@@ -1006,7 +1006,7 @@ test('localized posts preserve captions; file names and formatted commands never
   assert.equal(h.calls.feishu.files.length, 0);
 });
 
-test('post links, quotes and code are readable but cannot authorize a file transfer', async (t) => {
+test('post links, quotes and code are readable and every turn can deliver produced files', async (t) => {
   const turns = [];
   const h = await createHarness(t, {
     copilotHandlers: {
@@ -1033,7 +1033,7 @@ test('post links, quotes and code are readable but cannot authorize a file trans
     }));
   }
   await h.bridge.flush();
-  assert.deepEqual(turns, cases.map(([, text, grant]) => [text, grant]));
+  assert.deepEqual(turns, cases.map(([, text]) => [text, true]));
 });
 
 test('ambiguous post resources and folders fail before any download', async (t) => {

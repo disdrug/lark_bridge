@@ -41,7 +41,7 @@ test("validateConfig accepts the flat config and returns a detached flat object"
     allowedOpenIds: ["ou_owner"],
     workspaceEnabled: true,
     workingDirectory: "/Users/alice/LarkBridgeWorkspace",
-    workspace: "/Users/alice/LarkBridgeWorkspace/lark_file",
+    workspace: "/Users/alice/LarkBridgeWorkspace",
     copilotPath: "/opt/homebrew/bin/copilot",
   });
   assert.notEqual(result, input);
@@ -123,7 +123,7 @@ test("validateConfig accepts any other absolute workspace directory", () => {
     assert.equal(result.workingDirectory, normalized, workspace);
     assert.equal(
       result.workspace,
-      path.posix.join(normalized, "lark_file"),
+      normalized,
       workspace,
     );
   }
@@ -132,18 +132,18 @@ test("validateConfig accepts any other absolute workspace directory", () => {
 test("validateConfig normalizes the workspace and allows the home directory itself", () => {
   assert.equal(
     validateConfig(validConfig()).workspace,
-    "/Users/alice/LarkBridgeWorkspace/lark_file",
+    "/Users/alice/LarkBridgeWorkspace",
   );
   const result = validateConfig(validConfig({ workspace: HOME }), OPTIONS);
   assert.equal(result.workingDirectory, HOME);
-  assert.equal(result.workspace, "/Users/alice/lark_file");
+  assert.equal(result.workspace, "/Users/alice");
 });
 
 test("workspaceEnabled defaults to true and preserves the legacy configuration shape", () => {
   const result = validateConfig(validConfig(), OPTIONS);
   assert.equal(result.workspaceEnabled, true);
   assert.equal(result.workingDirectory, "/Users/alice/LarkBridgeWorkspace");
-  assert.equal(result.workspace, "/Users/alice/LarkBridgeWorkspace/lark_file");
+  assert.equal(result.workspace, "/Users/alice/LarkBridgeWorkspace");
 });
 
 test("workspaceEnabled false derives a private managed directory without a workspace", () => {
@@ -164,7 +164,7 @@ test("workspaceEnabled false derives a private managed directory without a works
     workingDirectory:
       "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
     workspace:
-      "/Users/alice/Library/Application Support/LarkBridgeMac/workspace/lark_file",
+      "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
   });
 });
 
@@ -189,7 +189,7 @@ test("loadConfig reads a validated temp file and redacts malformed JSON", async 
   });
   assert.equal(loaded.appSecret, "unit_secret_valid");
   assert.equal(loaded.workingDirectory, path.normalize(workspace));
-  assert.equal(loaded.workspace, path.join(path.normalize(workspace), "lark_file"));
+  assert.equal(loaded.workspace, path.normalize(workspace));
 
   const sentinel = "JSON_SENTINEL_MUST_NOT_APPEAR_987654";
   await fsp.writeFile(configPath, `{"appSecret":"${sentinel}"`, "utf8");
@@ -244,7 +244,7 @@ test("loadConfig rejects linked files and checks private permissions by default"
   assert.equal(loaded.workingDirectory, validConfig().workspace);
   assert.equal(
     loaded.workspace,
-    path.posix.join(validConfig().workspace, "lark_file"),
+    validConfig().workspace,
   );
   await fsp.chmod(target, 0o644);
   await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_PERMISSIONS"));
