@@ -83,6 +83,26 @@ function fakeLaunchctl() {
   };
 }
 
+async function verifyFixtureCopilot(fixture, executable, onAccepted = () => {}) {
+  const [actual, fakeCopilot, bundledCopilot] = await Promise.all([
+    fsp.realpath(executable).catch(() => null),
+    fsp.realpath(fixture.fakeCopilot).catch(() => null),
+    fsp.realpath(path.join(fixture.repo, "runtime", "bin", "copilot"))
+      .catch(() => null),
+  ]);
+  if (
+    !actual ||
+    (actual !== fakeCopilot && actual !== bundledCopilot)
+  ) {
+    throw new InstallerError(
+      "EXECUTABLE_RUN_FAILED",
+      "host Copilot is disabled in lifecycle tests",
+    );
+  }
+  onAccepted(executable);
+  return true;
+}
+
 async function makeFixture(t) {
   const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-bridge-install-"));
   t.after(() => fsp.rm(base, { recursive: true, force: true }));
@@ -159,7 +179,7 @@ async function makeFixture(t) {
     nodePath: process.execPath,
     npmPath: fakeNpm,
     copilotPath: fakeCopilot,
-    verifyCli: async () => true,
+    verifyCli: (executable) => verifyFixtureCopilot(fixture, executable),
     preflightCopilotAuth: async () => true,
     runNpm: fixture.runNpm,
     launchctl,
@@ -632,10 +652,10 @@ test("offline install copies bundled runtime and dependencies without npm or a s
     fixture.installOptions(launchctl, {
       configMode: { type: "object", raw },
       copilotPath: undefined,
-      verifyCli: async (executable) => {
-        checkedCopilotPaths.push(executable);
-        return true;
-      },
+      verifyCli: (executable) =>
+        verifyFixtureCopilot(fixture, executable, (accepted) => {
+          checkedCopilotPaths.push(accepted);
+        }),
     }),
   );
 

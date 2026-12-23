@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test",
+    "test": "node --import ./scripts/prepare-test-env.mjs --test",
     "test:offline-build": "node --test test/build-offline.test.js",
     "build:offline": "node scripts/build-offline.js"
   },
