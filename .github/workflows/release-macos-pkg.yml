@@ -215,17 +215,32 @@ jobs:
             echo "::error::Expected offline ZIP was not generated: $ZIP_PATH"
             exit 1
           fi
-          ZIP_ENTRIES="$(/usr/bin/unzip -Z1 "$ZIP_PATH")"
+          ZIP_ENTRY_LIST="$SANDBOX/offline-zip-entries.txt"
+          /usr/bin/unzip -Z1 "$ZIP_PATH" > "$ZIP_ENTRY_LIST"
+          if [[ ! -s "$ZIP_ENTRY_LIST" ]]; then
+            echo "::error::Offline ZIP entry listing is empty."
+            exit 1
+          fi
           FORBIDDEN_COPILOT_ENTRY='(^|/)(runtime/bin/copilot[^/]*|copilot(\.exe)?|copilot-runtime(\.exe)?|node_modules/@github/copilot[^/]*|node_modules/@microsoft/copilot-sdk-[^/]+|node_modules/copilot|node_modules/copilot-(darwin|linux|linuxmusl|win32)[^/]*|licenses/copilot|licenses/npm/microsoft__copilot-sdk-(darwin|linux|linuxmusl|win32)[^/]*|licenses/npm/github__copilot(@|-)[^/]*)(/|$)'
-          if printf '%s\n' "$ZIP_ENTRIES" | grep -Eq "$FORBIDDEN_COPILOT_ENTRY"; then
+          FORBIDDEN_GREP_STATUS=0
+          grep -E "$FORBIDDEN_COPILOT_ENTRY" "$ZIP_ENTRY_LIST" >/dev/null || FORBIDDEN_GREP_STATUS=$?
+          if [[ "$FORBIDDEN_GREP_STATUS" -eq 0 ]]; then
             echo "::error::Offline ZIP contains a forbidden bundled Copilot CLI binary, CLI package, Copilot SDK platform package, or Copilot CLI license."
             exit 1
-          fi
-          if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Eq '(^|/)node_modules/@microsoft/copilot-sdk/package\.json$'; then
-            echo "::error::Offline ZIP is missing the required @microsoft/copilot-sdk package."
+          elif [[ "$FORBIDDEN_GREP_STATUS" -ne 1 ]]; then
+            echo "::error::Failed to scan offline ZIP entries (grep exit code $FORBIDDEN_GREP_STATUS)."
             exit 1
           fi
-          MANIFEST_ENTRIES="$(printf '%s\n' "$ZIP_ENTRIES" | awk '/\/offline-manifest\.json$/ {print}')"
+          SDK_GREP_STATUS=0
+          grep -E '(^|/)node_modules/@microsoft/copilot-sdk/package\.json$' "$ZIP_ENTRY_LIST" >/dev/null || SDK_GREP_STATUS=$?
+          if [[ "$SDK_GREP_STATUS" -eq 1 ]]; then
+            echo "::error::Offline ZIP is missing the required @microsoft/copilot-sdk package."
+            exit 1
+          elif [[ "$SDK_GREP_STATUS" -ne 0 ]]; then
+            echo "::error::Failed to verify required @microsoft/copilot-sdk package (grep exit code $SDK_GREP_STATUS)."
+            exit 1
+          fi
+          MANIFEST_ENTRIES="$(awk '/\/offline-manifest\.json$/ {print}' "$ZIP_ENTRY_LIST")"
           MANIFEST_COUNT="$(printf '%s\n' "$MANIFEST_ENTRIES" | sed '/^$/d' | wc -l | tr -d ' ')"
           if [[ "$MANIFEST_COUNT" -ne 1 ]]; then
             echo "::error::Offline ZIP must contain exactly one offline-manifest.json, found $MANIFEST_COUNT."

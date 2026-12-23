@@ -52,7 +52,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
   die "this builder must run on macOS"
 fi
 
-for tool in awk chmod ditto find grep lipo mktemp plutil pkgbuild pkgutil productbuild sed shasum unzip; do
+for tool in awk chmod diff ditto find grep lipo mktemp plutil pkgbuild pkgutil productbuild sed shasum unzip; do
   require_tool "$tool"
 done
 
@@ -110,6 +110,136 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+PATH_VALIDATOR="$WORK_DIR/validate-component-paths.awk"
+cat > "$PATH_VALIDATOR" <<'AWK'
+function normalize(raw,    p, parts, count, i, part) {
+  normalized = ""
+  metadata = 0
+  p = raw
+  sub(/\r$/, "", p)
+  if (p == "." || p == "./") {
+    normalized = "."
+    return 0
+  }
+  while (substr(p, 1, 2) == "./") p = substr(p, 3)
+  if (p == ".") {
+    normalized = "."
+    return 0
+  }
+  if (p == "") return -1
+  if (p ~ /[[:cntrl:]]/ || substr(p, 1, 1) == "/" || index(p, "\\") > 0 || index(p, "//") > 0) return -1
+  if (substr(p, length(p), 1) == "/") p = substr(p, 1, length(p) - 1)
+  if (p == "" || p == ".") return -1
+  count = split(p, parts, "/")
+  if (count == 0) return -1
+  for (i = 1; i <= count; i += 1) {
+    part = parts[i]
+    if (part == "" || part == "." || part == "..") return -1
+    if (part == ".DS_Store" || part == ".AppleDouble" || part == "__MACOSX") return -1
+    if (substr(part, 1, 2) == "._") {
+      if (i != count || length(part) <= 2) return -1
+      metadata = 1
+    }
+  }
+  normalized = p
+  return 1
+}
+function in_scope(p) {
+  return p == "Applications" || p ~ /^Applications\/LarkBridge\.app(\/|$)/
+}
+function metadata_target(p,    last, i, base) {
+  last = 0
+  for (i = 1; i <= length(p); i += 1) {
+    if (substr(p, i, 1) == "/") last = i
+  }
+  base = substr(p, last + 1)
+  if (substr(base, 1, 2) != "._" || length(base) <= 2) return ""
+  return substr(p, 1, last) substr(base, 3)
+}
+BEGIN {
+  error = ""
+  expected_count = 0
+  real_count = 0
+  metadata_count = 0
+  raw_root_seen = 0
+}
+FNR == NR {
+  result = normalize($0)
+  if (result < 0) { error = "staging path list contains an unsafe or invalid path"; exit }
+  if (result == 0) {
+    if (normalized != ".") { error = "staging path list contains an empty path"; exit }
+    next
+  }
+  if (metadata) { error = "staging path list contains AppleDouble metadata: " normalized; exit }
+  if (!in_scope(normalized)) { error = "staging path is outside /Applications/LarkBridge.app: " normalized; exit }
+  if (normalized in expected) { error = "staging path list contains a duplicate: " normalized; exit }
+  expected[normalized] = 1
+  expected_count += 1
+  next
+}
+{
+  result = normalize($0)
+  if (result < 0) { error = "unsafe or invalid component payload path: " $0; exit }
+  if (result == 0) {
+    if (normalized == ".") {
+      if (raw_root_seen) { error = "component package payload manifest contains a duplicate root entry"; exit }
+      raw_root_seen = 1
+    } else {
+      error = "component package payload manifest contains an empty path"
+      exit
+    }
+    next
+  }
+  if (normalized in seen) { error = "component package payload manifest contains a duplicate path: " normalized; exit }
+  seen[normalized] = 1
+  if (metadata) {
+    target = metadata_target(normalized)
+    if (target == "") { error = "component package payload manifest contains invalid AppleDouble metadata: " normalized; exit }
+    metadata_targets[normalized] = target
+    metadata_count += 1
+  } else {
+    if (!in_scope(normalized)) {
+      error = "component package writes outside /Applications/LarkBridge.app: " normalized
+      exit
+    }
+    if (!(normalized in expected)) {
+      error = "component package payload manifest contains an unknown path: " normalized
+      exit
+    }
+    real_paths[normalized] = 1
+    real_count += 1
+  }
+}
+END {
+  if (error != "") {
+    print error
+    exit 1
+  }
+  if (expected_count == 0) {
+    print "staging path list is empty"
+    exit 1
+  }
+  if (real_count != expected_count) {
+    print "component package real payload paths do not exactly match staging"
+    exit 1
+  }
+  for (path in expected) {
+    if (!(path in real_paths)) {
+      print "component package is missing payload path: " path
+      exit 1
+    }
+  }
+  for (metadata_path in metadata_targets) {
+    target = metadata_targets[metadata_path]
+    if (!(target in real_paths) || !(target in expected)) {
+      print "component package contains unpaired AppleDouble metadata: " metadata_path
+      exit 1
+    }
+  }
+  print metadata_count + 0
+}
+AWK
 
 EXTRACT_DIR="$WORK_DIR/extract"
 mkdir -p "$EXTRACT_DIR"
@@ -318,6 +448,17 @@ chmod 0755 \
   "$APP_RESOURCES/LarkBridge/安装.command"
 chmod 0644 "$APP_BUNDLE/Contents/Info.plist"
 
+UNSUPPORTED_STAGE_ENTRY=$(find "$PAYLOAD_ROOT" ! -type d ! -type f -print | sed -n '1p')
+[ -z "$UNSUPPORTED_STAGE_ENTRY" ] || die "temporary payload staging contains a symlink or unsupported file type"
+STAGING_METADATA=$(find "$PAYLOAD_ROOT" \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) -print | sed -n '1p')
+[ -z "$STAGING_METADATA" ] || die "temporary payload staging contains AppleDouble or Finder metadata"
+STAGING_PATHS="$WORK_DIR/staging-paths.txt"
+(
+  cd "$PAYLOAD_ROOT"
+  find . \( -type d -o -type f \) -print
+) | sed -e '/^\.$/d' -e 's#^\./##' > "$STAGING_PATHS"
+[ -s "$STAGING_PATHS" ] || die "temporary payload staging is empty"
+
 COMPONENT_DIR="$WORK_DIR/component"
 mkdir -p "$COMPONENT_DIR"
 COMPONENT_PLIST="$COMPONENT_DIR/component.plist"
@@ -355,16 +496,77 @@ pkgbuild \
   --install-location "/" \
   --ownership recommended \
   "$COMPONENT_PKG"
-pkgutil --payload-files "$COMPONENT_PKG" > "$WORK_DIR/payload-files.txt" || die "unable to inspect component package payload"
-awk '
-  length($0) == 0 || $0 == "." { next }
-  {
-    line = $0
-    sub(/^\.?\//, "", line)
-    if (line !~ /^Applications(\/LarkBridge\.app(\/|$)|$)/) bad = 1
-  }
-  END { exit bad ? 1 : 0 }
-' "$WORK_DIR/payload-files.txt" || die "component package writes outside /Applications/LarkBridge.app"
+RAW_PAYLOAD_FILES="$WORK_DIR/payload-files.txt"
+pkgutil --payload-files "$COMPONENT_PKG" > "$RAW_PAYLOAD_FILES" || die "unable to inspect component package payload"
+if ! PAYLOAD_VALIDATION=$(LC_ALL=C awk -f "$PATH_VALIDATOR" "$STAGING_PATHS" "$RAW_PAYLOAD_FILES"); then
+  die "component package payload manifest validation failed: ${PAYLOAD_VALIDATION:-unknown error}"
+fi
+case "$PAYLOAD_VALIDATION" in
+  ''|*[!0-9]*) die "component package payload manifest validation returned an invalid result" ;;
+esac
+APPLE_DOUBLE_COUNT=$PAYLOAD_VALIDATION
+
+if [ "$APPLE_DOUBLE_COUNT" -gt 0 ]; then
+  EXPAND_FULL_DIR="$WORK_DIR/expanded-full"
+  [ ! -e "$EXPAND_FULL_DIR" ] || die "internal component expansion directory already exists"
+  log "validating paired pkgbuild AppleDouble metadata in isolated temporary expansion"
+  pkgutil --expand-full "$COMPONENT_PKG" "$EXPAND_FULL_DIR" \
+    || die "unable to expand internal component package for AppleDouble verification"
+  [ -d "$EXPAND_FULL_DIR" ] && [ ! -L "$EXPAND_FULL_DIR" ] \
+    || die "internal component expansion root is not a real directory"
+
+  EXPANDED_TOP_COUNT=0
+  for expanded_entry in "$EXPAND_FULL_DIR"/* "$EXPAND_FULL_DIR"/.[!.]* "$EXPAND_FULL_DIR"/..?*; do
+    if [ -e "$expanded_entry" ] || [ -L "$expanded_entry" ]; then
+      EXPANDED_TOP_COUNT=$((EXPANDED_TOP_COUNT + 1))
+      case "${expanded_entry##*/}" in
+        Bom|PackageInfo|Payload) ;;
+        *) die "internal component expansion contains an unexpected top-level entry: ${expanded_entry##*/}" ;;
+      esac
+    fi
+  done
+  [ "$EXPANDED_TOP_COUNT" -eq 3 ] || die "internal component expansion does not contain exactly Bom, PackageInfo, and Payload"
+  for metadata_file in Bom PackageInfo; do
+    [ -f "$EXPAND_FULL_DIR/$metadata_file" ] && [ ! -L "$EXPAND_FULL_DIR/$metadata_file" ] \
+      || die "internal component expansion is missing metadata file: $metadata_file"
+  done
+  EXPANDED_PAYLOAD="$EXPAND_FULL_DIR/Payload"
+  [ -d "$EXPANDED_PAYLOAD" ] && [ ! -L "$EXPANDED_PAYLOAD" ] \
+    || die "internal component expansion is missing its Payload directory"
+
+  EXPANDED_UNSUPPORTED=$(find "$EXPANDED_PAYLOAD" ! -type d ! -type f -print | sed -n '1p')
+  [ -z "$EXPANDED_UNSUPPORTED" ] || die "expanded component payload contains a symlink or unsupported file type"
+  EXPANDED_METADATA=$(find "$EXPANDED_PAYLOAD" \
+    \( -name '._*' -o -name '.AppleDouble' -o -name '.DS_Store' -o -name '__MACOSX' \) \
+    -print | sed -n '1p')
+  [ -z "$EXPANDED_METADATA" ] || die "expanded component payload contains AppleDouble or Finder metadata entities"
+
+  EXPANDED_PATHS="$WORK_DIR/expanded-payload-paths.txt"
+  (
+    cd "$EXPANDED_PAYLOAD"
+    find . \( -type d -o -type f \) -print
+  ) | sed -e '/^\.$/d' -e 's#^\./##' > "$EXPANDED_PATHS"
+  if ! EXPANDED_VALIDATION=$(LC_ALL=C awk -f "$PATH_VALIDATOR" "$STAGING_PATHS" "$EXPANDED_PATHS"); then
+    die "expanded component payload path validation failed: ${EXPANDED_VALIDATION:-unknown error}"
+  fi
+  [ "$EXPANDED_VALIDATION" = "0" ] || die "expanded component payload must not contain AppleDouble metadata entities"
+
+  DIFF_OUTPUT="$WORK_DIR/expanded-payload-diff.txt"
+  if ! diff -qr "$PAYLOAD_ROOT" "$EXPANDED_PAYLOAD" > "$DIFF_OUTPUT" 2>&1; then
+    FIRST_DIFF=$(sed -n '1p' "$DIFF_OUTPUT")
+    die "expanded component payload content does not match trusted staging: ${FIRST_DIFF:-content mismatch}"
+  fi
+  for expected_executable in \
+    Applications/LarkBridge.app/Contents/MacOS/LarkBridge \
+    Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/node \
+    Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh \
+    Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/status-mac.sh \
+    Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/uninstall-mac.sh \
+    Applications/LarkBridge.app/Contents/Resources/LarkBridge/安装.command; do
+    [ -x "$EXPANDED_PAYLOAD/$expected_executable" ] \
+      || die "expanded component payload lost executable mode: $expected_executable"
+  done
+fi
 
 for expected_payload_path in \
   Applications/LarkBridge.app/Contents/Info.plist \

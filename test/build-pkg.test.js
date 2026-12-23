@@ -47,6 +47,26 @@ async function listTreeEntries(root, relative = "") {
   return output;
 }
 
+async function expectedPayloadPaths(extractRoot) {
+  const app = "Applications/LarkBridge.app";
+  const resources = `${app}/Contents/Resources/LarkBridge`;
+  const paths = new Set([
+    "Applications",
+    app,
+    `${app}/Contents`,
+    `${app}/Contents/Info.plist`,
+    `${app}/Contents/MacOS`,
+    `${app}/Contents/MacOS/LarkBridge`,
+    `${app}/Contents/Resources`,
+    resources,
+  ]);
+  for (const entry of await listTreeEntries(extractRoot)) {
+    const relative = entry.endsWith("/") ? entry.slice(0, -1) : entry;
+    paths.add(`${resources}/${relative}`);
+  }
+  return [".", ...[...paths].sort((left, right) => left.localeCompare(right, "en")).map((entry) => `./${entry}`)];
+}
+
 function fakeTool(name, body) {
   return `#!/bin/bash\nset -euo pipefail\nSELF_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd -P)\n${body}\n`;
 }
@@ -99,8 +119,55 @@ else
 fi
 `),
     pkgutil: fakeTool("pkgutil", `
+CAPTURE="$SELF_DIR/capture"
+mkdir -p "$CAPTURE"
 if [ "$1" = "--payload-files" ]; then
   cat "$SELF_DIR/payload-paths.txt"
+  exit 0
+fi
+if [ "$1" = "--expand-full" ]; then
+  if [ "$#" -ne 3 ]; then
+    echo "unexpected pkgutil --expand-full arguments" >&2
+    exit 93
+  fi
+  TARGET=$3
+  if [ -e "$TARGET" ]; then
+    echo "expand-full target already exists: $TARGET" >&2
+    exit 94
+  fi
+  if [ -f "$SELF_DIR/expand-full-fail" ]; then exit 95; fi
+  mkdir -p "$TARGET/Payload"
+  cp -R "$SELF_DIR/expanded-payload-src/." "$TARGET/Payload/"
+  : > "$TARGET/Bom"
+  : > "$TARGET/PackageInfo"
+  : > "$CAPTURE/expand-full-called"
+  printf '%s' "$TARGET" > "$CAPTURE/expand-full-target.txt"
+  if [ -f "$SELF_DIR/expand-full-extra-top-level" ]; then
+    mkdir -p "$TARGET/Scripts"
+  fi
+  if [ -f "$SELF_DIR/expand-full-extra-payload-file" ]; then
+    REL=$(sed -n '1p' "$SELF_DIR/expand-full-extra-payload-file")
+    mkdir -p "$TARGET/Payload/$(dirname "$REL")"
+    printf 'unexpected expanded file\n' > "$TARGET/Payload/$REL"
+  fi
+  if [ -f "$SELF_DIR/expand-full-remove-payload-file" ]; then
+    REL=$(sed -n '1p' "$SELF_DIR/expand-full-remove-payload-file")
+    rm -f "$TARGET/Payload/$REL"
+  fi
+  if [ -f "$SELF_DIR/expand-full-modify-payload-file" ]; then
+    REL=$(sed -n '1p' "$SELF_DIR/expand-full-modify-payload-file")
+    printf 'tampered expanded content\n' >> "$TARGET/Payload/$REL"
+  fi
+  if [ -f "$SELF_DIR/expand-full-metadata-file" ]; then
+    REL=$(sed -n '1p' "$SELF_DIR/expand-full-metadata-file")
+    mkdir -p "$TARGET/Payload/$(dirname "$REL")"
+    printf 'metadata\n' > "$TARGET/Payload/$REL"
+  fi
+  if [ -f "$SELF_DIR/expand-full-symlink" ]; then
+    REL=$(sed -n '1p' "$SELF_DIR/expand-full-symlink")
+    mkdir -p "$TARGET/Payload/$(dirname "$REL")"
+    ln -s "../../../../../../outside" "$TARGET/Payload/$REL"
+  fi
   exit 0
 fi
 echo "unexpected pkgutil arguments" >&2
@@ -144,6 +211,9 @@ cp "$APP/Contents/Info.plist" "$CAPTURE/Info.plist"
 cp "$APP/Contents/MacOS/LarkBridge" "$CAPTURE/LarkBridge"
 cp "$APP/Contents/Resources/LarkBridge/offline-manifest.json" "$CAPTURE/offline-manifest.json"
 cp "$APP/Contents/Resources/LarkBridge/scripts/lib/select-node.sh" "$CAPTURE/select-node.sh"
+rm -rf "$SELF_DIR/expanded-payload-src"
+mkdir -p "$SELF_DIR/expanded-payload-src"
+cp -R "$ROOT/." "$SELF_DIR/expanded-payload-src/"
 find "$ROOT" -type f \\( -name preinstall -o -name postinstall \\) -print > "$CAPTURE/payload-pkg-scripts.txt"
 if [ -f "$SELF_DIR/fail-pkgbuild" ]; then exit 96; fi
 printf 'synthetic component package for tests\\n' > "$OUTPUT"
@@ -179,22 +249,6 @@ printf '/// synthetic unsigned product archive for tests %s\\n' "$(wc -c < "$DIS
     await writeFile(fakeBin, name, body, 0o755);
   }
 }
-const DEFAULT_PAYLOAD_PATHS = [
-  ".",
-  "./Applications",
-  "./Applications/LarkBridge.app",
-  "./Applications/LarkBridge.app/Contents",
-  "./Applications/LarkBridge.app/Contents/Info.plist",
-  "./Applications/LarkBridge.app/Contents/MacOS",
-  "./Applications/LarkBridge.app/Contents/MacOS/LarkBridge",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/offline-manifest.json",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/runtime/bin/node",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/node_modules/@microsoft/copilot-sdk/package.json",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/node_modules/@microsoft/copilot-sdk/node_modules/koffi/package.json",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/lib/select-node.sh",
-  "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install.js",
-];
-
 async function createFixture(options = {}) {
   const version = options.version ?? "0.1.2";
   const arch = options.arch ?? "arm64";
@@ -348,14 +402,37 @@ async function createFixture(options = {}) {
   }
 
   await writeFile(fakeBin, "node-arch", nodeArch);
-  await writeFile(
-    fakeBin,
-    "payload-paths.txt",
-    `${(options.payloadPaths ?? DEFAULT_PAYLOAD_PATHS).join("\n")}\n`,
+  const payloadPaths = options.payloadPaths
+    ? [...options.payloadPaths]
+    : await expectedPayloadPaths(extractRoot);
+  payloadPaths.push(
+    ...(options.rawAppleDoublePaths ?? []),
+    ...(options.extraPayloadPaths ?? []),
   );
+  const finalPayloadPaths = options.omitPayloadPath
+    ? payloadPaths.filter((entry) => entry !== options.omitPayloadPath)
+    : payloadPaths;
+  await writeFile(fakeBin, "payload-paths.txt", `${finalPayloadPaths.join("\n")}\n`);
   if (options.uname) await writeFile(fakeBin, "uname-value", options.uname);
   if (options.failProductbuild) await writeFile(fakeBin, "fail-productbuild", "1\n");
   if (options.failPkgbuild) await writeFile(fakeBin, "fail-pkgbuild", "1\n");
+  if (options.expandFullFail) await writeFile(fakeBin, "expand-full-fail", "1\n");
+  if (options.expandedExtraTopLevel) await writeFile(fakeBin, "expand-full-extra-top-level", "1\n");
+  if (options.expandedExtraPayloadFile) {
+    await writeFile(fakeBin, "expand-full-extra-payload-file", `${options.expandedExtraPayloadFile}\n`);
+  }
+  if (options.expandedRemovePayloadFile) {
+    await writeFile(fakeBin, "expand-full-remove-payload-file", `${options.expandedRemovePayloadFile}\n`);
+  }
+  if (options.expandedModifyPayloadFile) {
+    await writeFile(fakeBin, "expand-full-modify-payload-file", `${options.expandedModifyPayloadFile}\n`);
+  }
+  if (options.expandedMetadataFile) {
+    await writeFile(fakeBin, "expand-full-metadata-file", `${options.expandedMetadataFile}\n`);
+  }
+  if (options.expandedSymlink) {
+    await writeFile(fakeBin, "expand-full-symlink", `${options.expandedSymlink}\n`);
+  }
 
   return {
     workspace,
@@ -402,7 +479,7 @@ async function readCapture(fixture, relative) {
   return fsp.readFile(path.join(fixture.fakeBin, "capture", ...relative.split("/")), "utf8");
 }
 
-test("build-pkg.sh is LF-only, macOS Bash 3.2 compatible, and has no privilege or Gatekeeper bypass", async () => {
+test("build-pkg.sh is LF-only, macOS Bash 3.2 compatible, has no privilege or Gatekeeper bypass, and restricts full expansion to the trusted internal component", async () => {
   const source = await fsp.readFile(BUILD_SCRIPT, "utf8");
   assert.equal(source.includes("\r"), false);
   assert.match(source, /^#!\/bin\/bash\n/);
@@ -410,6 +487,11 @@ test("build-pkg.sh is LF-only, macOS Bash 3.2 compatible, and has no privilege o
   assert.doesNotMatch(source, /\bsudo\b|\bxattr\b|\bspctl\b|\blaunchctl\b/);
   assert.doesNotMatch(source, /--scripts|postinstall|scripts\/pkg/);
   assert.doesNotMatch(source, /pkgbuild[^\n]*scripts\/install|productbuild[^\n]*--sign/);
+  assert.equal((source.match(/--expand-full/g) ?? []).length, 1);
+  assert.match(source, /pkgutil --expand-full "\$COMPONENT_PKG" "\$EXPAND_FULL_DIR"/);
+  assert.doesNotMatch(source, /--flatten(?:-full)?\b/);
+  assert.doesNotMatch(source, /pkgutil --expand(?!-full)/);
+  assert.doesNotMatch(source, /pkgutil --expand-full[^\n]*(INPUT_ZIP|APP_SOURCE|EXTRACT_DIR)/);
   const syntax = spawnSync(
     process.platform === "win32" ? "bash" : "/bin/bash",
     ["-n", toBashPath(BUILD_SCRIPT)],
@@ -435,6 +517,9 @@ test("arm64 build verifies inputs, installs only the app bundle, disables reloca
     assert.doesNotMatch(await readCapture(fixture, "pkgbuild-args.txt"), /^--scripts$/m);
     assert.doesNotMatch(await readCapture(fixture, "productbuild-args.txt"), /^--sign$/m);
     assert.equal(await readCapture(fixture, "payload-pkg-scripts.txt"), "");
+    await assert.rejects(
+      fsp.access(path.join(fixture.fakeBin, "capture", "expand-full-called")),
+    );
 
     const componentPlist = await readCapture(fixture, "component.plist");
     assert.match(componentPlist, /<key>BundleIsRelocatable<\/key>\s*<false\/>/);
@@ -604,6 +689,170 @@ test("bundled Copilot CLI binaries, licenses, packages, and manifest keys are re
   }
 });
 
+test("paired pkgbuild AppleDouble metadata is accepted only after isolated full-expansion verification", async () => {
+  const fixture = await createFixture({
+    rawAppleDoublePaths: [
+      "./._Applications",
+      "./Applications/._LarkBridge.app",
+      "./Applications/LarkBridge.app/Contents/MacOS/._LarkBridge",
+      "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/._package.json",
+    ],
+  });
+  try {
+    const result = runBuilder(fixture);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /validating paired pkgbuild AppleDouble metadata/);
+    await fsp.access(path.join(fixture.fakeBin, "capture", "expand-full-called"));
+    const expansionTarget = await readCapture(fixture, "expand-full-target.txt");
+    assert.match(expansionTarget, /\/larkbridge-pkg\.[^/]+\/expanded-full$/);
+    await fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml"));
+    await fsp.access(path.join(fixture.repo, "artifacts", "pkg", fixture.outputName));
+  } finally {
+    await fsp.rm(fixture.workspace, { recursive: true, force: true });
+  }
+});
+
+test("invalid or unpaired raw component AppleDouble metadata is rejected before expansion", async () => {
+  const cases = [
+    [
+      "orphan metadata",
+      { rawAppleDoublePaths: ["./._Missing"] },
+      /unpaired AppleDouble metadata/,
+    ],
+    [
+      "duplicate metadata",
+      { rawAppleDoublePaths: ["./._Applications", "./._Applications"] },
+      /duplicate path/,
+    ],
+    [
+      "unknown real path",
+      {
+        extraPayloadPaths: [
+          "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/unexpected.txt",
+        ],
+      },
+      /unknown path/,
+    ],
+    [
+      "missing real path",
+      {
+        rawAppleDoublePaths: ["./._Applications"],
+        omitPayloadPath: "./Applications/LarkBridge.app/Contents/Resources/LarkBridge/prompt.md",
+      },
+      /do not exactly match staging/,
+    ],
+    [
+      "path traversal",
+      { extraPayloadPaths: ["./Applications/../._Applications"] },
+      /unsafe or invalid/,
+    ],
+    [
+      "Finder metadata",
+      { extraPayloadPaths: ["./Applications/LarkBridge.app/.DS_Store"] },
+      /unsafe or invalid/,
+    ],
+    [
+      "metadata directory",
+      { extraPayloadPaths: ["./Applications/._LarkBridge.app/evil"] },
+      /unsafe or invalid/,
+    ],
+    [
+      "out-of-scope paired path",
+      { extraPayloadPaths: ["./Library", "./._Library"] },
+      /writes outside \/Applications\/LarkBridge\.app/,
+    ],
+  ];
+
+  for (const [name, options, expected] of cases) {
+    const fixture = await createFixture(options);
+    try {
+      const result = runBuilder(fixture);
+      assert.notEqual(result.status, 0, `${name} unexpectedly passed`);
+      assert.match(result.stderr, expected, `${name}: ${result.stderr}`);
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "expand-full-called")),
+      );
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml")),
+      );
+    } finally {
+      await fsp.rm(fixture.workspace, { recursive: true, force: true });
+    }
+  }
+});
+
+test("isolated expansion must contain exactly the trusted staging tree without metadata or unsupported entities", async () => {
+  const cases = [
+    [
+      "extra top-level entry",
+      { expandedExtraTopLevel: true },
+      /unexpected top-level entry: Scripts/,
+    ],
+    [
+      "extra payload file",
+      {
+        expandedExtraPayloadFile:
+          "Applications/LarkBridge.app/Contents/Resources/LarkBridge/unexpected.txt",
+      },
+      /unknown path/,
+    ],
+    [
+      "missing payload file",
+      {
+        expandedRemovePayloadFile:
+          "Applications/LarkBridge.app/Contents/Resources/LarkBridge/prompt.md",
+      },
+      /do not exactly match staging/,
+    ],
+    [
+      "content mismatch",
+      {
+        expandedModifyPayloadFile:
+          "Applications/LarkBridge.app/Contents/Resources/LarkBridge/prompt.md",
+      },
+      /content does not match trusted staging/,
+    ],
+    [
+      "metadata entity",
+      {
+        expandedMetadataFile:
+          "Applications/LarkBridge.app/Contents/Resources/LarkBridge/._package.json",
+      },
+      /AppleDouble or Finder metadata entities/,
+    ],
+    ["expansion failure", { expandFullFail: true }, /unable to expand internal component package/],
+    ...(process.platform === "win32"
+      ? []
+      : [
+          [
+            "symlink entity",
+            {
+              expandedSymlink:
+                "Applications/LarkBridge.app/Contents/Resources/LarkBridge/unexpected-link",
+            },
+            /symlink or unsupported file type/,
+          ],
+        ]),
+  ];
+
+  for (const [name, options, expected] of cases) {
+    const fixture = await createFixture({
+      rawAppleDoublePaths: ["./._Applications"],
+      ...options,
+    });
+    try {
+      const result = runBuilder(fixture);
+      assert.notEqual(result.status, 0, `${name} unexpectedly passed`);
+      assert.match(result.stderr, expected, `${name}: ${result.stderr}`);
+      await assert.rejects(
+        fsp.access(path.join(fixture.fakeBin, "capture", "Distribution.xml")),
+      );
+    } finally {
+      await fsp.rm(fixture.workspace, { recursive: true, force: true });
+    }
+  }
+});
+
 test("AppleDouble, .DS_Store, __MACOSX, unsafe archive paths, and out-of-scope payloads are rejected", async () => {
   for (const [option, expected] of [
     ["appleDouble", /AppleDouble or Finder metadata/],
@@ -673,10 +922,7 @@ test("AppleDouble, .DS_Store, __MACOSX, unsafe archive paths, and out-of-scope p
   }
 
   const outsideApplications = await createFixture({
-    payloadPaths: [
-      ...DEFAULT_PAYLOAD_PATHS,
-      "./Library/LaunchAgents/com.larkbridge.mac.plist",
-    ],
+    extraPayloadPaths: ["./Library/LaunchAgents/com.larkbridge.mac.plist"],
   });
   try {
     const result = runBuilder(outsideApplications);

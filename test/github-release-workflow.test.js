@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -160,7 +161,9 @@ test("bundled Copilot CLI and SDK platform packages are hard-rejected while the 
   }
 
   for (const requiredHardCheck of [
-    'ZIP_ENTRIES="$(/usr/bin/unzip -Z1 "$ZIP_PATH")"',
+    'ZIP_ENTRY_LIST="$SANDBOX/offline-zip-entries.txt"',
+    '/usr/bin/unzip -Z1 "$ZIP_PATH" > "$ZIP_ENTRY_LIST"',
+    'grep -E "$FORBIDDEN_COPILOT_ENTRY" "$ZIP_ENTRY_LIST" >/dev/null',
     "Offline ZIP contains a forbidden bundled Copilot CLI",
     "Offline ZIP is missing the required @microsoft/copilot-sdk package.",
     "offline-manifest.json still describes a bundled Copilot CLI or Copilot SDK platform package",
@@ -251,6 +254,76 @@ test("bundled Copilot CLI and SDK platform packages are hard-rejected while the 
   assert.match(publishJob, /npm install -g @github\/copilot/u);
   assert.match(publishJob, /本安装包不内置 Copilot CLI/u);
   assert.equal(publishJob.includes("Copilot CLI \\`--version\\` 烟测"), false);
+});
+
+test("offline ZIP entry checks read the full list without pipefail SIGPIPE", () => {
+  const patternMatch = buildJob.match(/FORBIDDEN_COPILOT_ENTRY='([^']+)'/u);
+  assert.ok(patternMatch);
+  assert.equal(
+    buildJob.includes('printf \'%s\\n\' "$ZIP_ENTRIES" | grep'),
+    false,
+  );
+  const checkStart = buildJob.indexOf("          FORBIDDEN_GREP_STATUS=0");
+  const checkEnd = buildJob.indexOf("          MANIFEST_ENTRIES=", checkStart);
+  assert.ok(checkStart >= 0 && checkEnd > checkStart);
+  const checkCode = buildJob
+    .slice(checkStart, checkEnd)
+    .split("\n")
+    .map((line) => line.replace(/^ {10}/u, ""))
+    .join("\n");
+  assert.equal(checkCode.includes("grep -Eq"), false);
+  assert.match(
+    checkCode,
+    /grep -E "\$FORBIDDEN_COPILOT_ENTRY" "\$ZIP_ENTRY_LIST" >\/dev\/null/u,
+  );
+  assert.match(checkCode, /SDK_GREP_STATUS=\$\?/u);
+  assert.match(checkCode, /forbidden bundled Copilot CLI/u);
+  assert.match(checkCode, /missing the required @microsoft\/copilot-sdk package/u);
+
+  const fillerCount = 60000;
+  const runCase = (entries) => {
+    const entryCommands = entries
+      .map((entry) => "printf '%s\\n' '" + entry + "'")
+      .join("\n");
+    const script = [
+      "set -euo pipefail",
+      'TMP_DIR="$(mktemp -d)"',
+      "trap 'rm -rf \"$TMP_DIR\"' EXIT",
+      'ZIP_ENTRY_LIST="$TMP_DIR/entries.txt"',
+      "FORBIDDEN_COPILOT_ENTRY='" + patternMatch[1] + "'",
+      "{",
+      entryCommands,
+      "  awk 'BEGIN { for (i = 0; i < " + fillerCount + "; i++) printf \"LarkBridge/node_modules/filler-%05d/index.js\\n\", i }'",
+      '} > "$ZIP_ENTRY_LIST"',
+      checkCode,
+      "printf 'CHECK_COMPLETED\\n'",
+    ].join("\n");
+    return spawnSync("bash", ["-s"], { input: script, encoding: "utf8" });
+  };
+
+  const allowed = runCase([
+    "LarkBridge/runtime/bin/node",
+    "LarkBridge/node_modules/@microsoft/copilot-sdk/package.json",
+  ]);
+  assert.equal(allowed.status, 0, allowed.stderr || allowed.stdout);
+  assert.match(allowed.stdout, /CHECK_COMPLETED/u);
+
+  const forbidden = runCase([
+    "LarkBridge/node_modules/@microsoft/copilot-sdk/package.json",
+    "LarkBridge/runtime/bin/copilot",
+  ]);
+  assert.equal(forbidden.status, 1, forbidden.stderr || forbidden.stdout);
+  assert.match(
+    forbidden.stdout + "\n" + forbidden.stderr,
+    /Offline ZIP contains a forbidden bundled Copilot CLI/u,
+  );
+
+  const missingSdk = runCase(["LarkBridge/runtime/bin/node"]);
+  assert.equal(missingSdk.status, 1, missingSdk.stderr || missingSdk.stdout);
+  assert.match(
+    missingSdk.stdout + "\n" + missingSdk.stderr,
+    /Offline ZIP is missing the required @microsoft\/copilot-sdk package/u,
+  );
 });
 
 test("Actions artifacts are staged flat and downloaded by exact artifact name", () => {
