@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 
 import { createBridge } from '../src/bridge.js';
+import { createOwnerBinding } from '../src/owner-binding.js';
 import { createJsonLogger, parseArguments } from '../src/index.js';
 
 const OWNER_OPEN_ID = 'ou_canary_owner';
@@ -164,6 +165,7 @@ function createCopilotStub(handlers = {}) {
   const calls = {
     prompts: [],
     resets: 0,
+    resumes: [],
     stops: 0,
   };
 
@@ -182,8 +184,25 @@ function createCopilotStub(handlers = {}) {
       async reset() {
         calls.resets += 1;
         if (handlers.reset) {
-          await handlers.reset({ calls });
+          return await handlers.reset({ calls });
         }
+        return { sessionId: 'session-reset', createdInProcess: true, active: true };
+      },
+      async resumeSession(sessionId) {
+        calls.resumes.push(sessionId);
+        if (handlers.resumeSession) {
+          return await handlers.resumeSession({ sessionId, calls });
+        }
+        return { sessionId, createdInProcess: true, active: true };
+      },
+      async getSessionInfo() {
+        if (handlers.getSessionInfo) {
+          return await handlers.getSessionInfo({ calls });
+        }
+        return { sessionId: null, createdInProcess: false, active: false };
+      },
+      async getCurrentSessionId() {
+        return (await handlers.getSessionInfo?.({ calls }))?.sessionId ?? null;
       },
       async stop() {
         calls.stops += 1;
@@ -223,7 +242,7 @@ function createFilesStub(handlers = {}) {
         saveNumber += 1;
         const messageDirectory = path.join(
           workspace,
-          'inbox',
+          'lark_file',
           `msg-test-${saveNumber}`,
         );
         const savedPath = path.join(
@@ -240,7 +259,9 @@ function createFilesStub(handlers = {}) {
           return handlers.readOutgoing({ workspace, relativePath, calls });
         }
 
-        const absolutePath = path.join(workspace, relativePath);
+        const absolutePath = path.isAbsolute(relativePath)
+          ? relativePath
+          : path.resolve(workspace, relativePath);
         return {
           fileName: path.basename(absolutePath),
           data: await readFile(absolutePath),
@@ -316,11 +337,24 @@ async function createHarness(t, options = {}) {
     copilotPath: '/opt/copilot-canary',
   };
 
+  const bindingState = await createTempDirectory(
+    t,
+    'lark-bridge-owner-binding-',
+  );
+  const ownerBinding = options.ownerBinding ?? createOwnerBinding({
+    config,
+    stateDirectory: bindingState,
+  });
+  if (!options.ownerBinding) await ownerBinding.load();
+
   const bridge = await createBridge({
     config,
     feishu: feishuStub.feishu,
     copilot: copilotStub.copilot,
     files: filesStub.files,
+    ownerBinding,
+    sessionIntegration: options.sessionIntegration,
+    createdSessionIds: options.createdSessionIds,
     statePath: options.statePath,
     statusPath: options.statusPath,
     logger: log.logger,
@@ -368,12 +402,12 @@ test('rejected events explain the failed check without logging IDs or forwarding
   await harness.bridge.flush();
 
   const rejected = harness.logs.filter((entry) => entry.reason === 'unauthorized');
-  assert.deepEqual(rejected.map((entry) => entry.stage), [
-    'not_user',
+  assert.deepEqual(rejected.map((entry) => entry.stage).sort(), [
     'not_private_chat',
+    'not_user',
+    'open_id_mismatch',
+    'open_id_mismatch',
     'open_id_missing',
-    'open_id_mismatch',
-    'open_id_mismatch',
     'operator_id_invalid',
   ]);
   assertNoCanary(harness.logs, [
@@ -385,6 +419,43 @@ test('rejected events explain the failed check without logging IDs or forwarding
   assert.deepEqual(harness.calls.feishu.openIdTexts, []);
 });
 
+test('first valid private message binds through owner-binding and flush waits for in-flight authorization', async (t) => {
+  const workspace = await createTempDirectory(t);
+  const bindingState = await createTempDirectory(t, 'lark-owner-first-');
+  const config = {
+    appId: 'cli_first_owner',
+    appSecret: APP_SECRET_CANARY,
+    allowedOpenIds: [],
+    workspace,
+    copilotPath: '/opt/copilot-canary',
+  };
+  const persisted = createOwnerBinding({ config, stateDirectory: bindingState });
+  await persisted.load();
+  const started = deferred();
+  const release = deferred();
+  const ownerBinding = {
+    getOwnerOpenId: () => persisted.getOwnerOpenId(),
+    async authorizeMessage(event, options) {
+      started.resolve();
+      await release.promise;
+      return persisted.authorizeMessage(event, options);
+    },
+  };
+  const harness = await createHarness(t, { workspace, ownerBinding });
+
+  harness.bridge.onEvent(rawEvent({ messageId: 'om_first_bind' }));
+  await started.promise;
+  const flushing = harness.bridge.flush();
+  await tick();
+  assert.deepEqual(harness.calls.copilot.prompts, []);
+  release.resolve();
+  await flushing;
+
+  assert.equal(persisted.getOwnerOpenId(), OWNER_OPEN_ID);
+  assert.deepEqual(harness.calls.copilot.prompts, ['hello']);
+  assert.equal(harness.calls.feishu.replies.length, 1);
+  await harness.bridge.stop();
+});
 test('authenticates owner p2p first, queues quickly, deduplicates, and serializes one session', async (t) => {
   const firstStarted = deferred();
   const releaseFirst = deferred();
@@ -733,6 +804,171 @@ test('copilot failure after partial output and empty output produce sanitized te
       },
       [canary],
     );
+    assert.equal(
+      harness.logs.find((entry) => entry.event === 'copilot_ask_failed')?.code,
+      'COPILOT_UNKNOWN',
+    );
+    await harness.bridge.stop();
+  });
+
+  await t.test('partial failure keeps message boundaries and does not prepend tool progress to the result', async (st) => {
+    const harness = await createHarness(st, {
+      copilotHandlers: {
+        async ask({ onDelta }) {
+          onDelta('Let me inspect first.', { messageId: 'message-progress' });
+          onDelta('有用的结果', { messageId: 'message-final' });
+          throw new Error('model failed after partial result');
+        },
+      },
+    });
+
+    harness.bridge.onEvent(
+      rawEvent({
+        messageId: 'om_separated_partial',
+        content: JSON.stringify({ text: 'work' }),
+      }),
+    );
+    await harness.bridge.flush();
+
+    assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
+      '有用的结果\n\n生成未能完成，请稍后重试。',
+    ]);
+    assert.ok(
+      harness.calls.feishu.replies[0].updates.some((text) =>
+        text.includes('Let me inspect first.\n\n有用的结果'),
+      ),
+    );
+    await harness.bridge.stop();
+  });
+
+  await t.test('long task timeout after useful text and a sent file finishes without a failure suffix', async (st) => {
+    const canary = 'CANARY_LONG_TASK_TIMEOUT';
+    let deliveryStatus;
+    const harness = await createHarness(st, {
+      filesHandlers: {
+        readOutgoing() {
+          return { fileName: 'report.txt', data: Buffer.from('published') };
+        },
+      },
+      copilotHandlers: {
+        async ask({ onDelta, sendFile }) {
+          onDelta('Let me inspect first.', { messageId: 'message-progress' });
+          onDelta('最终总结', { messageId: 'message-final' });
+          deliveryStatus = await sendFile('lark_file/report.txt', () => true);
+          throw Object.assign(new Error(canary), {
+            code: 'COPILOT_TIMEOUT',
+            partialText: '最终总结',
+          });
+        },
+      },
+    });
+
+    harness.bridge.onEvent(
+      rawEvent({
+        messageId: 'om_long_timeout',
+        content: JSON.stringify({ text: 'long work' }),
+      }),
+    );
+    await harness.bridge.flush();
+
+    assert.equal(deliveryStatus, 'sent');
+    assert.deepEqual(harness.calls.feishu.replies[0].finishes, ['最终总结']);
+    assert.equal(
+      harness.calls.feishu.replies[0].finishes[0].includes('生成未能完成'),
+      false,
+    );
+    assert.ok(
+      harness.logs.some(
+        (entry) =>
+          entry.event === 'copilot_ask_failed' &&
+          entry.code === 'COPILOT_TIMEOUT',
+      ),
+    );
+    assertNoCanary(
+      {
+        logs: harness.logs,
+        reply: harness.calls.feishu.replies,
+        texts: harness.calls.feishu.texts,
+      },
+      [canary],
+    );
+    await harness.bridge.stop();
+  });
+
+  await t.test('successful file delivery is a terminal success when cleanup ends without text', async (st) => {
+    const harness = await createHarness(st, {
+      filesHandlers: {
+        readOutgoing() {
+          return { fileName: 'report.txt', data: Buffer.from('published') };
+        },
+      },
+      copilotHandlers: {
+        async ask({ onDelta, sendFile }) {
+          onDelta('Let me render first.', { messageId: 'message-progress' });
+          assert.equal(
+            await sendFile('lark_file/report.txt', () => true),
+            'sent',
+          );
+          throw Object.assign(new Error('cleanup failed'), {
+            code: 'COPILOT_RUN_FAILED',
+            partialText: '',
+          });
+        },
+      },
+    });
+
+    harness.bridge.onEvent(
+      rawEvent({
+        messageId: 'om_file_only_cleanup',
+        content: JSON.stringify({ text: 'render' }),
+      }),
+    );
+    await harness.bridge.flush();
+
+    assert.deepEqual(harness.calls.feishu.replies[0].finishes, ['处理失败，请稍后重试。']);
+    assert.equal(harness.calls.feishu.files.length, 1);
+    await harness.bridge.stop();
+  });
+
+  await t.test('timeout with no usable output is still an explicit failure', async (st) => {
+    const canary = 'CANARY_TIMEOUT_NO_OUTPUT';
+    const harness = await createHarness(st, {
+      copilotHandlers: {
+        async ask() {
+          throw Object.assign(new Error(canary), {
+            code: 'COPILOT_TIMEOUT',
+            partialText: '',
+          });
+        },
+      },
+    });
+
+    harness.bridge.onEvent(
+      rawEvent({
+        messageId: 'om_timeout_no_output',
+        content: JSON.stringify({ text: 'long work' }),
+      }),
+    );
+    await harness.bridge.flush();
+
+    assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
+      '处理超时，本次未返回可显示内容。',
+    ]);
+    assert.ok(
+      harness.logs.some(
+        (entry) =>
+          entry.event === 'copilot_ask_failed' &&
+          entry.code === 'COPILOT_TIMEOUT',
+      ),
+    );
+    assertNoCanary(
+      {
+        logs: harness.logs,
+        reply: harness.calls.feishu.replies,
+        texts: harness.calls.feishu.texts,
+      },
+      [canary],
+    );
     await harness.bridge.stop();
   });
 
@@ -823,7 +1059,7 @@ test('acknowledges image and office files once, then attaches accumulated refere
         operations.push(`save:${fileName}:${Buffer.concat(chunks).length}`);
         const messageDirectory = path.join(
           root,
-          'inbox',
+          'lark_file',
           fileName === excelName ? 'msg-file' : 'msg-image',
         );
         const savedPath = path.join(messageDirectory, fileName);
@@ -869,11 +1105,11 @@ test('acknowledges image and office files once, then attaches accumulated refere
 
   const imagePath = path.join(
     workspace,
-    'inbox',
+    'lark_file',
     'msg-image',
     'image',
   );
-  const xlsxPath = path.join(workspace, 'inbox', 'msg-file', excelName);
+  const xlsxPath = path.join(workspace, 'lark_file', 'msg-file', excelName);
   const imageBytes = Buffer.byteLength('content-for-om_image');
   const xlsxBytes = Buffer.byteLength('content-for-om_xlsx');
   assert.deepEqual(operations, [
@@ -888,8 +1124,8 @@ test('acknowledges image and office files once, then attaches accumulated refere
       message_type: 'text',
       text: '一起看看',
       attachments: [
-        { type: 'image', name: 'image', local_path: imagePath, relative_path: 'inbox/msg-image/image' },
-        { type: 'file', name: excelName, local_path: xlsxPath, relative_path: `inbox/msg-file/${excelName}` },
+        { type: 'image', name: 'image', local_path: imagePath, relative_path: 'lark_file/msg-image/image' },
+        { type: 'file', name: excelName, local_path: xlsxPath, relative_path: `lark_file/msg-file/${excelName}` },
       ],
     },
   ]);
@@ -928,11 +1164,11 @@ test('acknowledges image and office files once, then attaches accumulated refere
 
 test('unsafe relative paths are omitted while the attachment and Copilot turn still run', async (t) => {
   const unsafeName = 'report\u2028injected.xlsx';
+  let observedMessage;
   const harness = await createHarness(t, {
     copilotHandlers: {
       async ask({ message }) {
-        assert.ok(message.attachments[0].local_path.endsWith(unsafeName));
-        assert.equal(message.attachments[0].relative_path, undefined);
+        observedMessage = message;
         return '模型正常完成';
       },
     },
@@ -961,6 +1197,8 @@ test('unsafe relative paths are omitted while the attachment and Copilot turn st
     { chatId: 'oc_chat_1', text: '已收到文件' },
   ]);
   assert.equal(harness.calls.copilot.prompts.length, 1);
+  assert.ok(observedMessage.attachments[0].local_path.endsWith(unsafeName));
+  assert.equal(observedMessage.attachments[0].relative_path, undefined);
   assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
     '模型正常完成',
   ]);
@@ -1194,7 +1432,7 @@ test('/new is serialized with prompts and uses the single copilot session', asyn
   ]);
   assert.deepEqual(harness.calls.copilot.prompts, ['before', 'after']);
   assert.deepEqual(harness.calls.feishu.texts, [
-    { chatId: 'oc_chat_1', text: '已新开对话，上下文已清空' },
+    { chatId: 'oc_chat_1', text: '已新建会话' },
   ]);
   await harness.bridge.stop();
 });
@@ -1299,13 +1537,13 @@ test('private menu new_session shares the /new queue and replies only to the con
     'before-start',
     'before-end',
     'reset',
-    'owner-reply:已新开对话，上下文已清空',
+    'owner-reply:已新建会话',
     'ask:after',
   ]);
   assert.equal(harness.calls.copilot.resets, 1);
   assert.deepEqual(harness.calls.copilot.prompts, ['before', 'after']);
   assert.deepEqual(harness.calls.feishu.openIdTexts, [
-    { openId: OWNER_OPEN_ID, text: '已新开对话，上下文已清空' },
+    { openId: OWNER_OPEN_ID, text: '已新建会话' },
   ]);
   assert.deepEqual(harness.calls.feishu.texts, []);
   assert.deepEqual(harness.calls.feishu.files, []);
@@ -1368,7 +1606,7 @@ test('menu handler accepts only official nested operator identity and rejects ma
 
   assert.equal(harness.calls.copilot.resets, 1);
   assert.deepEqual(harness.calls.feishu.openIdTexts, [
-    { openId: OWNER_OPEN_ID, text: '已新开对话，上下文已清空' },
+    { openId: OWNER_OPEN_ID, text: '已新建会话' },
   ]);
   assertNoCanary(
     harness.logs,
@@ -1482,154 +1720,70 @@ test('menu reset and owner feedback failures are sanitized and never fall back t
   });
 });
 
-test('/send works only for explicit owner commands, validates paths, and never follows model output', async (t) => {
+test('/send is ordinary model text and never triggers direct file delivery', async (t) => {
   const workspace = await createTempDirectory(t);
   await writeFile(path.join(workspace, 'report.txt'), 'report bytes', 'utf8');
-
   const harness = await createHarness(t, {
     workspace,
     copilotHandlers: {
       async ask() {
-        return '模型建议执行 /send ./report.txt 和 /send config.json';
+        return { text: '模型答复', usage: null };
       },
     },
   });
 
-  harness.bridge.onEvent(
-    rawEvent({
-      messageId: 'om_send_ok',
-      content: JSON.stringify({ text: '/send ./report.txt' }),
-    }),
-  );
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_send_as_text',
+    content: JSON.stringify({ text: '/send ./report.txt' }),
+  }));
   await harness.bridge.flush();
 
-  assert.deepEqual(harness.calls.files.reads, [
-    { workspace, relativePath: './report.txt' },
-  ]);
-  assert.equal(harness.calls.feishu.files.length, 1);
-  assert.equal(harness.calls.feishu.files[0].chatId, 'oc_chat_1');
-  assert.equal(harness.calls.feishu.files[0].fileName, 'report.txt');
-  assert.deepEqual(
-    harness.calls.feishu.files[0].data,
-    Buffer.from('report bytes'),
-  );
-  assert.deepEqual(harness.calls.copilot.prompts, []);
-
-  harness.bridge.onEvent(
-    rawEvent({
-      messageId: 'om_model_mentions_send',
-      content: JSON.stringify({ text: 'please answer' }),
-    }),
-  );
-  await harness.bridge.flush();
-
-  assert.deepEqual(harness.calls.copilot.prompts, ['please answer']);
-  assert.equal(harness.calls.files.reads.length, 1);
-  assert.equal(harness.calls.feishu.files.length, 1);
-
-  const invalidCommands = [
-    '/send ../outside.txt',
-    '/send /etc/passwd',
-    '/send folder\\secret.txt',
-    '/send ~/secret.txt',
-    '/send config.json',
-    '/send .env',
-    '/send credentials/token.txt',
-    '/send keys/id.pem',
-    '/send logs/history.txt',
-    '/send %252e%252e/report.txt',
-    '/send subfolder/.hidden.txt',
-    '/send ./token.json',
-    '/send 遇到\u2028换行.txt',
-    '/send ./a//b',
-    '/send',
-  ];
-  for (let index = 0; index < invalidCommands.length; index += 1) {
-    harness.bridge.onEvent(
-      rawEvent({
-        messageId: `om_invalid_send_${index}`,
-        content: JSON.stringify({ text: invalidCommands[index] }),
-      }),
-    );
-  }
-  await harness.bridge.flush();
-
-  assert.equal(harness.calls.files.reads.length, 1);
-  assert.equal(harness.calls.feishu.files.length, 1);
-  assert.equal(
-    harness.calls.feishu.texts.filter(
-      (entry) => entry.text === '用法：/send <工作区相对路径>',
-    ).length,
-    invalidCommands.length,
-  );
+  assert.deepEqual(harness.calls.copilot.prompts, ['/send ./report.txt']);
+  assert.deepEqual(harness.calls.files.reads, []);
+  assert.deepEqual(harness.calls.feishu.files, []);
+  assert.deepEqual(harness.calls.feishu.replies[0].finishes, ['模型答复']);
   await harness.bridge.stop();
 });
 
-test('/send distinguishes local read failure from transport failure without logging raw errors', async (t) => {
+test('model-selected file delivery supports multiple relative and absolute local files without a fixed suffix', async (t) => {
   const workspace = await createTempDirectory(t);
-  const readCanary = 'CANARY_READ_OUTGOING';
-  const sendCanary = 'CANARY_SEND_FILE';
-  const readHarness = await createHarness(t, {
+  const outside = await createTempDirectory(t, 'lark-bridge-outside-');
+  await writeFile(path.join(workspace, 'one.txt'), 'one', 'utf8');
+  await writeFile(path.join(workspace, 'two.txt'), 'two', 'utf8');
+  const absolutePath = path.join(outside, 'absolute.txt');
+  await writeFile(absolutePath, 'absolute', 'utf8');
+  const outcomes = [];
+  const harness = await createHarness(t, {
     workspace,
-    filesHandlers: {
-      async readOutgoing() {
-        throw new Error(readCanary);
+    copilotHandlers: {
+      async ask({ sendFile }) {
+        outcomes.push(await sendFile('one.txt', () => true));
+        outcomes.push(await sendFile(absolutePath, () => true));
+        outcomes.push(await sendFile('two.txt', () => true));
+        return { text: '已回传三个文件', usage: null };
       },
     },
   });
 
-  readHarness.bridge.onEvent(
-    rawEvent({
-      messageId: 'om_send_read_fail',
-      content: JSON.stringify({ text: '/send ./report.txt' }),
-    }),
-  );
-  await readHarness.bridge.flush();
-  assert.deepEqual(readHarness.calls.feishu.texts, [
-    {
-      chatId: 'oc_chat_1',
-      text: '无法回传该文件，请确认它是工作区内的普通相对路径文件。',
-    },
-  ]);
-  assertNoCanary(
-    { logs: readHarness.logs, texts: readHarness.calls.feishu.texts },
-    [readCanary],
-  );
-  await readHarness.bridge.stop();
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_natural_files',
+    content: JSON.stringify({ text: '把这几份文件发给我' }),
+  }));
+  await harness.bridge.flush();
 
-  const sendHarness = await createHarness(t, {
-    workspace,
-    filesHandlers: {
-      async readOutgoing() {
-        return {
-          fileName: 'report.txt',
-          data: Buffer.from('safe bytes'),
-        };
-      },
-    },
-    feishuHandlers: {
-      async sendFile() {
-        throw new Error(sendCanary);
-      },
-    },
-  });
-  sendHarness.bridge.onEvent(
-    rawEvent({
-      messageId: 'om_send_transport_fail',
-      content: JSON.stringify({ text: '/send ./report.txt' }),
-    }),
+  assert.deepEqual(outcomes, ['sent', 'sent', 'sent']);
+  assert.deepEqual(
+    harness.calls.feishu.files.map((entry) => [entry.chatId, entry.fileName]),
+    [
+      ['oc_chat_1', 'one.txt'],
+      ['oc_chat_1', 'absolute.txt'],
+      ['oc_chat_1', 'two.txt'],
+    ],
   );
-  await sendHarness.bridge.flush();
-  assert.deepEqual(sendHarness.calls.feishu.texts, [
-    { chatId: 'oc_chat_1', text: '文件已读取，但发送失败，请稍后重试。' },
-  ]);
-  assertNoCanary(
-    { logs: sendHarness.logs, texts: sendHarness.calls.feishu.texts },
-    [sendCanary],
-  );
-  await sendHarness.bridge.stop();
+  assert.deepEqual(harness.calls.feishu.replies[0].finishes, ['已回传三个文件']);
+  assert.equal(harness.calls.feishu.texts.length, 0);
+  await harness.bridge.stop();
 });
-
 test('dedupe survives restart using hashed message ids and user-only state files', async (t) => {
   const workspace = await createTempDirectory(t);
   const stateRoot = await createTempDirectory(t, 'lark-bridge-state-');
@@ -1654,7 +1808,9 @@ test('dedupe survives restart using hashed message ids and user-only state files
   assert.equal(stateText.includes(OWNER_OPEN_ID), false);
   assert.equal(stateText.includes(APP_SECRET_CANARY), false);
   const fileStatus = await stat(statePath);
-  assert.equal(fileStatus.mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(fileStatus.mode & 0o777, 0o600);
+  }
   await first.bridge.stop();
 
   const second = await createHarness(t, { workspace, statePath });
@@ -1689,18 +1845,23 @@ test('corrupt persisted state fails closed with a fixed error', async (t) => {
   const copilot = createCopilotStub();
   const files = createFilesStub();
   const log = createLoggerRecorder();
+  const config = {
+    appId: 'cli_canary_app',
+    appSecret: APP_SECRET_CANARY,
+    allowedOpenIds: [OWNER_OPEN_ID],
+    workspace,
+    copilotPath: '/opt/copilot-canary',
+  };
+  const bindingState = await createTempDirectory(t, 'lark-owner-corrupt-');
+  const ownerBinding = createOwnerBinding({ config, stateDirectory: bindingState });
+  await ownerBinding.load();
   await assert.rejects(
     createBridge({
-      config: {
-        appId: 'cli_canary_app',
-        appSecret: APP_SECRET_CANARY,
-        allowedOpenIds: [OWNER_OPEN_ID],
-        workspace,
-        copilotPath: '/opt/copilot-canary',
-      },
+      config,
       feishu: feishu.feishu,
       copilot: copilot.copilot,
       files: files.files,
+      ownerBinding,
       statePath,
       logger: log.logger,
     }),
@@ -1803,6 +1964,145 @@ test('forced stop aborts an active copilot request without leaking its error or 
   assertNoCanary(harness.logs, [canary, APP_SECRET_CANARY, RAW_EVENT_CANARY]);
 });
 
+test('appends verified per-turn usage once at the end of the final reply', async (t) => {
+  const harness = await createHarness(t, {
+    copilotHandlers: {
+      async ask({ onDelta }) {
+        onDelta('生成过程');
+        return {
+          text: '最终答复',
+          usage: { text: '本消息花费 0.25 credit' },
+        };
+      },
+    },
+  });
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_usage_once',
+    content: JSON.stringify({ text: '统计一次' }),
+  }));
+  await harness.bridge.flush();
+
+  assert.deepEqual(harness.calls.feishu.replies[0].updates, ['生成过程']);
+  assert.deepEqual(harness.calls.feishu.replies[0].finishes, [
+    '最终答复\n\n本消息花费 0.25 credit',
+  ]);
+  await harness.bridge.stop();
+});
+
+test('/sessions opens an on-demand card using the actual bound owner and current chat', async (t) => {
+  const opened = [];
+  const integration = {
+    async openSessions(input) {
+      opened.push(input);
+      return { kind: 'list', items: [] };
+    },
+    recordTurn() {},
+  };
+  const harness = await createHarness(t, {
+    sessionIntegration: integration,
+    copilotHandlers: {
+      async getSessionInfo() {
+        return { sessionId: 'session-current', createdInProcess: false, active: true };
+      },
+    },
+  });
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_sessions',
+    content: JSON.stringify({ text: '/sessions' }),
+  }));
+  await harness.bridge.flush();
+
+  assert.deepEqual(opened, [{
+    ownerOpenId: OWNER_OPEN_ID,
+    chatId: 'oc_chat_1',
+    currentSessionId: 'session-current',
+  }]);
+  assert.deepEqual(harness.calls.copilot.prompts, []);
+  assert.equal(harness.calls.copilot.resets, 0);
+  await harness.bridge.stop();
+});
+
+test('/new reports the fixed confirmation and records only the newly created session', async (t) => {
+  const created = [];
+  const integration = {
+    async openSessions() { return { kind: 'list', items: [] }; },
+    recordTurn() {},
+    async recordNewSession(input) { created.push(input); },
+  };
+  const harness = await createHarness(t, {
+    sessionIntegration: integration,
+    copilotHandlers: {
+      async reset() {
+        return { sessionId: 'session-new', createdInProcess: true, active: true };
+      },
+    },
+  });
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_new_fixed',
+    content: JSON.stringify({ text: '/new' }),
+  }));
+  await harness.bridge.flush();
+
+  assert.deepEqual(harness.calls.feishu.texts, [{
+    chatId: 'oc_chat_1',
+    text: '已新建会话',
+  }]);
+  assert.deepEqual(created, [{
+    sessionId: 'session-new',
+    openId: OWNER_OPEN_ID,
+    chatId: 'oc_chat_1',
+  }]);
+  await harness.bridge.stop();
+});
+
+test('records created sessions across explicit resume but excludes auto-resumed legacy sessions', async (t) => {
+  const recorded = [];
+  const integration = {
+    async openSessions() { return { kind: 'list', items: [] }; },
+    recordTurn(input) { recorded.push(input); },
+  };
+  let sessionInfo = { sessionId: 'session-created', createdInProcess: true, active: true };
+  const harness = await createHarness(t, {
+    sessionIntegration: integration,
+    createdSessionIds: new Set(),
+    copilotHandlers: {
+      async ask({ prompt }) {
+        return { text: `answer:${prompt}`, usage: null };
+      },
+      async getSessionInfo() {
+        return sessionInfo;
+      },
+      async resumeSession({ sessionId }) {
+        return { sessionId, createdInProcess: sessionInfo.createdInProcess, active: true };
+      },
+    },
+  });
+
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_created_first',
+    content: JSON.stringify({ text: 'first' }),
+  }));
+  await harness.bridge.flush();
+  await harness.bridge.resumeSession('session-created', {
+    ownerOpenId: OWNER_OPEN_ID,
+    chatId: 'oc_chat_1',
+  });
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_created_second',
+    content: JSON.stringify({ text: 'second' }),
+  }));
+  await harness.bridge.flush();
+  assert.equal(recorded.length, 2);
+
+  sessionInfo = { sessionId: 'session-legacy', createdInProcess: false, active: true };
+  harness.bridge.onEvent(rawEvent({
+    messageId: 'om_legacy_resumed',
+    content: JSON.stringify({ text: 'legacy' }),
+  }));
+  await harness.bridge.flush();
+  assert.equal(recorded.length, 2);
+  await harness.bridge.stop();
+});
 test('entry argument parsing requires one absolute --config and keeps invalid values out of errors', () => {
   const validPath = path.resolve('config.json');
   assert.deepEqual(parseArguments(['--config', validPath]), {

@@ -77,6 +77,12 @@ async function waitFor(predicate, label) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+function assertAskResult(result, expectedText) {
+  assert.equal(result?.text, expectedText);
+  assert.ok(result?.usage && typeof result.usage === 'object');
+  assert.equal(Array.isArray(result.usage), false);
+}
+
 async function createHarness(t, overrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'lark-copilot-native-cancel-'));
   const workspace = path.join(root, 'workspace');
@@ -218,24 +224,24 @@ async function createHarness(t, overrides = {}) {
   return { adapter, workspace, runtime, state, sessionStore };
 }
 
-test('native file attachments use only validated inbox relative paths', async (t) => {
+test('native file attachments use only validated lark_file relative paths', async (t) => {
   const { adapter, workspace, state } = await createHarness(t);
-  const inboxDirectory = path.join(workspace, 'inbox', 'msg-native-test');
-  await mkdir(inboxDirectory, { recursive: true });
-  const savedPath = path.join(inboxDirectory, 'report.txt');
-  await writeFile(savedPath, 'trusted inbox bytes', 'utf8');
+  const incomingDirectory = path.join(workspace, 'lark_file', 'msg-native-test');
+  await mkdir(incomingDirectory, { recursive: true });
+  const savedPath = path.join(incomingDirectory, 'report.txt');
+  await writeFile(savedPath, 'trusted lark_file bytes', 'utf8');
   const prompt = JSON.stringify({
     message_type: 'file',
     text: '',
     attachments: [{
       type: 'file',
       name: 'report.txt',
-      relative_path: 'inbox/msg-native-test/report.txt',
+      relative_path: 'lark_file/msg-native-test/report.txt',
       local_path: '/must-never-be-forwarded/elsewhere.txt',
     }],
   });
 
-  assert.equal(await adapter.ask(prompt), 'ok');
+  assertAskResult(await adapter.ask(prompt), 'ok');
   const call = state.sessions[0].sendCalls[0];
   assert.equal(call.options.prompt, prompt);
   assert.deepEqual(call.options.attachments, [{
@@ -247,13 +253,13 @@ test('native file attachments use only validated inbox relative paths', async (t
 
 test('native attachment fallback never forwards arbitrary or incomplete paths', async (t) => {
   const { adapter, workspace, state } = await createHarness(t);
-  const inboxDirectory = path.join(workspace, 'inbox', 'msg-native-test');
-  await mkdir(inboxDirectory, { recursive: true });
-  await writeFile(path.join(inboxDirectory, 'report.txt'), 'inbox', 'utf8');
+  const incomingDirectory = path.join(workspace, 'lark_file', 'msg-native-test');
+  await mkdir(incomingDirectory, { recursive: true });
+  await writeFile(path.join(incomingDirectory, 'report.txt'), 'lark_file', 'utf8');
   const notesDirectory = path.join(workspace, 'notes');
   await mkdir(notesDirectory, { recursive: true });
   await writeFile(path.join(notesDirectory, 'valid.txt'), 'notes', 'utf8');
-  const localFile = path.join(inboxDirectory, 'report.txt');
+  const localFile = path.join(incomingDirectory, 'report.txt');
 
   const invalidAttachments = [
     {
@@ -277,13 +283,13 @@ test('native attachment fallback never forwards arbitrary or incomplete paths', 
     {
       type: 'file',
       name: 'config.json',
-      relative_path: 'inbox/msg-native-test/config.json',
+      relative_path: 'lark_file/msg-native-test/config.json',
       local_path: localFile,
     },
     {
       type: 'file',
       name: 'missing.txt',
-      relative_path: 'inbox/msg-native-test/missing.txt',
+      relative_path: 'lark_file/msg-native-test/missing.txt',
       local_path: localFile,
     },
   ];
@@ -294,7 +300,7 @@ test('native attachment fallback never forwards arbitrary or incomplete paths', 
       text: 'follow my text',
       attachments: [attachment],
     });
-    assert.equal(await adapter.ask(prompt), 'ok', `case ${index}`);
+    assertAskResult(await adapter.ask(prompt), 'ok');
   }
 
   const mixedPrompt = JSON.stringify({
@@ -304,7 +310,7 @@ test('native attachment fallback never forwards arbitrary or incomplete paths', 
       {
         type: 'file',
         name: 'report.txt',
-        relative_path: 'inbox/msg-native-test/report.txt',
+        relative_path: 'lark_file/msg-native-test/report.txt',
         local_path: localFile,
       },
       {
@@ -315,7 +321,7 @@ test('native attachment fallback never forwards arbitrary or incomplete paths', 
       },
     ],
   });
-  assert.equal(await adapter.ask(mixedPrompt), 'ok');
+  assertAskResult(await adapter.ask(mixedPrompt), 'ok');
 
   const sendCalls = state.sessions[0].sendCalls;
   assert.equal(sendCalls.length, invalidAttachments.length + 1);
@@ -328,12 +334,12 @@ test('native attachment fallback rejects symlinks and hard links', {
   skip: process.platform === 'win32',
 }, async (t) => {
   const { adapter, workspace, state } = await createHarness(t);
-  const inboxDirectory = path.join(workspace, 'inbox', 'msg-links');
-  await mkdir(inboxDirectory, { recursive: true });
+  const incomingDirectory = path.join(workspace, 'lark_file', 'msg-links');
+  await mkdir(incomingDirectory, { recursive: true });
   const outside = path.join(workspace, 'outside.txt');
   await writeFile(outside, 'outside bytes', 'utf8');
-  await symlink(outside, path.join(inboxDirectory, 'symlink.txt'));
-  await link(outside, path.join(inboxDirectory, 'hardlink.txt'));
+  await symlink(outside, path.join(incomingDirectory, 'symlink.txt'));
+  await link(outside, path.join(incomingDirectory, 'hardlink.txt'));
 
   for (const fileName of ['symlink.txt', 'hardlink.txt']) {
     const prompt = JSON.stringify({
@@ -342,11 +348,11 @@ test('native attachment fallback rejects symlinks and hard links', {
       attachments: [{
         type: 'file',
         name: fileName,
-        relative_path: `inbox/msg-links/${fileName}`,
-        local_path: path.join(inboxDirectory, fileName),
+        relative_path: `lark_file/msg-links/${fileName}`,
+        local_path: path.join(incomingDirectory, fileName),
       }],
     });
-    assert.equal(await adapter.ask(prompt), 'ok');
+    assertAskResult(await adapter.ask(prompt), 'ok');
   }
   for (const call of state.sessions[0].sendCalls) {
     assert.equal(call.options.attachments, undefined);
@@ -401,7 +407,7 @@ test('AbortSignal cancels only the active SDK turn and keeps the conversation', 
     'next task',
     (delta) => seen.push(delta),
   );
-  assert.equal(next, 'next final');
+  assertAskResult(next, 'next final');
   assert.deepEqual(seen, ['next']);
   assert.equal(session.sendCalls.length, 2);
   assert.equal(state.createCalls, 1);
@@ -466,7 +472,7 @@ test('failed SDK abort disconnects without deleting the stored conversation', as
       }
     },
   });
-  assert.equal(await adapter.ask('first'), 'ok');
+  assertAskResult(await adapter.ask('first'), 'ok');
   const sessionId = sessionStore.peek().sessionId;
   const controller = new AbortController();
   const pending = adapter.ask('cancel after answer', {
@@ -482,5 +488,5 @@ test('failed SDK abort disconnects without deleting the stored conversation', as
   );
 
   assert.equal(sessionStore.peek().sessionId, sessionId);
-  assert.equal(await adapter.ask('continue'), 'resumed');
+  assertAskResult(await adapter.ask('continue'), 'resumed');
 });

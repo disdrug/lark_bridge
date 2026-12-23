@@ -14,10 +14,28 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 
 import { createBridge } from '../src/bridge.js';
+import { classifyMessage } from '../src/bridge-events.js';
 import { readOutgoing, saveIncoming } from '../src/files.js';
 
 const OWNER_OPEN_ID = 'ou_integration_owner';
 const OWNER_CHAT_ID = 'oc_integration_owner_chat';
+const MAX_CONTENT_CHARS = 256 * 1024;
+
+function createOwnerBinding(ownerOpenId) {
+  return {
+    getOwnerOpenId() {
+      return ownerOpenId;
+    },
+    async authorizeMessage(event, options = {}) {
+      const result = classifyMessage(
+        event,
+        ownerOpenId,
+        options.maxContentChars ?? MAX_CONTENT_CHARS,
+      );
+      return result.reason ? result : { ...result, ownerOpenId };
+    },
+  };
+}
 
 function fixedError(code) {
   return new Error(code);
@@ -158,15 +176,17 @@ async function createHarness(t, { modelHandler } = {}) {
       return readOutgoing(targetWorkspace, relativePath);
     },
   });
+  const ownerBinding = createStrictMock('ownerBinding', createOwnerBinding(OWNER_OPEN_ID));
 
   const bridge = await createBridge({
     config: {
+      allowedOpenIds: [],
       workspace,
-      allowedOpenIds: [OWNER_OPEN_ID],
     },
     feishu,
     copilot,
     files,
+    ownerBinding,
     statePath,
     clock: () => now,
   });
@@ -210,8 +230,14 @@ function isWithin(root, candidate) {
 }
 
 test('私聊图片与中文 Excel 保存后把原话和文件引用交给模型，并由同人原字节回传', async (t) => {
+  let outgoingPath = null;
+  const deliveryOutcomes = [];
   const harness = await createHarness(t, {
-    modelHandler(_prompt, onDelta) {
+    async modelHandler(prompt, onDelta, _calls, sendFile) {
+      const message = JSON.parse(prompt);
+      if (outgoingPath && message.text === '把刚收到的中文季度报表发给我') {
+        deliveryOutcomes.push(await sendFile(outgoingPath, () => true));
+      }
       onDelta('已读取附件路径');
       return '附件处理完成';
     },
@@ -308,8 +334,8 @@ test('私聊图片与中文 Excel 保存后把原话和文件引用交给模型�
   );
   const imageSegments = imageRelativeNative.split(path.sep);
   const excelSegments = excelRelativeNative.split(path.sep);
-  assert.equal(imageSegments[0], 'inbox');
-  assert.equal(excelSegments[0], 'inbox');
+  assert.equal(imageSegments[0], 'lark_file');
+  assert.equal(excelSegments[0], 'lark_file');
   assert.match(imageSegments[1], /^msg-/u);
   assert.match(excelSegments[1], /^msg-/u);
   assert.notEqual(imageSegments[1], excelSegments[1]);
@@ -319,10 +345,10 @@ test('私聊图片与中文 Excel 保存后把原话和文件引用交给模型�
   const excelRelative = excelSegments.join('/');
   assert.equal(imageAttachment.relative_path, imageRelative);
   assert.equal(excelAttachment.relative_path, excelRelative);
-  assert.match(imageAttachment.relative_path, /^inbox\/msg-[^/]+\/image$/u);
-  assert.match(
+  assert.equal(imageAttachment.relative_path, `lark_file/${imageSegments[1]}/image`);
+  assert.equal(
     excelAttachment.relative_path,
-    /^inbox\/msg-[^/]+\/2026 中文季度报表\.xlsx$/u,
+    `lark_file/${excelSegments[1]}/${excelName}`,
   );
 
   assert.deepEqual(await readFile(imagePath), imageBytes);
@@ -330,28 +356,30 @@ test('私聊图片与中文 Excel 保存后把原话和文件引用交给模型�
   assert.equal(harness.calls.replies.length, 1);
   assert.equal(harness.calls.fileSends.length, 0);
 
+  outgoingPath = excelAttachment.local_path;
   harness.bridge.onEvent(
     privateMessageEvent({
       messageId: 'om_integration_send',
       messageType: 'text',
       content: JSON.stringify({
-        text: `/send ${excelAttachment.relative_path}`,
+        text: '把刚收到的中文季度报表发给我',
       }),
     }),
   );
   await harness.bridge.flush();
 
+  assert.deepEqual(deliveryOutcomes, ['sent']);
   assert.equal(harness.calls.fileReads.length, 1);
   assert.equal(
     harness.calls.fileReads[0].relativePath,
-    excelAttachment.relative_path,
+    excelAttachment.local_path,
   );
   assert.equal(harness.calls.fileSends.length, 1);
   assert.equal(harness.calls.fileSends[0].chatId, OWNER_CHAT_ID);
   assert.equal(harness.calls.fileSends[0].fileName, excelName);
   assert.deepEqual(harness.calls.fileSends[0].data, excelBytes);
-  assert.equal(harness.calls.modelPrompts.length, 1);
-  assert.equal(harness.calls.replies.length, 1);
+  assert.equal(harness.calls.modelPrompts.length, 2);
+  assert.equal(harness.calls.replies.length, 2);
   assert.deepEqual(harness.calls.textSends, [
     { chatId: OWNER_CHAT_ID, text: '已收到文件' },
     { chatId: OWNER_CHAT_ID, text: '已收到文件' },
@@ -438,17 +466,31 @@ test('每轮都提供回传能力，使用原私聊和同一套路径校验', as
   assert.deepEqual(h.calls.fileSends, [expected]);
 });
 
-test('自然语言回传不能越界、读取敏感文件或在取消后发送', async (t) => {
+test('自然语言回传允许本机绝对路径，同时拒绝相对穿越、目录和在取消后发送', async (t) => {
   const outcomes = [];
   const h = await createHarness(t, {
     async modelHandler(_prompt, _onDelta, _calls, sendFile) {
-      for (const target of ['../outside.txt', '/etc/hosts', 'config.json', '.env', 'folder']) {
+      const targets = [
+        '../outside.txt',
+        path.join(path.dirname(h.workspace), 'outside.txt'),
+        'config.json',
+        '.env',
+        'folder',
+        'missing.txt',
+      ];
+      for (const target of targets) {
         outcomes.push(await sendFile(target, () => true));
       }
       outcomes.push(await sendFile('ok.txt', () => false));
       return '未发送';
     },
   });
+  await writeFile(
+    path.join(path.dirname(h.workspace), 'outside.txt'),
+    'outside-readable',
+  );
+  await writeFile(path.join(h.workspace, 'config.json'), '{}');
+  await writeFile(path.join(h.workspace, '.env'), 'LOCAL_ONLY=test');
   await mkdir(path.join(h.workspace, 'folder'));
   await writeFile(path.join(h.workspace, 'ok.txt'), 'test');
   h.bridge.onEvent(privateMessageEvent({
@@ -457,9 +499,15 @@ test('自然语言回传不能越界、读取敏感文件或在取消后发送',
   }));
   await h.bridge.flush();
   assert.deepEqual(outcomes, [
-    'invalid_path', 'invalid_path', 'invalid_path', 'invalid_path', 'unavailable', 'cancelled',
+    'invalid_path',
+    'sent',
+    'sent',
+    'sent',
+    'unavailable',
+    'unavailable',
+    'cancelled',
   ]);
-  assert.equal(h.calls.fileSends.length, 0);
+  assert.equal(h.calls.fileSends.length, 3);
 });
 
 test('非白名单私聊不能下载资源、访问文件、调用模型或回传文件', async (t) => {
@@ -480,7 +528,7 @@ test('非白名单私聊不能下载资源、访问文件、调用模型或回�
     privateMessageEvent({
       messageId: 'om_unauthorized_send',
       messageType: 'text',
-      content: JSON.stringify({ text: '/send 不可回传.txt' }),
+      content: JSON.stringify({ text: '把不可回传文件发给我' }),
       openId: 'ou_not_allowed',
       chatId: 'oc_not_allowed',
     }),

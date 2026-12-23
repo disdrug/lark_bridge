@@ -8,7 +8,7 @@ import * as larkSdk from '@larksuiteoapi/node-sdk';
 import { WebSocketServer } from 'ws';
 
 import { createFeishu, FeishuAdapterError } from '../src/feishu.js';
-import { MAX_FILE_BYTES } from '../src/files.js';
+import { MAX_INCOMING_FILE_BYTES, MAX_OUTGOING_FILE_BYTES } from '../src/files.js';
 
 const SDK_SILENT_LOGGER = Object.freeze({
   fatal() {},
@@ -97,6 +97,7 @@ function createClient(overrides = {}) {
   const calls = {
     messageCreate: [],
     messageDelete: [],
+    messagePatch: [],
     messageResourceGet: [],
     fileCreate: [],
     cardCreate: [],
@@ -122,6 +123,12 @@ function createClient(overrides = {}) {
             overrides.messageDelete ||
             (async (payload) => {
               calls.messageDelete.push(payload);
+              return { code: 0, data: {} };
+            }),
+          patch:
+            overrides.messagePatch ||
+            (async (payload) => {
+              calls.messagePatch.push(payload);
               return { code: 0, data: {} };
             }),
         },
@@ -482,6 +489,23 @@ test('download delegates to messageResource.get and returns a readable stream', 
   );
 });
 
+test('download rejects a declared resource over the incoming limit and releases the stream', async () => {
+  const stream = Readable.from([Buffer.from('payload')]);
+  const { client } = createClient({
+    messageResourceGet: async () => ({
+      getReadableStream: () => stream,
+      headers: { 'content-length': String(MAX_INCOMING_FILE_BYTES + 1) },
+    }),
+  });
+  const feishu = createFeishu(baseConfig(), { client });
+
+  await assert.rejects(
+    () => feishu.download('om_message', 'file_key', 'file'),
+    (error) => error.code === 'feishu_download_too_large',
+  );
+  assert.equal(stream.destroyed, true);
+});
+
 test('download surfaces non-zero API codes and timeouts without server text', async () => {
   const { client: codeClient } = createClient({
     messageResourceGet: async () => ({
@@ -586,6 +610,147 @@ test('sendTextToOpenId addresses the owner by open_id and preserves text safety'
   assert.equal(calls.messageCreate.length, 1);
 });
 
+test('sendSessionCard and updateSessionCard use card JSON directly and update by message_id', async () => {
+  const { client, calls } = createClient();
+  const feishu = createFeishu(baseConfig(), { client });
+  const nonce = 'n'.repeat(32);
+  const key = 'sk_' + 'A'.repeat(24);
+  const listView = {
+    kind: 'list',
+    page: 0,
+    hasNext: true,
+    title: '最近会话',
+    nonce,
+    items: [
+      {
+        key,
+        title: '会话 A',
+        current: false,
+        updatedAt: 1_700_000_000_000,
+      },
+    ],
+  };
+
+  const messageId = await feishu.sendSessionCard('oc_private', listView);
+  assert.equal(messageId, 'om_1');
+  assert.equal(calls.messageCreate.length, 1);
+  assert.deepEqual(calls.messageCreate[0].params, { receive_id_type: 'chat_id' });
+  assert.equal(calls.messageCreate[0].data.receive_id, 'oc_private');
+  assert.equal(calls.messageCreate[0].data.msg_type, 'interactive');
+  assert.equal(typeof calls.messageCreate[0].data.uuid, 'string');
+  const sentCard = JSON.parse(calls.messageCreate[0].data.content);
+  assert.equal(sentCard.schema, '2.0');
+  assert.equal(sentCard.config.update_multi, true);
+  assert.equal(sentCard.config.enable_forward, false);
+  assert.ok(Buffer.byteLength(calls.messageCreate[0].data.content, 'utf8') <= 30_000);
+  assert.equal(calls.messageCreate[0].data.content.includes('sessionId'), false);
+
+  const historyView = {
+    kind: 'history',
+    page: 1,
+    hasNext: false,
+    title: '会话 A',
+    key,
+    current: false,
+    nonce,
+    items: [
+      { role: 'user', text: '你好' },
+      { role: 'assistant', text: '你好，请说。' },
+    ],
+  };
+  const updatedId = await feishu.updateSessionCard(messageId, historyView);
+  assert.equal(updatedId, messageId);
+  assert.equal(calls.messagePatch.length, 1);
+  assert.deepEqual(calls.messagePatch[0].path, { message_id: messageId });
+  const updatedCard = JSON.parse(calls.messagePatch[0].data.content);
+  assert.equal(updatedCard.schema, '2.0');
+  assert.equal(updatedCard.config.update_multi, true);
+  assert.ok(Buffer.byteLength(calls.messagePatch[0].data.content, 'utf8') <= 30_000);
+});
+
+test('updateSessionCard surfaces sanitized API failures', async () => {
+  const { client } = createClient({
+    messagePatch: async () => ({ code: 230025, msg: 'private-update-error' }),
+  });
+  const feishu = createFeishu(baseConfig(), { client });
+
+  await assert.rejects(
+    () =>
+      feishu.updateSessionCard('om_private', {
+        kind: 'history',
+        page: 0,
+        hasNext: false,
+        items: [],
+        title: '记录',
+        key: 'sk_' + 'A'.repeat(24),
+        nonce: 'n'.repeat(32),
+      }),
+    (error) => {
+      assert.equal(error.code, 'feishu_api_error');
+      assert.equal(error.apiCode, 230025);
+      assert.equal(String(error.stack).includes('private-update-error'), false);
+      return true;
+    },
+  );
+});
+
+test('onSessionAction ACKs card callbacks before running the listener asynchronously', async () => {
+  const { client } = createClient();
+  const { sdk, calls } = createFakeSdk();
+  const feishu = createFeishu(baseConfig(), { sdk, client });
+  const seen = [];
+  const unregister = feishu.onSessionAction((action) => {
+    seen.push(action);
+  });
+  await feishu.start(() => {});
+
+  assert.equal(typeof calls.events['card.action.trigger'], 'function');
+  const event = {
+    schema: '2.0',
+    event_type: 'card.action.trigger',
+    event_id: 'evt_action_0123456789',
+    open_message_id: 'om_card',
+    open_chat_id: 'oc_private',
+    operator: { open_id: 'ou_owner' },
+    action: {
+      tag: 'button',
+      value: {
+        action: 'list',
+        page: 1,
+        nonce: 'n'.repeat(32),
+      },
+    },
+  };
+
+  const ack = calls.events['card.action.trigger'](event);
+  assert.equal(ack.toast.type, 'info');
+  assert.equal(seen.length, 0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, [
+    {
+      action: 'list',
+      page: 1,
+      nonce: 'n'.repeat(32),
+      openId: 'ou_owner',
+      chatId: 'oc_private',
+      messageId: 'om_card',
+      eventId: 'evt_action_0123456789',
+    },
+  ]);
+
+  const invalidAck = calls.events['card.action.trigger']({
+    event_type: 'card.action.trigger',
+    operator: { open_id: 'ou_owner' },
+  });
+  assert.equal(invalidAck.toast.type, 'error');
+  unregister();
+  const unavailableAck = calls.events['card.action.trigger'](event);
+  assert.equal(unavailableAck.toast.type, 'error');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(seen.length, 1);
+  await feishu.stop();
+});
+
 test('sendFile uploads a Buffer as an ordinary file before creating the message', async () => {
   const events = [];
   const { client, calls } = createClient({
@@ -619,7 +784,7 @@ test('sendFile uploads a Buffer as an ordinary file before creating the message'
     (error) => error.code === 'feishu_upload_empty',
   );
   await assert.rejects(
-    () => feishu.sendFile('oc_private', 'too-large.bin', Buffer.alloc(MAX_FILE_BYTES + 1)),
+    () => feishu.sendFile('oc_private', 'too-large.bin', Buffer.alloc(MAX_OUTGOING_FILE_BYTES + 1)),
     (error) => error.code === 'feishu_upload_too_large',
   );
 });
@@ -1414,7 +1579,31 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   await cancelledReply.start();
   await cancelledReply.cancel();
   await feishu.sendTextToOpenId('ou_menu_owner', 'reset complete');
-
+  const sdkNonce = 's'.repeat(32);
+  const sdkSessionKey = 'sk_' + 'C'.repeat(24);
+  const sdkCardMessageId = await feishu.sendSessionCard('oc_private', {
+    kind: 'list',
+    page: 0,
+    hasNext: false,
+    title: '最近会话',
+    nonce: sdkNonce,
+    items: [{
+      key: sdkSessionKey,
+      title: 'SDK 会话',
+      current: true,
+      updatedAt: 1_700_000_000_000,
+    }],
+  });
+  await feishu.updateSessionCard(sdkCardMessageId, {
+    kind: 'history',
+    page: 0,
+    hasNext: false,
+    title: 'SDK 会话',
+    key: sdkSessionKey,
+    current: true,
+    nonce: sdkNonce,
+    items: [{ role: 'user', text: '你好' }],
+  });
   const requests = captured.filter((entry) => entry.kind === 'request');
   assert.deepEqual(
     requests.map((entry) => `${entry.method} ${new URL(entry.url).pathname}`),
@@ -1432,6 +1621,8 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
       'POST /open-apis/im/v1/messages',
       'DELETE /open-apis/im/v1/messages/om_4',
       'POST /open-apis/im/v1/messages',
+      'POST /open-apis/im/v1/messages',
+      'PATCH /open-apis/im/v1/messages/om_6',
     ],
   );
   assert.deepEqual(requests[0].params, { receive_id_type: 'chat_id' });
@@ -1487,6 +1678,16 @@ test('installed SDK Client emits the exact IM, resource and CardKit request cont
   assert.deepEqual(JSON.parse(requests[12].data.content), {
     text: 'reset complete',
   });
+  assert.equal(requests[13].data.msg_type, 'interactive');
+  const sdkSessionCard = JSON.parse(requests[13].data.content);
+  assert.equal(sdkSessionCard.schema, '2.0');
+  assert.equal(sdkSessionCard.config.update_multi, true);
+  assert.equal(JSON.stringify(sdkSessionCard).includes('"tag":"button"'), true);
+  assert.equal(new URL(requests[14].url).pathname, '/open-apis/im/v1/messages/om_6');
+  const sdkUpdatedSessionCard = JSON.parse(requests[14].data.content);
+  assert.equal(sdkUpdatedSessionCard.schema, '2.0');
+  assert.equal(sdkUpdatedSessionCard.config.update_multi, true);
+  assert.equal(sdkUpdatedSessionCard.header.title.content, 'SDK 会话');
 });
 
 test('installed SDK default HTTP transport serializes Buffer uploads as multipart/form-data', async () => {
@@ -1555,7 +1756,7 @@ test('installed SDK default HTTP transport serializes Buffer uploads as multipar
   }
 });
 
-test('installed SDK WSClient dispatches private messages and flattened menu events', async () => {
+test('installed SDK WSClient dispatches private messages, menu events and card actions', async () => {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise((resolve) => server.once('listening', resolve));
   const address = server.address();
@@ -1584,6 +1785,33 @@ test('installed SDK WSClient dispatches private messages and flattened menu even
       },
     },
   };
+  const cardEvent = {
+    schema: '2.0',
+    header: {
+      event_type: 'card.action.trigger',
+      event_id: 'ws_card_event_0123456789',
+      create_time: '3',
+      token: 'ws-card-token',
+      app_id: 'cli_cccccccccccccccc',
+      tenant_key: 'tenant_key',
+    },
+    event: {
+      operator: { open_id: 'ou_ws_owner' },
+      action: {
+        tag: 'button',
+        value: {
+          action: 'list',
+          page: 1,
+          nonce: 'w'.repeat(32),
+        },
+      },
+      context: {
+        open_message_id: 'om_ws_card',
+        open_chat_id: 'oc_ws_private',
+      },
+    },
+  };
+
   const menuEvent = {
     schema: '2.0',
     header: {
@@ -1611,6 +1839,7 @@ test('installed SDK WSClient dispatches private messages and flattened menu even
     setTimeout(() => {
       socket.send(encodeWsEventFrame(event, 'ws_message_receive_frame'));
       socket.send(encodeWsEventFrame(menuEvent, 'ws_menu_event_frame'));
+      socket.send(encodeWsEventFrame(cardEvent, 'ws_card_action_frame'));
     }, 25);
   });
 
@@ -1664,6 +1893,13 @@ test('installed SDK WSClient dispatches private messages and flattened menu even
   const receivedMenu = new Promise((resolve) => {
     resolveMenu = resolve;
   });
+  let resolveCard;
+  const receivedCard = new Promise((resolve) => {
+    resolveCard = resolve;
+  });
+  feishu.onSessionAction((action) => {
+    resolveCard(action);
+  });
   let eventTimeout;
   try {
     await feishu.start(
@@ -1674,8 +1910,8 @@ test('installed SDK WSClient dispatches private messages and flattened menu even
         resolveMenu(rawMenuEvent);
       },
     );
-    const [raw, menu] = await Promise.race([
-      Promise.all([received, receivedMenu]),
+    const [raw, menu, cardAction] = await Promise.race([
+      Promise.all([received, receivedMenu, receivedCard]),
       new Promise((_, reject) => {
         eventTimeout = setTimeout(
           () => reject(new Error('timed out waiting for loopback events')),
@@ -1697,6 +1933,12 @@ test('installed SDK WSClient dispatches private messages and flattened menu even
       },
     });
     assert.equal(menu.timestamp, 1_669_364_459);
+    assert.equal(cardAction.eventId, 'ws_card_event_0123456789');
+    assert.equal(cardAction.action, 'list');
+    assert.equal(cardAction.page, 1);
+    assert.equal(cardAction.openId, 'ou_ws_owner');
+    assert.equal(cardAction.chatId, 'oc_ws_private');
+    assert.equal(cardAction.messageId, 'om_ws_card');
   } finally {
     clearTimeout(eventTimeout);
     await feishu.stop();

@@ -12,10 +12,28 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 
 import { createBridge } from '../src/bridge.js';
+import { classifyMessage } from '../src/bridge-events.js';
 
 const OWNER = 'ou_attachment_owner';
 const OTHER = 'ou_attachment_other';
 const CHAT = 'oc_attachment_chat';
+const MAX_CONTENT_CHARS = 256 * 1024;
+
+function createOwnerBinding(ownerOpenId) {
+  return {
+    getOwnerOpenId() {
+      return ownerOpenId;
+    },
+    async authorizeMessage(event, options = {}) {
+      const result = classifyMessage(
+        event,
+        ownerOpenId,
+        options.maxContentChars ?? MAX_CONTENT_CHARS,
+      );
+      return result.reason ? result : { ...result, ownerOpenId };
+    },
+  };
+}
 
 function deferred() {
   let resolve;
@@ -123,7 +141,7 @@ async function createHarness(t, handlers = {}) {
       for await (const chunk of stream) {
         chunks.push(Buffer.from(chunk));
       }
-      const directory = path.join(root, 'inbox', `msg-${++saveNumber}`);
+      const directory = path.join(root, 'lark_file', `msg-${++saveNumber}`);
       await mkdir(directory, { recursive: true });
       const savedPath = path.join(directory, path.basename(fileName));
       await writeFile(savedPath, Buffer.concat(chunks));
@@ -131,7 +149,7 @@ async function createHarness(t, handlers = {}) {
     },
     async readOutgoing(root, relativePath) {
       calls.fileReads.push(relativePath);
-      const absolutePath = path.join(root, relativePath);
+      const absolutePath = path.resolve(root, relativePath);
       return {
         fileName: path.basename(absolutePath),
         data: await readFile(absolutePath),
@@ -158,17 +176,19 @@ async function createHarness(t, handlers = {}) {
     async stop() {},
   };
 
+  const config = {
+    appId: 'cli_attachment_test',
+    appSecret: 'synthetic-not-a-secret',
+    allowedOpenIds: [],
+    workspace,
+    copilotPath: '/opt/copilot-test',
+  };
   const bridge = await createBridge({
-    config: {
-      appId: 'cli_attachment_test',
-      appSecret: 'synthetic-not-a-secret',
-      allowedOpenIds: [OWNER],
-      workspace,
-      copilotPath: '/opt/copilot-test',
-    },
+    config,
     feishu,
     copilot,
     files,
+    ownerBinding: createOwnerBinding(OWNER),
   });
   t.after(() => bridge.stop({ drain: false }));
   return { bridge, calls, workspace };
@@ -223,7 +243,7 @@ test('standalone files always acknowledge, accumulate without a time window, and
   assert.ok(
     h.calls.prompts[0].attachments.every(
       ({ relative_path: relativePath }) =>
-        /^inbox\/msg-\d+\/[^/]+$/u.test(relativePath),
+        /^lark_file\/msg-\d+\/[^/]+$/u.test(relativePath),
     ),
   );
 });
@@ -452,7 +472,7 @@ test('explicit post text runs immediately while queued text defers for a fast-fo
   assert.deepEqual(h.calls.texts, []);
 });
 
-test('/new clears pending files; unauthorized and /send messages never trigger a model round', async (t) => {
+test('/send is ordinary text; unauthorized files are ignored and /new clears later pending files', async (t) => {
   const h = await createHarness(t);
   await writeFile(path.join(h.workspace, 'report.txt'), 'report');
   h.bridge.onEvent(privateEvent({
@@ -473,9 +493,18 @@ test('/new clears pending files; unauthorized and /send messages never trigger a
     content: { text: '/send report.txt' },
   }));
   await h.bridge.flush();
-  assert.equal(h.calls.prompts.length, 0);
+  assert.equal(h.calls.prompts.length, 1);
+  assert.equal(h.calls.prompts[0].text, '/send report.txt');
+  assert.equal(h.calls.prompts[0].attachments.length, 1);
   assert.equal(h.calls.downloads.length, 1);
-  assert.equal(h.calls.fileSends.length, 1);
+  assert.equal(h.calls.fileSends.length, 0);
+
+  h.bridge.onEvent(privateEvent({
+    messageId: 'om_pending_before_new',
+    messageType: 'file',
+    content: { file_key: 'pending_before_new', file_name: 'clear-me.txt' },
+  }));
+  await h.bridge.flush();
 
   h.bridge.onEvent(privateEvent({
     messageId: 'om_new',
@@ -489,7 +518,7 @@ test('/new clears pending files; unauthorized and /send messages never trigger a
   await h.bridge.flush();
 
   assert.equal(h.calls.resets, 1);
-  assert.equal(h.calls.prompts.length, 1);
-  assert.equal(h.calls.prompts[0].text, '新会话的问题');
-  assert.deepEqual(h.calls.prompts[0].attachments, []);
+  assert.equal(h.calls.prompts.length, 2);
+  assert.equal(h.calls.prompts[1].text, '新会话的问题');
+  assert.deepEqual(h.calls.prompts[1].attachments, []);
 });

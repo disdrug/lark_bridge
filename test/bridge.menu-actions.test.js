@@ -14,11 +14,28 @@ import {
   MENU_EVENT_KEYS,
   MENU_HELP_TEXT,
 } from '../src/bridge-menu.js';
-import { classifyMenu } from '../src/bridge-events.js';
+import { classifyMenu, classifyMessage } from '../src/bridge-events.js';
 
 const OWNER_OPEN_ID = 'ou_owner_menu_actions';
 const OTHER_OPEN_ID = 'ou_other_menu_actions';
 const APP_SECRET = 'menu-actions-test-secret';
+const MAX_CONTENT_CHARS = 256 * 1024;
+
+function createOwnerBinding(ownerOpenId) {
+  return {
+    getOwnerOpenId() {
+      return ownerOpenId;
+    },
+    async authorizeMessage(event, options = {}) {
+      const result = classifyMessage(
+        event,
+        ownerOpenId,
+        options.maxContentChars ?? MAX_CONTENT_CHARS,
+      );
+      return result.reason ? result : { ...result, ownerOpenId };
+    },
+  };
+}
 
 function deferred() {
   let resolve;
@@ -175,7 +192,7 @@ async function createHarness({
   const config = {
     appId: 'cli_menu_test',
     appSecret: APP_SECRET,
-    allowedOpenIds: [OWNER_OPEN_ID],
+    allowedOpenIds: [],
     workspace: resolvedWorkspace,
     copilotPath: '/synthetic/copilot',
   };
@@ -185,6 +202,7 @@ async function createHarness({
     feishu: feishuStub.feishu,
     copilot: copilotStub.copilot,
     files: filesStub.files,
+    ownerBinding: createOwnerBinding(OWNER_OPEN_ID),
     statePath:
       statePath ?? path.join(resolvedRoot, 'state', 'dedupe-state.json'),
     logger: log.logger,
@@ -276,10 +294,17 @@ test('owner help and new_session return the exact safe copy without attachment a
   );
   const replies = harness.calls.feishu.openIdTexts.map((entry) => entry.text);
   assert.equal(replies[0], MENU_HELP_TEXT);
-  assert.match(replies[0], /文字、图片或文件/u);
-  assert.match(replies[0], /把周报\.xlsx 发给我/u);
-  assert.match(replies[0], /当前聊天/u);
-  assert.equal(replies[1], '已新开对话，上下文已清空');
+  assert.equal(
+    replies[0],
+    [
+      '帮助',
+      '可直接发送文字、图片或文件。',
+      '需要把文件回传到当前聊天时，直接用自然语言说明文件即可，例如：“把周报.xlsx 发给我”。',
+      '发送 /new 新建会话；发送 /sessions 查看本次启动后的会话并恢复。',
+    ].join('\n'),
+  );
+  assert.equal(replies[0].includes('/send'), false);
+  assert.equal(replies[1], '已新建会话');
 
   assert.deepEqual(harness.calls.feishu.texts, []);
   assert.deepEqual(harness.calls.feishu.files, []);

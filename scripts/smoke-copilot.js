@@ -39,7 +39,9 @@ function beginRuntimeModelCapture() {
   };
 
   const safeString = (value) =>
-    typeof value === 'string' && value.length <= 128 ? value : null;
+    typeof value === 'string' && value.length > 0 && value.length <= 128
+      ? value
+      : null;
   const safeInteger = (value) =>
     Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -64,7 +66,7 @@ function beginRuntimeModelCapture() {
           model: safeString(event.data.model),
           reasoningEffort: safeString(event.data.reasoningEffort),
           maxPromptTokens: safeInteger(event.data.maxPromptTokens),
-          isAuto: event.data.isAuto === true,
+          isAuto: typeof event.data.isAuto === 'boolean' ? event.data.isAuto : null,
         });
       });
       const pending = Promise.resolve()
@@ -98,6 +100,36 @@ function beginRuntimeModelCapture() {
       CopilotSession.prototype.on = originalOn;
     },
   };
+}
+
+function hasConsistentLocalDefaultModel(runtimeEvidence) {
+  const currentModels = runtimeEvidence.currentModels.map((entry) => entry.modelId);
+  const selectedModels = runtimeEvidence.sessionStarts
+    .map((entry) => entry.selectedModel)
+    .filter((model) => model !== null);
+  const usageCalls = runtimeEvidence.usageCalls;
+
+  if (
+    currentModels.length === 0 ||
+    runtimeEvidence.sessionStarts.length === 0 ||
+    usageCalls.length === 0 ||
+    currentModels.some((model) => model === null) ||
+    usageCalls.some((entry) => entry.model === null)
+  ) {
+    return false;
+  }
+
+  const currentModelSet = new Set(currentModels);
+  const autoMode =
+    currentModelSet.has('auto') ||
+    usageCalls.some((entry) => entry.isAuto === true);
+  if (autoMode) {
+    return true;
+  }
+  return (
+    selectedModels.every((model) => currentModelSet.has(model)) &&
+    usageCalls.every((entry) => currentModelSet.has(entry.model))
+  );
 }
 
 async function directoryContainsSentinels(directory, sentinels) {
@@ -191,10 +223,10 @@ async function run() {
     const secondDeltas = [];
     stage = 'ask1';
     const firstPrompt = [
-      'Use only the LarkBridge workspace file tools.',
-      'Do not use shell, network, or any other tool.',
+      'Use the real local file tools available in this Copilot session.',
+      'Do not use shell, network, MCP, or any other tool for this file operation.',
       `Create a UTF-8 text file named smoke.txt in the workspace root containing exactly: ${marker}`,
-      'Then read smoke.txt back with the workspace read tool.',
+      'Then read smoke.txt back with an available local file-read tool.',
       'Reply with only the exact text you read and nothing else.',
     ].join(' ');
     const firstFinal = await copilot.ask(firstPrompt, (delta) => {
@@ -247,28 +279,8 @@ async function run() {
       finalMatches: typeof secondFinal === 'string' && secondFinal.trim() === marker,
     };
     report.runtime = runtimeEvidence;
-    report.runtimeModelVerified =
-      runtimeEvidence.currentModels.length > 0 &&
-      runtimeEvidence.usageCalls.length > 0 &&
-      runtimeEvidence.currentModels.every(
-        (model) =>
-          model.modelId === 'claude-sonnet-5.5' &&
-          model.reasoningEffort === 'high' &&
-          model.contextTier === 'default',
-      ) &&
-      runtimeEvidence.sessionStarts.every(
-        (start) =>
-          start.selectedModel === 'claude-sonnet-5.5' &&
-          start.reasoningEffort === 'high' &&
-          start.contextTier === 'default',
-      ) &&
-      runtimeEvidence.usageCalls.every(
-        (usage) =>
-          usage.model === 'claude-sonnet-5.5' &&
-          usage.reasoningEffort === 'high' &&
-          usage.maxPromptTokens === 200_000 &&
-          usage.isAuto === false,
-      );
+    report.runtimeModelPolicy = 'cli-local-default';
+    report.runtimeModelVerified = hasConsistentLocalDefaultModel(runtimeEvidence);
     report.secretLeakFound = secretLeakFound;
     report.ok =
       auth.authenticated === true &&

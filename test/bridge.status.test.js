@@ -11,9 +11,27 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { createBridge } from '../src/bridge.js';
+import { classifyMessage } from '../src/bridge-events.js';
 
 const OWNER_OPEN_ID = 'ou_status_owner_canary';
 const APP_SECRET = 'STATUS_SECRET_CANARY';
+const MAX_CONTENT_CHARS = 256 * 1024;
+
+function createOwnerBinding(ownerOpenId) {
+  return {
+    getOwnerOpenId() {
+      return ownerOpenId;
+    },
+    async authorizeMessage(event, options = {}) {
+      const result = classifyMessage(
+        event,
+        ownerOpenId,
+        options.maxContentChars ?? MAX_CONTENT_CHARS,
+      );
+      return result.reason ? result : { ...result, ownerOpenId };
+    },
+  };
+}
 
 function deferred() {
   let resolve;
@@ -113,16 +131,18 @@ async function setupHarness(t, options = {}) {
     },
   };
 
+  const config = {
+    appId: 'cli_status_canary',
+    appSecret: APP_SECRET,
+    allowedOpenIds: [OWNER_OPEN_ID],
+    workspace,
+  };
   const bridge = await createBridge({
-    config: {
-      appId: 'cli_status_canary',
-      appSecret: APP_SECRET,
-      allowedOpenIds: [OWNER_OPEN_ID],
-      workspace,
-    },
+    config,
     feishu,
     copilot,
     files,
+    ownerBinding: createOwnerBinding(OWNER_OPEN_ID),
     statePath,
     statusPath,
     clock: () => now,
@@ -180,8 +200,10 @@ test('writes the initial unknown-free status privately and records verified conn
 
   const directoryStats = await stat(harness.stateDirectory);
   const fileStats = await stat(harness.statusPath);
-  assert.equal(directoryStats.mode & 0o777, 0o700);
-  assert.equal(fileStats.mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(directoryStats.mode & 0o777, 0o700);
+    assert.equal(fileStats.mode & 0o777, 0o600);
+  }
 
   await harness.bridge.setConnected(true);
   const connected = await readStatus(harness.statusPath);

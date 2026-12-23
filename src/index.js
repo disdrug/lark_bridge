@@ -1,3 +1,4 @@
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -54,7 +55,7 @@ export function parseArguments(argv) {
   return { configPath };
 }
 
-export async function startFeishuBridge(feishu, bridge) {
+export async function startFeishuBridge(feishu, bridge, sessionIntegration = null) {
   if (
     !feishu ||
     typeof feishu.start !== 'function' ||
@@ -64,7 +65,14 @@ export async function startFeishuBridge(feishu, bridge) {
   ) {
     throw new Error('invalid_feishu_bridge_dependencies');
   }
+  if (
+    sessionIntegration !== null &&
+    typeof sessionIntegration.start !== 'function'
+  ) {
+    throw new Error('invalid_session_integration');
+  }
 
+  sessionIntegration?.start();
   return feishu.start(
     (event) => bridge.onEvent(event),
     (menuEvent) => bridge.onMenuEvent(menuEvent),
@@ -89,6 +97,7 @@ export async function main({
   let bridge;
   let feishu;
   let copilot;
+  let sessionIntegration;
   let shutdownPromise = null;
   let resolveFinished;
   const finished = new Promise((resolve) => {
@@ -154,12 +163,22 @@ export async function main({
       { createFeishu },
       { createCopilot },
       { createBridge },
+      { createOwnerBinding },
+      { createMemoryStore },
+      { createUsageTracker },
+      { createSessionBrowser },
+      { createSessionIntegration },
     ] = await Promise.all([
       import('./config.js'),
       import('./files.js'),
       import('./feishu.js'),
       import('./copilot.js'),
       import('./bridge.js'),
+      import('./owner-binding.js'),
+      import('./memory.js'),
+      import('./usage.js'),
+      import('./session-browser.js'),
+      import('./session-integration.js'),
     ]);
 
     let config;
@@ -172,17 +191,89 @@ export async function main({
     }
 
     try {
-      feishu = createFeishu(config, { logger });
-      copilot = await createCopilot(config);
       const stateDirectory = path.join(path.dirname(configPath), 'state');
+      await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
+      const ownerBinding = createOwnerBinding({ config, stateDirectory });
+      await ownerBinding.load();
+
+      const createdSessionIds = new Set();
+      const memoryStores = new Map();
+      function getMemoryStore() {
+        const userId = ownerBinding.getOwnerOpenId();
+        if (!userId) return null;
+        let store = memoryStores.get(userId);
+        if (!store) {
+          store = createMemoryStore({ configPath, userId });
+          memoryStores.set(userId, store);
+        }
+        return store;
+      }
+
+      const usageTracker = createUsageTracker();
+      feishu = createFeishu(config, { logger });
+      copilot = await createCopilot(config, {
+        stateDirectory,
+        getMemoryStore,
+        usageTracker,
+        onSessionCreated(info) {
+          if (info && typeof info.sessionId === 'string' && info.sessionId.length > 0) {
+            createdSessionIds.add(info.sessionId);
+          }
+        },
+      });
+
+      const sessionBrowser = createSessionBrowser();
+      const sessionFacade = {
+        openSessions: (input) => sessionIntegration.openSessions(input),
+        recordTurn: (input) => sessionIntegration.recordTurn(input),
+        recordNewSession: (input) => sessionIntegration.recordNewSession(input),
+        flush: () => sessionIntegration?.flush() ?? Promise.resolve(),
+        stop: () => sessionIntegration?.stop(),
+      };
       bridge = await createBridge({
         config,
         feishu,
         copilot,
         files,
+        ownerBinding,
+        sessionIntegration: sessionFacade,
+        createdSessionIds,
         statePath: path.join(stateDirectory, 'bridge-state.json'),
         statusPath: path.join(stateDirectory, 'status.json'),
         logger,
+      });
+      sessionIntegration = createSessionIntegration({
+        browser: sessionBrowser,
+        feishu,
+        logger,
+        authorizeAction(action) {
+          const ownerOpenId = ownerBinding.getOwnerOpenId();
+          if (
+            !ownerOpenId ||
+            !action ||
+            typeof action !== 'object' ||
+            action.openId !== ownerOpenId
+          ) {
+            return { authorized: false };
+          }
+          const fallbackId = [
+            'card',
+            action.messageId,
+            action.nonce,
+            action.action,
+            action.page,
+            action.key ?? 'none',
+          ].join(':');
+          return {
+            id: action.eventId ?? fallbackId,
+            ownerOpenId,
+            chatId: action.chatId,
+            messageId: action.messageId,
+            action,
+          };
+        },
+        getTurnContext: (context) => bridge.getSessionActionContext(context),
+        resumeSession: (sessionId, context) => bridge.resumeSession(sessionId, context),
       });
     } catch {
       logger.error('startup_failed', { stage: 'components' });
@@ -195,7 +286,7 @@ export async function main({
     }
 
     try {
-      await startFeishuBridge(feishu, bridge);
+      await startFeishuBridge(feishu, bridge, sessionIntegration);
       await bridge.setConnected(true);
     } catch {
       logger.error('startup_failed', { stage: 'feishu_start' });

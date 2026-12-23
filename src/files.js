@@ -13,9 +13,16 @@ import {
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
-export const MAX_FILE_BYTES = 20 * 1024 * 1024;
+// 飞书 im/v1/files 上传接口：单个文件不超过 30 MB。
+export const MAX_OUTGOING_FILE_BYTES = 30 * 1000 * 1000;
+// 飞书获取消息资源接口：当前不使用 Range 时只支持小于 100 MB，因此可保存的最大字节数为 100 MB - 1。
+export const MAX_INCOMING_FILE_BYTES = 100 * 1000 * 1000 - 1;
+// 兼容仍按上传限制导入该名称的现有适配器；新代码应使用语义明确的常量。
+export const MAX_FILE_BYTES = MAX_OUTGOING_FILE_BYTES;
 
+const INCOMING_DIRECTORY_NAME = 'lark_file';
 const MAX_FILE_NAME_BYTES = 200;
+const MAX_OUTGOING_PATH_CHARS = 4096;
 const MAX_RELATIVE_PATH_CHARS = 4096;
 const READ_CHUNK_BYTES = 64 * 1024;
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
@@ -243,6 +250,59 @@ export function isSendPath(value) {
   try {
     const { segments, directoryHint } = parseSegments(value);
     return !directoryHint && segments.length > 0;
+  } catch (error) {
+    if (error instanceof SafeFileError) return false;
+    throw error;
+  }
+}
+
+function hasTrailingPathSeparator(value) {
+  return path.sep === '/'
+    ? value.endsWith('/')
+    : value.endsWith('/') || value.endsWith('\\');
+}
+
+function validateOutgoingPathInput(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_OUTGOING_PATH_CHARS ||
+    value.includes('\u0000')
+  ) {
+    throw safeError('Invalid path');
+  }
+  if (hasTrailingPathSeparator(value)) {
+    throw safeError('Directory path is not allowed');
+  }
+}
+
+function normalizeWorkspaceRelativeInput(value) {
+  if (
+    path.isAbsolute(value) ||
+    (path.sep === '\\' && /^[A-Za-z]:/u.test(value))
+  ) {
+    throw safeError('Invalid workspace-relative path');
+  }
+  const normalized = path.normalize(value);
+  if (
+    path.isAbsolute(normalized) ||
+    normalized === '..' ||
+    normalized.startsWith(`..${path.sep}`)
+  ) {
+    throw safeError('Path traversal is not allowed');
+  }
+  return normalized;
+}
+
+// 回传专用词法检查。与工作区工具和入站附件共用的 isSendPath 分开，
+// 避免绝对路径能力意外放宽文件工具或附件元数据校验。
+export function isOutgoingPath(value) {
+  try {
+    validateOutgoingPathInput(value);
+    if (!path.isAbsolute(value)) {
+      normalizeWorkspaceRelativeInput(value);
+    }
+    return true;
   } catch (error) {
     if (error instanceof SafeFileError) return false;
     throw error;
@@ -555,54 +615,54 @@ function nameWithCounter(name, counter) {
   return `${shortened}${suffix}${extension}`;
 }
 
-async function validateInbox(root, { create }) {
+async function validateIncomingDirectory(root, { create }) {
   await verifyWorkspaceRoot(root);
-  const inbox = path.join(root.path, 'inbox');
+  const incomingDirectory = path.join(root.path, INCOMING_DIRECTORY_NAME);
   let info;
 
   try {
-    info = await lstat(inbox, { bigint: true });
+    info = await lstat(incomingDirectory, { bigint: true });
   } catch (error) {
     if (!create || !hasErrorCode(error, 'ENOENT')) {
-      throw safeError('Invalid inbox directory');
+      throw safeError('Invalid lark_file directory');
     }
 
     try {
-      await mkdir(inbox, { mode: 0o700 });
+      await mkdir(incomingDirectory, { mode: 0o700 });
     } catch (mkdirError) {
       if (!hasErrorCode(mkdirError, 'EEXIST')) {
-        throw safeError('Unable to create inbox directory');
+        throw safeError('Unable to create lark_file directory');
       }
     }
 
     try {
-      info = await lstat(inbox, { bigint: true });
+      info = await lstat(incomingDirectory, { bigint: true });
     } catch {
-      throw safeError('Invalid inbox directory');
+      throw safeError('Invalid lark_file directory');
     }
   }
 
   if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw safeError('Invalid inbox directory');
+    throw safeError('Invalid lark_file directory');
   }
 
-  let realInbox;
+  let realIncomingDirectory;
   try {
-    realInbox = await realpath(inbox);
+    realIncomingDirectory = await realpath(incomingDirectory);
   } catch {
-    throw safeError('Invalid inbox directory');
+    throw safeError('Invalid lark_file directory');
   }
 
   if (
-    !isInside(root.path, realInbox) ||
-    path.dirname(realInbox) !== root.path ||
-    path.basename(realInbox).toLowerCase() !== 'inbox'
+    !isInside(root.path, realIncomingDirectory) ||
+    path.dirname(realIncomingDirectory) !== root.path ||
+    path.basename(realIncomingDirectory).toLowerCase() !== INCOMING_DIRECTORY_NAME
   ) {
-    throw safeError('Invalid inbox directory');
+    throw safeError('Invalid lark_file directory');
   }
 
   await verifyWorkspaceRoot(root);
-  return realInbox;
+  return realIncomingDirectory;
 }
 
 async function validateCreatedDirectory(parent, created, prefix) {
@@ -788,13 +848,13 @@ export async function saveIncoming(workspace, fileName, stream) {
   let success = false;
 
   try {
-    const inbox = await validateInbox(root, { create: true });
-    const inboxBeforeCreate = await validateInbox(root, { create: false });
-    if (inboxBeforeCreate !== inbox) {
-      throw safeError('Inbox directory changed');
+    const incomingDirectory = await validateIncomingDirectory(root, { create: true });
+    const incomingDirectoryBeforeCreate = await validateIncomingDirectory(root, { create: false });
+    if (incomingDirectoryBeforeCreate !== incomingDirectory) {
+      throw safeError('lark_file directory changed');
     }
 
-    messageDirectory = await mkdtemp(path.join(inbox, 'msg-'));
+    messageDirectory = await mkdtemp(path.join(incomingDirectory, 'msg-'));
     try {
       const draftInfo = await lstat(messageDirectory, { bigint: true });
       if (draftInfo.isDirectory() && !draftInfo.isSymbolicLink()) {
@@ -805,7 +865,7 @@ export async function saveIncoming(workspace, fileName, stream) {
     }
 
     const created = await validateCreatedDirectory(
-      inbox,
+      incomingDirectory,
       messageDirectory,
       'msg-',
     );
@@ -831,7 +891,7 @@ export async function saveIncoming(workspace, fileName, stream) {
           throw safeError('Invalid incoming stream data');
         }
 
-        if (buffer.length > MAX_FILE_BYTES - totalBytes) {
+        if (buffer.length > MAX_INCOMING_FILE_BYTES - totalBytes) {
           throw safeError('File too large');
         }
 
@@ -867,9 +927,13 @@ export async function saveIncoming(workspace, fileName, stream) {
     await unlink(tempFile);
     tempFile = null;
 
+    const finalRelativePath = path
+      .relative(root.path, finalFile)
+      .split(path.sep)
+      .join('/');
     const resolvedFinal = await resolveDetailed(
       root,
-      path.relative(root.path, finalFile),
+      finalRelativePath,
       {
         allowMissing: false,
         allowDirectory: false,
@@ -931,29 +995,77 @@ function sameFileState(left, right) {
   );
 }
 
-export async function readOutgoing(workspace, relativePath) {
-  const root = await getWorkspaceRoot(workspace);
-  const resolved = await resolveDetailed(root, relativePath, {
-    allowMissing: false,
-    allowDirectory: false,
-  });
-  const before = resolved.stat;
+async function resolveOutgoingDetailed(root, candidatePath) {
+  validateOutgoingPathInput(candidatePath);
+  const absolute = path.isAbsolute(candidatePath);
+  let requestedPath;
 
-  if (!before || !before.isFile()) {
+  if (absolute) {
+    requestedPath = path.resolve(candidatePath);
+  } else {
+    const relative = normalizeWorkspaceRelativeInput(candidatePath);
+    requestedPath = path.resolve(root.path, relative);
+    if (!isInside(root.path, requestedPath)) {
+      throw safeError('Path traversal is not allowed');
+    }
+  }
+
+  let realTarget;
+  try {
+    realTarget = await realpath(requestedPath);
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) {
+      throw safeError('Path not found');
+    }
+    if (hasErrorCode(error, 'ENOTDIR')) {
+      throw safeError('Invalid parent directory');
+    }
+    throw safeError('Unable to resolve path');
+  }
+
+  let before;
+  try {
+    before = await lstat(realTarget, { bigint: true });
+  } catch {
+    throw safeError('Path not found');
+  }
+  if (before.isSymbolicLink()) {
+    throw safeError('Unable to resolve symbolic link target');
+  }
+  if (before.isDirectory()) {
+    throw safeError('Directory path is not allowed');
+  }
+  if (!before.isFile()) {
     throw safeError('Unsafe file type');
   }
-  if (before.nlink !== 1n) {
-    throw safeError('Hard links are not allowed');
-  }
-  if (before.size > BigInt(MAX_FILE_BYTES)) {
+
+  return {
+    path: realTarget,
+    requestedPath,
+    stat: before,
+  };
+}
+
+export async function resolveOutgoingPath(workspace, candidatePath) {
+  const root = await getWorkspaceRoot(workspace);
+  const resolved = await resolveOutgoingDetailed(root, candidatePath);
+  return resolved.path;
+}
+
+export async function readOutgoing(workspace, candidatePath) {
+  const root = await getWorkspaceRoot(workspace);
+  const resolved = await resolveOutgoingDetailed(root, candidatePath);
+  const before = resolved.stat;
+
+  if (before.size > BigInt(MAX_OUTGOING_FILE_BYTES)) {
     throw safeError('File too large');
   }
 
   let handle;
   try {
     handle = await open(
-      resolved.requestedPath,
-      fsConstants.O_RDONLY | NO_FOLLOW | fsConstants.O_NONBLOCK,
+      resolved.path,
+      fsConstants.O_RDONLY | fsConstants.O_NONBLOCK,
     );
   } catch (error) {
     if (hasErrorCode(error, 'ENOENT')) {
@@ -967,10 +1079,10 @@ export async function readOutgoing(workspace, relativePath) {
 
   try {
     const opened = await handle.stat({ bigint: true });
-    if (!sameFileState(before, opened) || opened.nlink !== 1n) {
+    if (!sameFileState(before, opened)) {
       throw safeError('File changed before read');
     }
-    if (opened.size > BigInt(MAX_FILE_BYTES)) {
+    if (opened.size > BigInt(MAX_OUTGOING_FILE_BYTES)) {
       throw safeError('File too large');
     }
 
@@ -991,7 +1103,7 @@ export async function readOutgoing(workspace, relativePath) {
       }
 
       totalBytes += result.bytesRead;
-      if (totalBytes > MAX_FILE_BYTES) {
+      if (totalBytes > MAX_OUTGOING_FILE_BYTES) {
         throw safeError('File too large');
       }
       chunks.push(buffer.subarray(0, result.bytesRead));
@@ -1000,28 +1112,19 @@ export async function readOutgoing(workspace, relativePath) {
     const after = await handle.stat({ bigint: true });
     if (
       !sameFileState(opened, after) ||
-      after.nlink !== 1n ||
       after.size !== BigInt(totalBytes)
     ) {
       throw safeError('File changed during read');
     }
 
-    const rechecked = await resolveDetailed(root, relativePath, {
-      allowMissing: false,
-      allowDirectory: false,
-    });
-    if (
-      !rechecked.stat ||
-      !rechecked.stat.isFile() ||
-      rechecked.stat.nlink !== 1n ||
-      !sameFileState(rechecked.stat, after)
-    ) {
+    const rechecked = await resolveOutgoingDetailed(root, candidatePath);
+    if (!sameFileState(rechecked.stat, after)) {
       throw safeError('File changed during read');
     }
 
     const data = Buffer.concat(chunks, totalBytes);
     return {
-      fileName: resolved.segments[resolved.segments.length - 1],
+      fileName: path.basename(resolved.requestedPath),
       data,
     };
   } catch (error) {
@@ -1033,7 +1136,7 @@ export async function readOutgoing(workspace, relativePath) {
     try {
       await handle.close();
     } catch {
-      // The read result or primary error is already determined.
+      // The read result or primary safe error is more useful.
     }
   }
 }

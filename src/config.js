@@ -184,21 +184,26 @@ export function validateConfig(raw, options = {}) {
   const pathImpl = options.pathImpl ?? path.posix;
   const appId = assertSecretString("appId", raw.appId);
   const appSecret = assertSecretString("appSecret", raw.appSecret);
-  if (!Array.isArray(raw.allowedOpenIds) || raw.allowedOpenIds.length === 0) {
+  const rawAllowedOpenIds =
+    Object.prototype.hasOwnProperty.call(raw, "allowedOpenIds")
+      ? raw.allowedOpenIds
+      : [];
+  if (!Array.isArray(rawAllowedOpenIds)) {
     throw new ConfigError(
       "CONFIG_ALLOWED_IDS",
-      "allowedOpenIds must be a non-empty array",
+      "allowedOpenIds must be an array",
     );
   }
-  if (raw.allowedOpenIds.length !== 1) {
+  // 空数组或省略字段表示新装后的首条有效私聊自动绑定模式。
+  // 旧配置仍可用单个显式 owner open_id 固定身份。
+  if (rawAllowedOpenIds.length > 1) {
     throw new ConfigError(
       "CONFIG_ALLOWED_IDS",
-      "allowedOpenIds must contain exactly one owner open_id",
+      "allowedOpenIds must contain at most one owner open_id",
     );
   }
   const normalizedOpenIds = [];
-  const seen = new Set();
-  for (const openId of raw.allowedOpenIds) {
+  for (const openId of rawAllowedOpenIds) {
     if (
       typeof openId !== "string" ||
       openId.length > 256 ||
@@ -210,13 +215,6 @@ export function validateConfig(raw, options = {}) {
         "allowedOpenIds contains an invalid open_id",
       );
     }
-    if (seen.has(openId)) {
-      throw new ConfigError(
-        "CONFIG_ALLOWED_ID_DUPLICATE",
-        "allowedOpenIds must not contain duplicates",
-      );
-    }
-    seen.add(openId);
     normalizedOpenIds.push(openId);
   }
 

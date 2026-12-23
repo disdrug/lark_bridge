@@ -37,16 +37,9 @@ function syntheticConfig(root, workspace) {
 }
 
 test('public copilot module loads with the pinned SDK and rejects relative executable paths safely', async () => {
-  const available = new ToolSet()
-    .addCustom('workspace_list')
-    .addCustom('workspace_read_text')
-    .addCustom('workspace_write_text');
+  const available = new ToolSet().addCustom('send_file_to_chat');
   const excluded = new ToolSet().addBuiltIn('*').addMcp('*');
-  assert.deepEqual(available.toArray(), [
-    'custom:workspace_list',
-    'custom:workspace_read_text',
-    'custom:workspace_write_text',
-  ]);
+  assert.deepEqual(available.toArray(), ['custom:send_file_to_chat']);
   assert.deepEqual(excluded.toArray(), ['builtin:*', 'mcp:*']);
 
   await assert.rejects(
@@ -59,21 +52,32 @@ test('public copilot module loads with the pinned SDK and rejects relative execu
   );
 });
 
-test('createCopilot validates config before starting any runtime and returns only ask/reset/stop', async (t) => {
+test('createCopilot validates config before starting and exposes the session API', async (t) => {
   const { root, workspace, runtime } = await createPaths(t);
   await assert.rejects(
     createCopilot({
       ...syntheticConfig(root, workspace),
-      allowedOpenIds: [],
+      allowedOpenIds: ['ou_one', 'ou_two'],
     }),
     (error) => error.code === 'COPILOT_CONFIG_INVALID',
   );
 
   const copilot = await createCopilot(
-    syntheticConfig(root, workspace),
+    {
+      ...syntheticConfig(root, workspace),
+      allowedOpenIds: [],
+    },
     { stateDirectory: runtime },
   );
-  assert.deepEqual(Object.keys(copilot).sort(), ['ask', 'reset', 'stop']);
+  assert.deepEqual(Object.keys(copilot).sort(), [
+    'ask',
+    'createNewSession',
+    'getCurrentSessionId',
+    'getSessionInfo',
+    'reset',
+    'resumeSession',
+    'stop',
+  ]);
   await copilot.stop();
   await copilot.stop();
 });
@@ -84,6 +88,14 @@ test('createCopilot allows runtime state inside the workspace', async (t) => {
     syntheticConfig(root, workspace),
     { stateDirectory: path.join(workspace, 'runtime') },
   );
-  assert.deepEqual(Object.keys(copilot).sort(), ['ask', 'reset', 'stop']);
+  assert.deepEqual(Object.keys(copilot).sort(), [
+    'ask',
+    'createNewSession',
+    'getCurrentSessionId',
+    'getSessionInfo',
+    'reset',
+    'resumeSession',
+    'stop',
+  ]);
   await copilot.stop();
 });

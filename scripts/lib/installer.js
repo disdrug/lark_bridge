@@ -26,16 +26,16 @@ import {
 } from "./common.js";
 import { renderLaunchAgentPlist } from "./plist.js";
 import { checkCopilotAuthPreflight } from "./copilot-preflight.js";
+import {
+  REQUIRED_RUNTIME_FILES,
+  RETIRED_RUNTIME_FILES,
+  detectOfflinePackage,
+} from "./offline.js";
 
-const RUNTIME_ROOT_FILES = ["package.json", "package-lock.json"];
+const RUNTIME_ROOT_FILES = ["package.json", "package-lock.json", "prompt.md"];
 const RUNTIME_SOURCE_DIR = "src";
-const REQUIRED_RUNTIME_FILES = [
-  "package.json",
-  "package-lock.json",
-  "src/index.js",
-  "src/config.js",
-  "src/copilot.js",
-];
+const WORKSPACE_INBOUND_DIRECTORY = "lark_file";
+const EXCLUDED_RUNTIME_FILES = new Set(RETIRED_RUNTIME_FILES);
 const MANIFEST_NAME = "install-manifest.json";
 const NPM_CI_ARGS = [
   "ci",
@@ -75,6 +75,19 @@ function assertRelativeInside(pathImpl, parent, candidate) {
       "refusing to modify a path outside the installer-owned directory",
     );
   }
+}
+
+function isRelativeInside(pathImpl, parent, candidate) {
+  if (typeof candidate !== "string" || !pathImpl.isAbsolute(candidate)) {
+    return false;
+  }
+  const relative = pathImpl.relative(parent, candidate);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${pathImpl.sep}`) &&
+    !pathImpl.isAbsolute(relative)
+  );
 }
 
 export async function ensureOwnedDirectory(
@@ -180,8 +193,13 @@ export function serializeConfig(config) {
   const ordered = {
     appId: config.appId,
     appSecret: config.appSecret,
-    allowedOpenIds: [...config.allowedOpenIds],
   };
+  if (
+    Array.isArray(config.allowedOpenIds) &&
+    config.allowedOpenIds.length > 0
+  ) {
+    ordered.allowedOpenIds = [...config.allowedOpenIds];
+  }
   if (typeof config.workspaceEnabled === "boolean") {
     ordered.workspaceEnabled = config.workspaceEnabled;
   }
@@ -258,6 +276,9 @@ export async function copyRuntimeFiles(repoRoot, stageDir) {
         );
       }
       const relativePosix = `${relativePrefix}/${entry.name}`;
+      if (EXCLUDED_RUNTIME_FILES.has(relativePosix)) {
+        continue;
+      }
       if (stats.isDirectory()) {
         await fsp.mkdir(destinationPath, { recursive: true, mode: 0o700 });
         await visit(sourcePath, destinationPath, relativePosix);
@@ -282,6 +303,89 @@ export async function copyRuntimeFiles(repoRoot, stageDir) {
         `runtime source is missing ${required}`,
       );
     }
+  }
+  return copied.sort();
+}
+
+async function assertCopyTreeSafe(rootDirectory) {
+  const resolvedRoot = await fsp.realpath(rootDirectory);
+  const rootWithSep = resolvedRoot.endsWith(path.sep)
+    ? resolvedRoot
+    : `${resolvedRoot}${path.sep}`;
+
+  async function visit(target) {
+    const stats = await fsp.lstat(target);
+    if (stats.isSymbolicLink()) {
+      let resolved;
+      let targetStats;
+      try {
+        resolved = await fsp.realpath(target);
+        targetStats = await fsp.stat(resolved);
+      } catch {
+        throw new InstallerError(
+          "OFFLINE_BUNDLE_UNSAFE",
+          "offline bundle contains an unreadable symlink",
+        );
+      }
+      if (
+        !resolved.startsWith(rootWithSep) ||
+        !targetStats.isFile()
+      ) {
+        throw new InstallerError(
+          "OFFLINE_BUNDLE_UNSAFE",
+          "offline bundle contains an unsafe symlink",
+        );
+      }
+      return;
+    }
+    if (stats.isDirectory()) {
+      const entries = await fsp.readdir(target);
+      for (const entry of entries) {
+        await visit(path.join(target, entry));
+      }
+      return;
+    }
+    if (!stats.isFile()) {
+      throw new InstallerError(
+        "OFFLINE_BUNDLE_UNSAFE",
+        "offline bundle contains an unsupported file type",
+      );
+    }
+  }
+
+  await visit(resolvedRoot);
+}
+
+async function copyOfflineRuntimeFiles(offline, stageDir) {
+  await assertCopyTreeSafe(offline.nodeModulesPath);
+  const nodeModulesDestination = path.join(stageDir, "node_modules");
+  try {
+    await fsp.cp(offline.nodeModulesPath, nodeModulesDestination, {
+      recursive: true,
+      dereference: true,
+      errorOnExist: true,
+      force: false,
+      preserveTimestamps: true,
+    });
+  } catch {
+    throw new InstallerError(
+      "OFFLINE_DEPENDENCIES_COPY_FAILED",
+      "failed to copy offline dependencies into the staged installation",
+    );
+  }
+
+  const copied = [];
+  const tools = [
+    [offline.node, offline.nodePath],
+    [offline.copilot, offline.copilotPath],
+  ];
+  for (const [tool, source] of tools) {
+    const destination = path.join(
+      stageDir,
+      ...tool.relativePath.split("/"),
+    );
+    await copyRequiredRegularFile(source, destination, 0o700);
+    copied.push(tool.relativePath);
   }
   return copied.sort();
 }
@@ -396,7 +500,7 @@ async function readPackageVersion(repoRoot) {
 
 async function writeManifest(
   stageDir,
-  { version, runtimeFiles, nodePath, copilotPath, now },
+  { version, installMode, runtimeFiles, nodePath, copilotPath, now },
 ) {
   const entries = [];
   for (const relative of [...runtimeFiles].sort()) {
@@ -423,6 +527,7 @@ async function writeManifest(
   const manifest = {
     schemaVersion: 1,
     version,
+    installMode,
     installedAt: now(),
     nodePath,
     copilotPath,
@@ -560,13 +665,56 @@ export async function ensureConfiguredWorkspace(
   if (filesRootStats.isSymbolicLink() || !filesRootStats.isDirectory()) {
     throw new ConfigError(
       "CONFIG_WORKSPACE_NOT_DIRECTORY",
-      "workspace lark_file must be a real directory",
+      "workspace root must be a real directory",
     );
   }
   let canonicalFilesRoot;
   try {
     canonicalFilesRoot = pathImpl.normalize(await fsp.realpath(filesRoot));
     await fsp.access(canonicalFilesRoot, fs.constants.W_OK);
+  } catch {
+    throw new ConfigError(
+      "CONFIG_WORKSPACE_NOT_WRITABLE",
+      "workspace root must be writable by the current user",
+    );
+  }
+
+  const inboundDirectory = pathImpl.join(
+    canonicalWorkingDirectory,
+    WORKSPACE_INBOUND_DIRECTORY,
+  );
+  let inboundStats = await lstatOrNull(inboundDirectory);
+  if (!inboundStats) {
+    if (!create) {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_MISSING",
+        "workspace lark_file directory does not exist",
+      );
+    }
+    try {
+      await fsp.mkdir(inboundDirectory, { mode: 0o700 });
+      inboundStats = await fsp.lstat(inboundDirectory);
+    } catch {
+      throw new ConfigError(
+        "CONFIG_WORKSPACE_NOT_DIRECTORY",
+        "workspace lark_file directory could not be created",
+      );
+    }
+  }
+  if (inboundStats.isSymbolicLink() || !inboundStats.isDirectory()) {
+    throw new ConfigError(
+      "CONFIG_WORKSPACE_NOT_DIRECTORY",
+      "workspace lark_file must be a real directory",
+    );
+  }
+  try {
+    const canonicalInbound = pathImpl.normalize(
+      await fsp.realpath(inboundDirectory),
+    );
+    if (canonicalInbound !== inboundDirectory) {
+      throw new Error("inbound directory changed");
+    }
+    await fsp.access(canonicalInbound, fs.constants.W_OK);
   } catch {
     throw new ConfigError(
       "CONFIG_WORKSPACE_NOT_WRITABLE",
@@ -577,9 +725,14 @@ export async function ensureConfiguredWorkspace(
   const rawForValidation = {
     appId: config.appId,
     appSecret: config.appSecret,
-    allowedOpenIds: [...config.allowedOpenIds],
     workspaceEnabled: config.workspaceEnabled !== false,
   };
+  if (
+    Array.isArray(config.allowedOpenIds) &&
+    config.allowedOpenIds.length > 0
+  ) {
+    rawForValidation.allowedOpenIds = [...config.allowedOpenIds];
+  }
   if (config.workspaceEnabled !== false) {
     rawForValidation.workspace = canonicalWorkingDirectory;
   }
@@ -606,6 +759,7 @@ async function prepareStagedRuntime({
   uid,
   runNpm,
   checkCopilotAuth,
+  offline,
   now,
 }) {
   await ensureOwnedDirectory(layout.appSupportDir, {
@@ -619,21 +773,30 @@ async function prepareStagedRuntime({
   await fsp.chmod(stageDir, 0o700);
   try {
     const runtimeFiles = await copyRuntimeFiles(repoRoot, stageDir);
-    const temporaryDirectory = path.join(stageDir, ".tmp");
-    await fsp.mkdir(temporaryDirectory, { recursive: true, mode: 0o700 });
-    await runNpm({
-      npmPath,
-      stageDir,
-      env: { ...npmEnv, TMPDIR: temporaryDirectory, TMP: temporaryDirectory },
-    });
-    await fsp.rm(temporaryDirectory, { recursive: true, force: true });
+    if (offline) {
+      runtimeFiles.push(...(await copyOfflineRuntimeFiles(offline, stageDir)));
+      runtimeFiles.sort();
+    } else {
+      const temporaryDirectory = path.join(stageDir, ".tmp");
+      await fsp.mkdir(temporaryDirectory, { recursive: true, mode: 0o700 });
+      await runNpm({
+        npmPath,
+        stageDir,
+        env: { ...npmEnv, TMPDIR: temporaryDirectory, TMP: temporaryDirectory },
+      });
+      await fsp.rm(temporaryDirectory, { recursive: true, force: true });
+    }
     await applyOwnerOnlyPermissions(stageDir);
+    const stagedCopilotPath = offline
+      ? path.join(stageDir, ...offline.copilot.relativePath.split("/"))
+      : copilotPath;
     await withProcessEnvironment(checkEnv, () =>
-      checkCopilotAuth(stageDir, copilotPath),
+      checkCopilotAuth(stageDir, stagedCopilotPath),
     );
     const version = await readPackageVersion(repoRoot);
     const manifest = await writeManifest(stageDir, {
       version,
+      installMode: offline ? "offline" : "online",
       runtimeFiles,
       nodePath,
       copilotPath,
@@ -984,6 +1147,7 @@ export async function install(options) {
     preflightCopilotAuth = checkCopilotAuthPreflight,
     checkCopilotAuth = checkCopilotAuthDefault,
     verifyCli = verifyExecutableRuns,
+    offline: suppliedOffline,
     now = () => new Date().toISOString(),
     sleep = (milliseconds) =>
       new Promise((resolve) => setTimeout(resolve, milliseconds)),
@@ -1007,6 +1171,14 @@ export async function install(options) {
       "do not run this installer as root",
     );
   }
+  const offline =
+    suppliedOffline === undefined
+      ? await detectOfflinePackage(repoRoot, {
+          hostArchitecture: options.offlineHostArchitecture,
+          platform: options.offlinePlatform,
+          spawn: options.spawnHostArchitecture,
+        })
+      : suppliedOffline;
 
   const launchctl =
     options.launchctl ??
@@ -1025,18 +1197,40 @@ export async function install(options) {
     layout,
   });
   const configHadCopilotPath = config.copilotPath !== undefined;
+  const originalCopilotPath = config.copilotPath;
+  const configCopilotWasOfflineManaged =
+    !offline &&
+    configHadCopilotPath &&
+    isRelativeInside(pathImpl, layout.appDir, originalCopilotPath);
+  const hasReusableCopilotPath =
+    configHadCopilotPath && !configCopilotWasOfflineManaged;
 
-  const nodePath = resolveExecutable(
-    suppliedNodePath ?? process.execPath,
-    pathImpl,
-  );
-  const npmPath = suppliedNpmPath
-    ? resolveExecutable(suppliedNpmPath, pathImpl)
-    : resolveNpmExecutable({ nodePath, env, pathImpl, layout });
-  const copilotPath = suppliedCopilotPath
-    ? resolveExecutable(suppliedCopilotPath, pathImpl)
-    : resolveCopilotExecutable({ config, env, pathImpl, layout });
-  if (!configHadCopilotPath) {
+  const sourceNodePath = offline
+    ? offline.nodePath
+    : resolveExecutable(suppliedNodePath ?? process.execPath, pathImpl);
+  const nodePath = offline
+    ? pathImpl.join(layout.appDir, ...offline.node.relativePath.split("/"))
+    : sourceNodePath;
+  const npmPath = offline
+    ? null
+    : suppliedNpmPath
+      ? resolveExecutable(suppliedNpmPath, pathImpl)
+      : resolveNpmExecutable({ nodePath, env, pathImpl, layout });
+  const copilotPath = offline
+    ? pathImpl.join(layout.appDir, ...offline.copilot.relativePath.split("/"))
+    : suppliedCopilotPath
+      ? resolveExecutable(suppliedCopilotPath, pathImpl)
+      : resolveCopilotExecutable({
+          config:
+            configCopilotWasOfflineManaged
+              ? { ...config, copilotPath: undefined }
+              : config,
+          env,
+          pathImpl,
+          layout,
+        });
+  const sourceCopilotPath = offline ? offline.copilotPath : copilotPath;
+  if (offline || !hasReusableCopilotPath) {
     config = { ...config, copilotPath };
   }
 
@@ -1047,19 +1241,26 @@ export async function install(options) {
     nodePath,
     copilotPath,
   });
+  const installEnv = createServiceEnv({
+    env,
+    layout,
+    pathImpl,
+    nodePath: sourceNodePath,
+    copilotPath: sourceCopilotPath,
+  });
   const npmEnv = createChildEnv({
     env,
     layout,
     pathImpl,
-    nodePath,
-    copilotPath,
+    nodePath: sourceNodePath,
+    copilotPath: sourceCopilotPath,
   });
   const checkEnv = {
-    ...serviceEnv,
+    ...installEnv,
     TMPDIR: env.TMPDIR || os.tmpdir(),
   };
-  await verifyCli(copilotPath, ["--version"], { env: checkEnv });
-  await preflightCopilotAuth(copilotPath, { sourceEnv: checkEnv });
+  await verifyCli(sourceCopilotPath, ["--version"], { env: checkEnv });
+  await preflightCopilotAuth(sourceCopilotPath, { sourceEnv: checkEnv });
 
   const staged = await prepareStagedRuntime({
     repoRoot,
@@ -1073,6 +1274,7 @@ export async function install(options) {
     uid,
     runNpm,
     checkCopilotAuth,
+    offline,
     now,
   });
   let stageDir = staged.stageDir;
@@ -1086,7 +1288,9 @@ export async function install(options) {
 
     const desiredConfigText = serializeConfig(config);
     let shouldWriteConfig =
-      configMode.type !== "preserve" || !configHadCopilotPath;
+      configMode.type !== "preserve" ||
+      !hasReusableCopilotPath ||
+      (offline && originalCopilotPath !== copilotPath);
     if (shouldWriteConfig) {
       const existingConfig = await lstatOrNull(layout.configPath);
       if (existingConfig) {

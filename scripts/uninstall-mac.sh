@@ -2,6 +2,7 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+. "$SCRIPT_DIR/lib/select-node.sh"
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "Error: uninstall-mac.sh must run on macOS." >&2
@@ -13,10 +14,6 @@ if [ "$(id -u)" -eq 0 ]; then
   exit 1
 fi
 
-NODE_BIN=$(command -v node 2>/dev/null || true)
-if [ -z "$NODE_BIN" ]; then
-  echo "Error: Node.js >=22.12.0 is required." >&2
-  exit 1
-fi
+NODE_BIN=$(resolve_larkbridge_node "$SCRIPT_DIR/..") || exit 1
 
 exec "$NODE_BIN" "$SCRIPT_DIR/install.js" --uninstall "$@"

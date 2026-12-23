@@ -116,7 +116,6 @@ test("interactive install collects config only after preflight succeeds", async 
   const responses = new Map([
     ["Copilot CLI absolute path (blank to auto-detect): ", ""],
     ["Feishu/Lark app ID: ", "cli_unit_valid"],
-    ["Owner open_id (ou_...): ", "ou_owner"],
     ["使用指定的 Copilot 工作区？[Y/n] ", "y"],
     ["Dedicated workspace [/Users/alice/LarkBridgeWorkspace]: ", "~/work"],
   ]);
@@ -143,17 +142,53 @@ test("interactive install collects config only after preflight succeeds", async 
   assert.deepEqual(prompts, [
     "Copilot CLI absolute path (blank to auto-detect): ",
     "Feishu/Lark app ID: ",
-    "Owner open_id (ou_...): ",
     "使用指定的 Copilot 工作区？[Y/n] ",
     "Dedicated workspace [/Users/alice/LarkBridgeWorkspace]: ",
   ]);
   assert.deepEqual(raw, {
     appId: "cli_unit_valid",
     appSecret: "unit_secret_valid",
-    allowedOpenIds: ["ou_owner"],
     workspaceEnabled: true,
     workspace: "/Users/alice/work",
     copilotPath: "/opt/homebrew/bin/copilot",
+  });
+});
+
+test("offline interactive install uses bundled Copilot without asking for a CLI path", async () => {
+  const layout = createLayout("/Users/alice");
+  const prompts = [];
+  const checked = [];
+  const responses = new Map([
+    ["Feishu/Lark app ID: ", "cli_unit_valid"],
+    ["使用指定的 Copilot 工作区？[Y/n] ", "n"],
+  ]);
+  const raw = await prepareInteractiveConfig({
+    layout,
+    bundledCopilotPath: "/Volumes/LarkBridge/runtime/bin/copilot",
+    configuredCopilotPath:
+      "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
+    ask: async (prompt) => {
+      prompts.push(prompt);
+      return responses.get(prompt) ?? "";
+    },
+    askSecret: async () => "unit_secret_valid",
+    preflightCopilotAuth: async (copilotPath) => {
+      checked.push(copilotPath);
+      return { authenticated: true, version: "1.0.129" };
+    },
+  });
+
+  assert.deepEqual(checked, ["/Volumes/LarkBridge/runtime/bin/copilot"]);
+  assert.deepEqual(prompts, [
+    "Feishu/Lark app ID: ",
+    "使用指定的 Copilot 工作区？[Y/n] ",
+  ]);
+  assert.deepEqual(raw, {
+    appId: "cli_unit_valid",
+    appSecret: "unit_secret_valid",
+    workspaceEnabled: false,
+    copilotPath:
+      "/Users/alice/Library/Application Support/LarkBridgeMac/app/runtime/bin/copilot",
   });
 });
 

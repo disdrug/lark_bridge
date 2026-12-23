@@ -60,7 +60,7 @@ test("validateConfig rejects missing, malformed, placeholder and unknown fields 
       "CONFIG_WORKSPACE_UNEXPECTED",
     ],
     [{ ...validConfig(), extra: "not-allowed" }, "CONFIG_UNKNOWN_FIELD"],
-    [{ ...validConfig(), allowedOpenIds: [] }, "CONFIG_ALLOWED_IDS"],
+    [{ ...validConfig(), allowedOpenIds: "ou_owner" }, "CONFIG_ALLOWED_IDS"],
     [{ ...validConfig(), allowedOpenIds: ["ou_owner", "ou_second"] }, "CONFIG_ALLOWED_IDS"],
     [{ ...validConfig(), allowedOpenIds: ["not_an_open_id"] }, "CONFIG_ALLOWED_ID_INVALID"],
     [{ ...validConfig(), allowedOpenIds: ["ou_REPLACE_ME"] }, "CONFIG_ALLOWED_ID_INVALID"],
@@ -168,59 +168,79 @@ test("workspaceEnabled false derives a private managed directory without a works
   });
 });
 
-test("loadConfig reads a validated temp file and redacts malformed JSON", async (t) => {
-  const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-bridge-config-"));
-  t.after(() => fsp.rm(base, { recursive: true, force: true }));
-  const workspace = path.join(base, "workspace");
-  await fsp.mkdir(workspace);
-  const configPath = path.join(base, "config.json");
-  const raw = {
-    ...validConfig(),
-    workspace,
-  };
-  await fsp.writeFile(configPath, JSON.stringify(raw), "utf8");
-  const loaded = await loadConfig(configPath, {
-    pathImpl: path,
-    homeDir: base,
-    appSupportDir: path.join(base, "app-support"),
-    logsDir: path.join(base, "logs"),
-    enforcePermissions: false,
-    posixForbiddenWorkspaceRoots: [],
-  });
-  assert.equal(loaded.appSecret, "unit_secret_valid");
-  assert.equal(loaded.workingDirectory, path.normalize(workspace));
-  assert.equal(loaded.workspace, path.normalize(workspace));
+test("omitted or empty allowedOpenIds enables first-chat binding while explicit owner stays compatible", () => {
+  const omitted = validConfig();
+  delete omitted.allowedOpenIds;
+  assert.deepEqual(validateConfig(omitted, OPTIONS).allowedOpenIds, []);
 
-  const sentinel = "JSON_SENTINEL_MUST_NOT_APPEAR_987654";
-  await fsp.writeFile(configPath, `{"appSecret":"${sentinel}"`, "utf8");
-  await assert.rejects(
-    loadConfig(configPath, {
-      pathImpl: path,
-      homeDir: base,
-      appSupportDir: path.join(base, "app-support"),
-      logsDir: path.join(base, "logs"),
-      enforcePermissions: false,
-      posixForbiddenWorkspaceRoots: [],
-    }),
-    (error) => {
-      assert.equal(error.code, "CONFIG_JSON");
-      assert.equal(error.message.includes(sentinel), false);
-      return true;
-    },
+  const explicitEmpty = validConfig({ allowedOpenIds: [] });
+  assert.deepEqual(validateConfig(explicitEmpty, OPTIONS).allowedOpenIds, []);
+  assert.notEqual(
+    validateConfig(explicitEmpty, OPTIONS).allowedOpenIds,
+    explicitEmpty.allowedOpenIds,
   );
-  await fsp.mkdir(path.join(base, "not-a-file"));
-  await assert.rejects(
-    loadConfig(path.join(base, "not-a-file"), {
-      pathImpl: path,
-      homeDir: base,
-      appSupportDir: path.join(base, "app-support"),
-      logsDir: path.join(base, "logs"),
-      enforcePermissions: false,
-      posixForbiddenWorkspaceRoots: [],
-    }),
-    throwsCode("CONFIG_FILE_TYPE"),
-  );
+
+  const legacy = validateConfig(validConfig(), OPTIONS);
+  assert.deepEqual(legacy.allowedOpenIds, ["ou_owner"]);
 });
+
+test(
+  "loadConfig reads a validated temp file and redacts malformed JSON",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-bridge-config-"));
+    t.after(() => fsp.rm(base, { recursive: true, force: true }));
+    const workspace = path.join(base, "workspace");
+    await fsp.mkdir(workspace);
+    const configPath = path.join(base, "config.json");
+    const raw = {
+      ...validConfig(),
+      workspace,
+    };
+    await fsp.writeFile(configPath, JSON.stringify(raw), "utf8");
+    const loaded = await loadConfig(configPath, {
+      pathImpl: path,
+      homeDir: base,
+      appSupportDir: path.join(base, "app-support"),
+      logsDir: path.join(base, "logs"),
+      enforcePermissions: false,
+      posixForbiddenWorkspaceRoots: [],
+    });
+    assert.equal(loaded.appSecret, "unit_secret_valid");
+    assert.equal(loaded.workingDirectory, path.normalize(workspace));
+    assert.equal(loaded.workspace, path.normalize(workspace));
+
+    const sentinel = "JSON_SENTINEL_MUST_NOT_APPEAR_987654";
+    await fsp.writeFile(configPath, `{"appSecret":"${sentinel}"`, "utf8");
+    await assert.rejects(
+      loadConfig(configPath, {
+        pathImpl: path,
+        homeDir: base,
+        appSupportDir: path.join(base, "app-support"),
+        logsDir: path.join(base, "logs"),
+        enforcePermissions: false,
+        posixForbiddenWorkspaceRoots: [],
+      }),
+      (error) => {
+        assert.equal(error.code, "CONFIG_JSON");
+        assert.equal(error.message.includes(sentinel), false);
+        return true;
+      },
+    );
+    await fsp.mkdir(path.join(base, "not-a-file"));
+    await assert.rejects(
+      loadConfig(path.join(base, "not-a-file"), {
+        pathImpl: path,
+        homeDir: base,
+        appSupportDir: path.join(base, "app-support"),
+        logsDir: path.join(base, "logs"),
+        enforcePermissions: false,
+        posixForbiddenWorkspaceRoots: [],
+      }),
+      throwsCode("CONFIG_FILE_TYPE"),
+    );
+  },
+);
 
 test("config.example.json contains placeholders only and is rejected until replaced", async () => {
   const example = JSON.parse(
@@ -228,30 +248,42 @@ test("config.example.json contains placeholders only and is rejected until repla
   );
   assert.match(example.appId, /^<.*>$/u);
   assert.match(example.appSecret, /^<.*>$/u);
-  assert.match(example.allowedOpenIds[0], /^<.*>$/u);
+  assert.equal(Object.hasOwn(example, "allowedOpenIds"), false);
   assert.throws(
     () => validateConfig(example, OPTIONS),
     throwsCode("CONFIG_PLACEHOLDER"),
   );
+  const replaced = {
+    ...example,
+    appId: "cli_unit_valid",
+    appSecret: "unit_secret_valid",
+    workspace: "/Users/alice/LarkBridgeWorkspace",
+    copilotPath: "/opt/homebrew/bin/copilot",
+  };
+  assert.deepEqual(validateConfig(replaced, OPTIONS).allowedOpenIds, []);
 });
 
-test("loadConfig rejects linked files and checks private permissions by default", async (t) => {
-  const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-config-links-"));
-  t.after(() => fsp.rm(base, { recursive: true, force: true }));
-  const target = path.join(base, "config.json");
-  await fsp.writeFile(target, JSON.stringify(validConfig()), { mode: 0o600 });
-  const loaded = await loadConfig(target, OPTIONS);
-  assert.equal(loaded.workingDirectory, validConfig().workspace);
-  assert.equal(
-    loaded.workspace,
-    validConfig().workspace,
-  );
-  await fsp.chmod(target, 0o644);
-  await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_PERMISSIONS"));
-  await fsp.chmod(target, 0o600);
-  const alias = path.join(base, "link");
-  await fsp.symlink(target, alias);
-  await assert.rejects(loadConfig(alias, OPTIONS), throwsCode("CONFIG_FILE_TYPE"));
-  await fsp.link(target, path.join(base, "another"));
-  await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_FILE_TYPE"));
-});
+test(
+  "loadConfig rejects linked files and checks private permissions by default",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "lark-config-links-"));
+    t.after(() => fsp.rm(base, { recursive: true, force: true }));
+    const target = path.join(base, "config.json");
+    await fsp.writeFile(target, JSON.stringify(validConfig()), { mode: 0o600 });
+    const loaded = await loadConfig(target, OPTIONS);
+    assert.equal(loaded.workingDirectory, validConfig().workspace);
+    assert.equal(
+      loaded.workspace,
+      validConfig().workspace,
+    );
+    await fsp.chmod(target, 0o644);
+    await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_PERMISSIONS"));
+    await fsp.chmod(target, 0o600);
+    const alias = path.join(base, "link");
+    await fsp.symlink(target, alias);
+    await assert.rejects(loadConfig(alias, OPTIONS), throwsCode("CONFIG_FILE_TYPE"));
+    await fsp.link(target, path.join(base, "another"));
+    await assert.rejects(loadConfig(target, OPTIONS), throwsCode("CONFIG_FILE_TYPE"));
+  },
+);

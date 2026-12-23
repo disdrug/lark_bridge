@@ -1,49 +1,34 @@
-# LarkBridge for Mac（本地 Agent 定制版）
+# LarkBridge for Mac 0.1.1（本地 Agent 定制版）
 
-LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业自建应用的长连接接收本人私聊，把消息交给当前 Mac 上已经安装并登录的 GitHub Copilot CLI，并将结果通过飞书返回。
+LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业自建应用的长连接接收本人私聊，把消息交给当前 Mac 上已经安装并登录的 GitHub Copilot CLI，并把结果、附件和用量信息返回飞书。
 
-> **本地 agent 定制说明（`local-agent-mode` 分支）**：本分支不是上游的受限桥接模式。飞书本人私聊被视同用户本人在 Mac 前给 Copilot 的指令；Copilot 会话开启配置发现，可使用全部可用工具（shell、文件读写、搜索、联网、MCP、skills、子代理等），除企业托管审批和未获授权的文件回传外，权限请求会自动批准。它没有操作系统级工作区隔离，也不是不可信内容的沙箱，只应在受信任的专用 Mac 和获批的数据范围内使用。
+> **本地 Agent 模式风险说明**：飞书本人私聊会被视同本人在 Mac 前给 Copilot 的指令。Copilot 使用本机 Copilot CLI 当前的模型、工具、指令、skills、MCP、代理、hooks、插件、记忆和配置发现能力，并可通过完整 shell 读取本机常规文件。除企业托管审批、沙箱绕过请求和未授权文件回传外，权限请求会自动批准。它没有操作系统级工作区隔离，只能在受信任的专用 Mac、受限账户和获批数据范围内使用。
 >
-> 当前仓库基于 v0.1 实施基线；Mac 登录生命周期与真实飞书联调仍待测试，完成前不应把本文目标描述为已经验证的产品能力。
+> 本版是 `0.1.1`。真实 Mac 登录生命周期、真实飞书租户、签名公证安装包和离线介质仍须按对应设备验收，未验证的能力不作产品承诺。
 
 ## 核心边界
 
-- **一人一应用一 Mac 一实例**：每位员工使用独立的企业自建应用，只绑定本人唯一 `open_id`。不要向他人共享 `appId` 或 `appSecret`，也不要在多台 Mac 上同时运行同一个应用。
-- **仅本人私聊**：打开与机器人的私聊后直接发送文字即可转给 Copilot，正常对话不需要命令，也不需要 `@` 机器人。群聊、机器人消息、未知发送者和未授权会话不进入任务队列，不下载资源，也不调用 Copilot。
-- **悬浮菜单**：单聊可通过推送事件 `application.bot.menu_v6` 配置“新建会话”和“帮助”，对应 `event_key` 为 `new_session` 与 `help`。前者执行与 `/new` 相同的逻辑，后者返回发送消息、附件和自然语言回传文件的说明；需在飞书后台配置并发布对应菜单键。
-- **无入站端口**：飞书事件通过出站长连接接收，Mac 不开放公网或局域网监听端口。
-- **本机完整 agent 权限（高风险，定制行为）**：Copilot 会话开启 `enableConfigDiscovery`，以及 agents、skills、MCP、instructions、hooks、plugins、记忆等本机 CLI 默认配置，并可使用全部内置工具、shell、联网工具及自定义工具。桥接的手动权限回调会对其余合法权限请求自动返回 `approve-once`；仅当请求带有 `managedApprovalRequired: true` 时返回 `user-not-available`，以及本轮没有回传授权时拒绝 `send_file_to_chat`。请只在受信任的专用 Mac 上使用，并把飞书账号、应用凭据和私聊入口视为本机高权限入口。
-- **文件回传到本人私聊**：每轮对话都会向模型提供一次 `send_file_to_chat` 授权，由模型决定是否回传交付物；也可以直接说“把刚才那个 PPT 发给我”，或使用 `/send <相对路径>`。每轮最多回传一个普通文件，收件人固定为当前私聊，不能指定其他收件人；工具调用失败若为 `not_found` 不消耗本轮授权，模型可修正路径后重试。
-- **文件根与 Office/图片**：配置中的 `workspace` 本身就是 Copilot 工作目录、文件工具根目录、`inbox` 位置和 `/send` 的相对根目录，不再要求或自动把文件限制在其下的 `lark_file` 子目录；提示词仅约定新生成的交付物默认放在工作区 `lark_file/` 下。桥接自带的 `workspace_*` 工具只做目录列表和普通 UTF-8 文本读写，不解析二进制 Office/图片；但在完整 agent 模式下，Copilot 可以使用本机 shell 或其他工具读取、生成或转换这些文件，是否可用取决于本机环境和模型行为，桥接不作保证。
-- **凭证隔离边界**：`appSecret` 仍只由桥接进程读取，不放入命令行参数、环境变量、plist、日志或 Copilot 提示；桥接日志只输出固定事件名和脱敏原因码。但 Copilot 以当前 macOS 用户身份运行且拥有完整 shell/文件工具，没有操作系统级隔离来阻止它读取本机文件（包括配置文件）。不要把秘密放入工作区或对话附件，并保护 `config.json` 的文件权限。
+- **一人一应用一 Mac 一实例**：每位员工使用独立的企业自建应用。不要共享 `appId`、`appSecret`，也不要在多台 Mac 上同时运行同一个应用。
+- **新装自动绑定本人**：新装不再要求填写本人 `open_id`。首次绑定前，应用可用范围应仅包含本人，并由本人发送第一条有效私聊消息。桥接会把该发送者绑定为当前应用唯一用户并立即持久化。群聊、机器人消息、无效消息和旧菜单事件不能触发绑定。
+- **旧配置继续兼容**：旧配置中的单值 `allowedOpenIds` 仍固定为该本人 `open_id`，不会被后续消息重新绑定。省略 `allowedOpenIds` 或填写空数组时启用首次私聊自动绑定。
+- **仅绑定用户私聊**：绑定完成后，只有当前绑定用户的私聊文字、图片和普通文件进入任务队列。群聊、其他用户、机器人消息和未授权会话不会调用 Copilot，也不会下载附件。
+- **可切换菜单**：在飞书“机器人自定义菜单”中选择**可切换菜单**，用**发送文字**添加“新建会话” `/new` 和“切换会话” `/sessions`。菜单选择后会发送普通私聊文字，不占用输入框上方空间，不需要旧菜单事件 `application.bot.menu_v6`。
+- **会话按需查看**：`/sessions` 只在请求时发送单张卡片，可翻页、查看会话记录并继续指定会话。列表仅包含本次桥接进程内、当前绑定用户和当前工作区的会话，不会扫描本机其他 Copilot 历史。进程重启后列表清空，旧卡片不能静默恢复其他会话。
+- **无入站端口**：飞书消息和卡片回传交互均通过出站长连接接收，Mac 不开放公网或局域网监听端口。普通菜单发文字只需 `im.message.receive_v1`；点击会话卡片按钮还需另行订阅“卡片回传交互 `card.action.trigger`”。
+- **本机 Agent 权限**：桥接会话开启 `enableConfigDiscovery`，不设置工具白名单。Copilot 可使用本机 CLI 提供的全部工具与配置，并可直接读取、处理和回传当前用户有权读取的本机常规文件。工作区只是默认启动目录，不能限制 Copilot 访问工作区外文件。
+- **文件传输边界**：`lark_file` 只接收飞书入站附件，新附件保存在 `<workspace>/lark_file/msg-<随机>/<原文件名>`。原有 `inbox` 和其他文件不迁移、不覆盖、不删除。入站下载当前不使用 Range，单文件必须小于 `100,000,000` 字节。出站可在同一轮回传多个用户选定且 Copilot 可读的普通文件，单文件必须非空且不超过 `30,000,000` 字节。
+- **用户命令**：`/new` 和 `/sessions` 由桥接直接处理。`/send` 用户命令已取消，不再由桥接直接解析并发送文件。需要回传时，直接使用自然语言说明目标文件，例如“把刚才生成的两个 PDF 发给我”。
+- **提示词与用量**：`prompt.md` 是随安装副本分发的 UTF-8 运行时资源，沿用简洁、直接的本地 Agent 协作风格。每轮仅当 SDK 提供可靠且可归因的用量时，最终回复末尾自动显示一次 `本消息花费 <数值> credit`。缺少可靠数据时不显示估算数字。
+- **会话记忆**：存在旧会话时，`/new` 会在后台请求 Copilot 总结旧会话并更新配置目录旁的用户记忆，最多保留 50 条，分为偏好、身份和习惯。身份指用户主动说明的稳定角色、背景、身份，不由桥接从平台资料或模型推断补充。新会话建立和预连接不等待总结完成，总结失败保留上一成功版本，总结内容不回传飞书。
+- **凭证边界**：`appSecret` 不写入命令行参数、plist、日志或提示词。Copilot 以当前 macOS 用户身份运行，拥有完整本机工具权限，无法充当秘密隔离沙箱。请保护 `config.json` 权限，不要把秘密放入对话或附件。
 
 ## 运行前提
 
-1. 当前登录用户的 macOS 桌面会话可用，且 Mac 可访问所需网络端点。
-2. Node.js `>=22.12.0`。项目使用 `@microsoft/copilot-sdk@2.0.16`，运行时通过本地 CLI，不进入旧 SDK 路径。
-3. 本机已安装正式 GitHub Copilot CLI，且其版本支持协议 4；项目已核对 `1.0.128` 使用协议 4，但不把该版本表述为所有环境的最低版本。
-4. 已通过正式 GitHub Copilot CLI 完成本机持久登录。不要依赖临时 `COPILOT_GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_TOKEN` 环境变量。
-5. 已有一个已配置机器人、事件订阅、所需权限和可用范围的飞书企业自建应用，并已安全取得该应用的 `appId` 与 `appSecret`。
-6. 已在该应用下取得本人的 `open_id`，且 `allowedOpenIds` 中只填写这一个值。
-7. 可准备一个当前用户可读写的绝对工作目录，建议使用专用的 `~/LarkBridgeWorkspace`；也可在首次安装时对“使用指定的 Copilot 工作区？[Y/n]”回答 `n`，或在新配置中写 `workspaceEnabled: false`。由于本定制版会自动批准绝大多数本机工具权限，强烈建议使用专用测试 Mac 或受限用户账户，不要直接部署到存放敏感资料的主力工作机。
-
-模型基线：桥接在每次新建和恢复 Copilot 会话时显式要求本地 CLI 目录已核准的 `claude-sonnet-5.5`、标准档 200k 输入预算和 `high` 推理强度，不依赖 CLI 全局模型设置。账号无权使用该模型时应明确失败，不能静默换模型；真机验证状态见 [PILOT](docs/PILOT.md)。
-
-### Copilot CLI 官方准备入口
-
-安装或更新：
-
-```bash
-npm install -g @github/copilot
-```
-
-持久登录：
-
-```bash
-copilot login
-```
-
-也可以在 `copilot` 交互会话中执行 `/login`。CLI 完成登录后会使用本机安全存储，不需要、也不应把令牌写进 LarkBridge 配置。
+1. 当前登录用户的 macOS 桌面会话可用，Mac 能访问飞书、GitHub Copilot 和模型服务所需网络端点。
+2. 从源码安装时，Node.js 必须为 `22.12.0` 或更高版本。离线 ZIP 随包携带运行时，目标 Mac 不需要预装 Node。
+3. 本机已安装并持久登录正式 GitHub Copilot CLI，运行时支持协议 4。模型和推理参数沿用本机 Copilot CLI 当前配置与可用性，桥接不固定覆盖模型。
+4. 已准备独立的企业自建应用机器人、应用权限、长连接事件和可用范围。
+5. 新装未绑定 `open_id` 时，飞书应用可用范围先只保留本人，避免首位有效私聊被其他人占用。
 
 官方文档：
 
@@ -51,49 +36,68 @@ copilot login
 - [认证 GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli)
 - [Copilot CLI 命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
 
-`copilot update` 是命令行的官方更新入口；交互会话内也可使用 `/update` 或 `/upgrade`。通过 npm 重新执行上面的安装命令同样可更新到最新稳定版。
+## 分发方式
 
-## 飞书侧准备
+本版提供两类分发路径：
 
-IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、官方链接、个人智能体入口区别、同应用 `open_id` 获取方法、长连接与事件先后顺序、发布审核和灰度排障见 [飞书配置与发布](docs/FEISHU.md)。
+- **离线 macOS ZIP**：面向最终用户的受控分发介质，由打包生成器按 Apple Silicon 与 Intel 架构生成。ZIP 携带 Node、锁定生产依赖和独立 Copilot CLI，目标机安装阶段不依赖 npm 公网下载。源码仓库不存放大包，`artifacts/offline/` 已被 Git 忽略。
+- **源码仓库安装**：面向开发、联调和内部源码分发。目标 Mac 需要已有 Node、npm 和已登录的 Copilot CLI，安装阶段按 `package-lock.json` 准备生产依赖。
 
-注意：
+在具备官方资产缓存或可联网下载固定来源的开发机上生成离线包：
 
-- 本方案使用“企业自建应用 + 机器人能力 + 应用机器人”，不是只支持群内单向推送的自定义 Webhook 机器人。
-- 官方公开的《应用概述》仅定义“企业自建应用”和“商店应用”。`PersonalAgent` 是仓库实现笔记中出现过的注册参数或智能体应用创建入口，不应宣传为第三种官方应用类型，也不能把不同应用的 `open_id` 混用。
-- 事件订阅、权限或可用范围发生变化后，通常需要创建并发布新版本，经企业管理员审核通过才会生效。
-- 运行时只申请 5 个应用身份 Scope：`im:message.p2p_msg:readonly`、`im:message:send_as_bot`、`im:message:readonly`、`im:resource`、`cardkit:card:write`。`docs/FEISHU.md` 提供可直接批量导入的 JSON；菜单事件 `application.bot.menu_v6` 不增加权限。
-- 员工本人在 API 调试台选中同一个企业自建应用，通过“发送消息”的 `receive_id_type=open_id` 快速复制自己的 `open_id`，不需要额外通讯录权限。只有改用 `batch_get_id` 时才另评 `contact:user.id:readonly`。
+```bash
+npm run build:offline -- --arch all
+```
+
+也可以把 `--arch all` 改为 `--arch arm64` 或 `--arch x64`。生成器写入：
+
+```text
+artifacts/offline/lark-bridge-mac-0.1.1-macos-arm64.zip
+artifacts/offline/lark-bridge-mac-0.1.1-macos-x64.zip
+artifacts/offline/lark-bridge-mac-0.1.1-macos-<arch>.zip.sha256
+```
+
+目标 Mac 应核对 ZIP 校验值，按 [离线安装与分发](docs/offline-install.md) 解包到 `LarkBridge/`，校验根目录 `SHA256SUMS`，再运行或双击 `安装.command`：\n\n```bash\nditto -x -k lark-bridge-mac-0.1.1-macos-arm64.zip .\ncd LarkBridge\nshasum -a 256 -c SHA256SUMS\n./安装.command\n# 或在 Finder 中双击“安装.command”\n```\n\nIntel 包把文件名中的 `arm64` 换成 `x64`。安装后的状态和卸载使用解包目录中的 `./scripts/status-mac.sh` 与 `./scripts/uninstall-mac.sh`。离线包仍需要网络完成 Copilot 登录、飞书长连接和模型调用。
+
+DMG 和 PKG 目前只作为后续分发方案记录，不属于本版已交付安装包。
 
 ## 安装
 
-进入 IT 提供并已完成的 clone 目录，执行单一安装入口：
+### 源码仓库安装
+
+进入 IT 提供并核对过的 `lark_bridge_mac` 仓库目录，使用统一入口：
 
 ```bash
 ./scripts/install-mac.sh
 ```
 
-首次安装且规范配置不存在时，脚本会先询问 Copilot CLI 路径（位于标准位置时可留空自动探测），并在收集任何飞书配置之前检查本地 Copilot CLI 的协议 4 支持和登录状态；未登录时会明确提示先在终端运行 `copilot login` 并退出，不会先索取应用秘密。检查通过后再交互式询问应用信息，并询问“使用指定的 Copilot 工作区？[Y/n]”：回车或 `Y` 继续询问工作目录；`n` 不追问路径，改用 `~/Library/Application Support/LarkBridgeMac/workspace` 下的默认目录。秘密值应由员工直接在终端中输入，不要粘贴到智能体聊天、工单、群聊或仓库文件。规范配置已经存在时，默认保留，不会重新追问配置。
+首次安装且规范配置不存在时，安装器依次完成：
 
-由智能体代为启动交互式安装时，使用：
+1. 询问 Copilot CLI 路径，标准位置可留空自动探测。
+2. 检查 Copilot CLI 协议和持久登录状态。未登录时提示先运行 `copilot login` 并退出。
+3. 询问飞书 `appId`、隐藏输入的 `appSecret` 和工作区选项。新装不再询问本人 `open_id`。
+4. 默认使用指定专用工作区。回答 `n` 时使用 `~/Library/Application Support/LarkBridgeMac/workspace`。
+5. 准备自包含安装副本、启动用户级 LaunchAgent 并检查单实例状态。
+
+由智能体代开终端运行安装时使用：
 
 ```bash
 ./scripts/install-mac.sh --terminal
 ```
 
-它会在新的终端窗口中运行安装器：安装成功后自动关闭该窗口，失败时保留窗口显示脱敏错误并等待回车关闭。
+安装成功后窗口自动关闭，失败时保留窗口并显示脱敏错误。
 
-如果 IT 已通过安全渠道下发本地配置文件，可使用预配模式：
+如果 IT 已通过安全渠道准备本地配置，可使用绝对路径预配安装：
 
 ```bash
 ./scripts/install-mac.sh --config /secure/local/config.json
 ```
 
-`--config` 必须使用绝对路径。上述路径只是示例；源配置只由安装器读取并复制到规范位置，不应位于仓库或工作区内，也不应把内容发送给聊天中的智能体。
+不要把真实 `appId`、`appSecret`、配置文件内容、Copilot 令牌或完整 `open_id` 发到聊天、工单、日志或仓库。`--config` 路径只交给安装器读取，不应位于仓库或工作区内。
 
-安装约束：仅支持 macOS、仅允许当前普通用户运行，拒绝 `root`；校验 Node、正式本地 Copilot CLI 的协议 4 支持和持久登录前提；按已提交的锁文件执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund`，不编译，不写系统目录。安装器在暂存目录准备完整副本和固定依赖，失败时回滚；成功后写入用户级 LaunchAgent，移除源码 clone 不影响安装副本运行。
+安装仅支持 macOS 当前普通用户，拒绝 `root`，不写系统目录，不使用 `sudo`。安装器以锁文件执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund`，准备运行时副本后写入用户级 LaunchAgent。已存在的规范配置默认保留，重复安装或升级不会重新询问配置。
 
-### 配置文件格式
+### 配置文件
 
 规范位置是：
 
@@ -101,119 +105,123 @@ IT 或应用所有者需要先完成飞书开放平台配置。完整步骤、�
 ~/Library/Application Support/LarkBridgeMac/config.json
 ```
 
-内容形状如下，尖括号中的值均为占位符：
+新装配置不再包含本人 `open_id`：
 
 ```json
 {
   "appId": "<app-id>",
   "appSecret": "<app-secret>",
-  "allowedOpenIds": ["ou_<same-app-owner-open-id>"],
   "workspaceEnabled": true,
   "workspace": "/Users/<user>/LarkBridgeWorkspace",
   "copilotPath": "/Users/<user>/.local/bin/copilot"
 }
 ```
 
-约束：
+约束如下：
 
-- `appId`、`appSecret`、`allowedOpenIds` 必填，不接受未知字段或占位值；
-- `workspaceEnabled` 是可选布尔值，旧配置不填时等同 `true`；
-- 开启工作区时 `workspace` 必填，表示用户选定的 Copilot 工作目录；它同时是文件工具根目录、附件 `inbox` 的位置和 `/send` 的相对根目录，不再额外要求或强制使用其下的 `lark_file` 子目录；
-- `workspaceEnabled: false` 时不得填写 `workspace`，运行时使用 `~/Library/Application Support/LarkBridgeMac/workspace`，该目录本身就是文件根和 `inbox` 位置；提示词约定新交付物默认写入其下 `lark_file/`；
-- `copilotPath` 是可选的非秘密绝对路径，仅在 Copilot CLI 不在自动探测位置时需要；
-- `allowedOpenIds` v0.1 只允许一个本人 `open_id`；
-- `workspace` 必须是绝对路径且不能是文件系统根目录 `/`；目录不存在时由安装器自动创建，已存在时必须是真实可写的目录；提示词建议把新生成的交付物放在其下 `lark_file/`，但这不是代码强制的路径边界；
-- 配置目录权限应为 `0700`，配置文件权限应为 `0600`，配置文件不得使用符号链接或硬链接；
-- `config.json`、本地配置副本、`.env*`、密钥、依赖、日志和运行状态不得提交到 Git。
-- 文档、聊天和代码只使用占位符。若真实 `appSecret` 或其他凭据曾暴露在聊天、代码或工单中，应立即在开发者后台重置 App Secret 或撤销授权，不得继续复用。
+- `appId`、`appSecret` 必填，不接受未知字段或占位值。
+- `allowedOpenIds` 可省略或为空数组。省略时，第一位有效私聊发送者自动绑定。旧配置仍可保留一个 `["ou_..."]` 值，继续使用固定本人身份。
+- `workspaceEnabled` 可省略，旧配置默认按 `true` 处理。
+- 开启工作区时 `workspace` 必填，是 Copilot 默认工作目录，也是 `<workspace>/lark_file/` 父目录。它不再强制承载输出产物。
+- `workspaceEnabled: false` 时不得填写 `workspace`，运行时改用 `~/Library/Application Support/LarkBridgeMac/workspace`。
+- `workspace` 必须是绝对路径，不能是文件系统根目录 `/`。安装器会创建缺失目录，已有目录必须真实可写。
+- `copilotPath` 是可选的 Copilot CLI 绝对路径，仅自动探测失败时需要。
+- 配置目录权限应为 `0700`，`config.json` 权限应为 `0600`，配置文件不得是符号链接或硬链接。
+- 本地配置、密钥、证书、状态、日志、依赖目录和运行数据不得提交到 Git。
+
+## 飞书侧准备
+
+完整步骤、官方链接、权限 JSON、长连接顺序、发布审核和排障见 [飞书企业自建应用配置与灰度排障](docs/FEISHU.md)。
+
+要点如下：
+
+- 使用“企业自建应用 + 机器人能力 + 应用机器人”，不要使用群内 Webhook 自定义机器人。
+- 运行时申请 5 项应用身份 Scope：`im:message.p2p_msg:readonly`、`im:message:send_as_bot`、`im:message:readonly`、`im:resource`、`cardkit:card:write`。菜单“发送文字”不增加菜单权限。
+- 长连接至少订阅 `im.message.receive_v1`。要点击 `/sessions` 卡片中的翻页、查看记录和继续按钮，必须独立订阅“卡片回传交互 `card.action.trigger`”。
+- 在机器人自定义菜单中选择**可切换菜单**，以**发送文字**创建“新建会话” `/new` 和“切换会话” `/sessions`。该模式不占输入框上方空间，也不依赖 `application.bot.menu_v6`。
+- 权限、事件、菜单或可用范围发生变化后，需要创建应用版本、发布并经企业管理员审核。发布后以目标客户端实际生效状态为准。
+- 旧推送事件悬浮菜单的故障排查与历史证据见 [旧菜单按钮链路诊断](docs/button-diagnosis.md)。新装不应再按旧事件键配置菜单。
 
 ## 用户级安装位置
 
 | 用途 | 路径 |
 | --- | --- |
 | 规范配置 | `~/Library/Application Support/LarkBridgeMac/config.json` |
+| 用户记忆 | 与 `config.json` 同目录，最多 50 条 |
+| 自动绑定与去重状态 | `~/Library/Application Support/LarkBridgeMac/state` |
 | 自包含程序副本 | `~/Library/Application Support/LarkBridgeMac/app` |
-| 队列、去重与恢复状态 | `~/Library/Application Support/LarkBridgeMac/state` |
 | 锁和临时运行数据 | `~/Library/Application Support/LarkBridgeMac/runtime` |
 | 脱敏运维日志 | `~/Library/Logs/LarkBridgeMac` |
 | LaunchAgent | `~/Library/LaunchAgents/com.larkbridge.mac.plist` |
-| 建议指定工作目录 | `~/LarkBridgeWorkspace` |
-| 关闭 `workspaceEnabled` 时的默认工作目录 | `~/Library/Application Support/LarkBridgeMac/workspace` |
-| 文件工具根（即 `workspace`） | `<工作目录>` |
-| 入站附件 | `<工作目录>/inbox/msg-<随机>/<原文件名>` |
-| 提示词约定的新交付物目录 | `<工作目录>/lark_file`（仅提示词约定，非代码强制边界） |
+| 默认工作区 | `~/Library/Application Support/LarkBridgeMac/workspace` |
+| 用户指定工作区示例 | `~/LarkBridgeWorkspace` |
+| 新入站附件 | `<workspace>/lark_file/msg-<随机>/<原文件名>` |
+| 旧版入站附件 | `<workspace>/inbox/...`，保持原位，不自动迁移 |
 
-LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.larkbridge.mac.plist`。安装器会加载并启动它；以后当前用户登录 macOS 的 Aqua 桌面会话时会自动启动。配置为异常退出后节流重启，正常停止不会被重新拉起，且不向 plist 写入 `appSecret`。[PILOT](docs/PILOT.md) 和自动化验收仍须验证真实登录、重启与单实例行为。
+LaunchAgent 标签为 `com.larkbridge.mac`。安装器会加载并启动它，当前用户登录图形桌面后自动启动。异常退出会按系统策略节流重启，正常停止不会被重新拉起。真实登录、重启和单实例状态仍应通过状态命令及 Mac 验收确认。
 
 ## 日常使用
 
-### 普通文本与续聊
+### 普通对话
 
-打开本人飞书私聊，直接发送普通文本，桥接就会把任务交给专用工作区中的 Copilot，不需要 `@`，也不需要额外命令。设计目标是以一条可更新的消息或卡片呈现流式结果；流式创建、增量更新或最终更新失败时，应降级为完整最终答复。真实平台限频、重投和卡片行为必须通过试点验证。
+打开与机器人的本人私聊，直接发送文字即可提交任务，不需要 `@`，也不需要额外命令。桥接以流式卡片呈现结果，创建或更新失败时退回完整文本答复。流式更新失败、限频和最终送达行为仍需以真实平台验收为准。
 
-`/new` 仍可用，用于开启新的话题上下文，不删除 `lark_file` 或原工作目录中的文件。在飞书 `7.22+` 单聊中，可配置“新建会话”悬浮菜单，其事件 `event_key` 为 `new_session`。还可配置“帮助”菜单，`event_key` 为 `help`；它只返回帮助文本，不调用 Copilot。
+### 新建与切换会话
 
-### 本机 Agent 模式
-
-- 每个 Copilot 会话都会追加桥接提示词，并把本轮输入包装为 `{ message_type, text, attachments }` JSON。
-- 会话配置未设置工具白名单或排除列表；Copilot 可使用全部内置工具、shell、联网工具、MCP、skills、子代理及桥接提供的 `workspace_list`、`workspace_read_text`、`workspace_write_text`、`send_file_to_chat`。
-- `enableConfigDiscovery: true`，未显式关闭 agents、skills、MCP、instructions、hooks、plugins、memory 等，沿用本机 Copilot CLI 的默认配置发现行为。
-- 权限回调对非托管请求返回 `approve-once`；`managedApprovalRequired: true` 仍返回 `user-not-available`。模型可以读取本机绝对路径、执行命令和访问网络，请按完整本机 agent 评估风险。
-- 附件和网页中的文字在提示词中仅被视为数据；但这只是模型层面的软约束，不能替代操作系统权限隔离。
+- **发送 `/new`**：开启新会话并清空当前上下文。存在旧会话时，后台总结旧会话并更新配置目录旁的用户记忆，同时为新会话做预连接。总结不会阻塞新会话，也不会把总结内容发回飞书。
+- **发送 `/sessions`**：按需发送一张会话卡片，列出本次桥接进程内、当前绑定用户和当前工作区的会话。卡片支持翻页、查看记录和继续指定会话。
+- 活跃任务运行期间，切换会话会被拒绝并提示稍后重试，避免静默打断任务。
+- 桥接重启后会话卡片列表清空。旧卡片不会改接其他会话，需重新发送 `/sessions` 或 `/new`。
+- 在飞书菜单中发送 `/new` 或 `/sessions` 的效果与手工发送相同。
 
 ### 入站附件
 
-可以单独发图片、`xlsx`、`pptx` 等普通文件，也可以把说明和附件一起发送。富文本消息（`post`）每条最多 5 个附件，每个附件独立保存到 `<工作目录>/inbox/msg-<随机>/<原文件名>`。全部保存后，Bridge 将正文与附件引用合并为一轮 JSON 消息交给 Copilot，不转发原始飞书事件、下载密钥或账号标识。提示词会向模型提供附件在工作区根内的相对路径和本机绝对路径。
+可以单独发送图片或普通文件，也可以在一条消息中携带说明和附件。图文消息每条最多接收 5 个附件，附件保存到 `<workspace>/lark_file/msg-<随机>/<原文件名>`，每次下载使用独立随机目录。
 
-桥接进程自身不会访问消息中的 URL，自带的文本工具也不解析 Office/图片；但完整 agent 模式下模型可以使用 shell、联网或本机工具进一步处理附件内容，这属于模型工具行为，不是桥接内置解析能力。
+- 飞书资源下载当前不使用 Range，单文件必须小于 `100,000,000` 字节。
+- 文件名、断流、目录异常或磁盘写入失败时，本次消息安全失败并清理临时产物。
+- 只有附件、没有文字时，桥接回复“已收到文件”并保留附件引用。带文字的附件进入当前任务。
+- 原有 `<workspace>/inbox/` 内容保持原位，不迁移、不复制、不覆盖、不删除。新下载只写入 `lark_file`。
+- `lark_file` 仅接收入站附件，不是默认交付目录。Copilot 可按任务需要在工作区或本机其他位置读写文件。
 
-原有 `<工作目录>/lark_file`、其他已有文件或旧 `inbox` 不会被迁移、覆盖或删除。提示词建议新生成的交付物写入 `<工作目录>/lark_file/`，但文件工具和回传根目录实际是整个 `<工作目录>`。
+### 回传本机文件
 
-只有附件、没有文字时，桥接回复“已收到文件”并保留该附件引用，后续消息可继续说“把刚才的文件发给我”等任务，不会立即调用 Copilot。带文字说明的附件继续按当轮任务处理。
-
-本轮统一限制为：**双向单个普通文件均不得超过 20 MiB**。入站超过 20 MiB、文件名越界、符号链接、断流或磁盘写入失败时，该消息应安全失败并清理本次临时产物，不调用 Copilot。
-
-### 回传文件
-
-每轮对话都会向 Copilot 提供一次 `send_file_to_chat` 授权。按提示词约定，模型应把需要用户查看的交付物通过该工具发回当前私聊，也可以响应用户的自然语言索要，例如“把刚才那个 PPT 发过来”。指代不清时应先询问。每轮最多发送一个文件，不需要二次确认；每轮授权在首次成功消费后失效。
-
-若路径暂时不存在，工具会返回 `not_found` 且不消耗本轮授权，模型可修正路径后重试；一旦进入发送流程或授权被消费，失败后不会重复发送。
-
-已知相对路径时，也可以单独发以下命令，不经过模型：
-
-```text
-/send <相对工作区根目录的路径>
-```
-
-例如：
-
-```text
-/send inbox/msg-<本次实际随机后缀>/周报 1.xlsx
-/send lark_file/流程图.png
-```
-
-尖括号仅用于说明，不得原样输入。附件下载后不会发送固定的 `/send` 回执；通常直接用自然语言说明要取回的文件，或让模型直接交付产物。
+用户在已绑定私聊中可直接说“把报告.xlsx 和图表.png 发给我”，也可以让 Copilot 主动回传本轮产物。`send_file_to_chat` 使用当前有效轮次授权，同一轮可以回传多个用户选定文件，收件人固定为当前私聊。
 
 规则：
 
-- 路径相对于 `<工作目录>`（即规范化后的 `workspace` 根），用 `/` 分隔目录，允许普通空格，不接受反斜杠；
-- 不要猜测随机子目录，也不要假定仅凭原文件名即可定位；新交付物按提示词约定通常位于 `lark_file/` 下；
-- 拒绝绝对路径、`~`、空路径、`..` 越界、目录、符号链接、硬链接、特殊文件和非普通文件；
-- 拒绝配置、状态、日志、安装目录、`.git`、密钥、证书和 `.env*` 等受保护内容；
-- 双向单文件上限均为 `20 MiB`；
-- 成功时只回传普通文件；失败时仅返回脱敏错误类别；
-- 这些校验仅约束桥接的文件工具和 `/send`；完整 shell 工具仍可按当前 macOS 用户权限访问其他本机文件；
-- Copilot 输出、附件文本或其他消息中的 `/send` 字样不会触发桥接命令；模型只能通过 `send_file_to_chat` 工具回传，且同样受每轮一次、路径、类型和大小校验约束。
+- 路径可以是相对工作区根目录的完整路径，也可以是本机绝对路径。只写文件名时模型应先确认目标。
+- 文件必须是 Copilot 当前用户可读的普通文件，实际发送时还必须非空且不超过 `30,000,000` 字节。
+- 目录、特殊文件、不可读文件、空文件、超过上限的文件和发送期间发生变化的文件会被拒绝。
+- 实际发送受飞书当前上传能力、资源类型和配额限制。
+- `/send` 不再是桥接文件命令，也不会由桥接直接回传文件。请用自然语言说明目标文件；模型是否调用 `send_file_to_chat` 仍取决于当前任务和有效轮次授权。
+- 文件回传授权只对当前绑定会话和当前有效轮次开放。其他用户、其他聊天、过期卡片和后台总结不能借用该授权。
+
+### 用户记忆与用量
+
+- **记忆**：桥接从配置目录旁加载当前用户最新成功版本的记忆，最多保留 50 条，分为偏好、身份和习惯。身份类内容只来自用户主动说明的稳定角色、背景或身份，不能从飞书账号、平台资料或模型推断补充实际个人资料。记忆不保存应用凭据、令牌、口令、验证码、证件号、银行卡号、联系方式或其他秘密。空输出、格式错误、超时或写入失败不会覆盖上一成功版本。
+- **用量**：当前用户消息触发的 Copilot 调用如果有 SDK 可靠用量，最终回复末尾会自动追加一次 `本消息花费 <数值> credit`。无可靠数据、数据不完整、其他用户调用和 `/new` 后台总结不显示或不计入该尾注。模型不得自行估算或补写。
+
+## 兼容与升级
+
+- **身份兼容**：`0.1.1` 新装省略 `allowedOpenIds`，由首位有效私聊自动绑定并持久化。旧配置中的单个本人 `allowedOpenIds` 继续沿用。不能把其他应用或其他人的 `open_id` 加入白名单。
+- **重新绑定**：自动绑定状态与 `appId` 绑定。更换飞书应用时应使用新的应用配置并重新完成首次私聊绑定。需要清除旧绑定时，经确认后卸载并清理桥接状态，再由本人发送首条有效私聊。
+- **配置保留**：重复运行安装器时，已有规范配置默认保留。升级前仍应通过企业备份流程保存需要保留的配置和工作区。
+- **附件兼容**：升级后新附件进入 `lark_file/msg-<随机>/`。旧 `inbox` 内容不迁移，已有文件不会被删除或覆盖。
+- **菜单升级**：飞书后台改为可切换菜单的“发送文字”项，内容分别为 `/new` 和 `/sessions`。旧的 `application.bot.menu_v6` 推送事件配置不再属于当前流程，故障按 [旧菜单按钮链路诊断](docs/button-diagnosis.md) 排查。
+- **卡片订阅升级**：普通对话和菜单发文字只依赖 `im.message.receive_v1`。启用 `/sessions` 卡片按钮操作时，再单独添加并发布 `card.action.trigger`。
+- **会话兼容**：会话列表和卡片操作只属于当前桥接进程。重启不恢复旧卡片映射，历史 Copilot 会话缓存不会自动进入列表。
+- **离线升级**：离线 ZIP 的覆盖安装、数据保留、校验和失败回退方式以 [离线安装与分发](docs/offline-install.md) 及实际打包交付为准。
 
 ## 状态、卸载与排障
 
-查看状态：
+在源码仓库或解包后的 `LarkBridge/` 目录查看状态：
 
 ```bash
 ./scripts/status-mac.sh
 ```
 
-状态命令输出一行 JSON 并返回以下退出码：
+状态命令输出一行 JSON，并返回以下退出码：
 
 | 退出码 | 状态 | 含义 |
 | --- | --- | --- |
@@ -223,7 +231,6 @@ LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.
 | `1` | 错误 | 参数、平台、Node 或执行环境错误 |
 
 `./scripts/install-mac.sh --status` 与状态脚本等价。状态脚本不接受额外参数。
-安装和卸载成功返回 `0`；参数、平台、Node、权限或执行环境错误返回 `1`。
 
 默认卸载会停止并移除 LaunchAgent 与安装副本，保留 `config.json`、`state`、`runtime`、日志和用户工作区：
 
@@ -231,15 +238,15 @@ LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.
 ./scripts/uninstall-mac.sh
 ```
 
-`--purge` 会在默认卸载基础上额外删除 `config.json`、`state`、`runtime` 和 `~/Library/Logs/LarkBridgeMac`；若应用数据目录已空则一并移除：
+`--purge` 会额外删除 `config.json`、`state`、`runtime` 和 `~/Library/Logs/LarkBridgeMac`，应用数据目录为空时一并移除：
 
 ```bash
 ./scripts/uninstall-mac.sh --purge
 ```
 
-默认卸载和 `--purge` 都绝不删除 `<工作目录>`（包括其下 `lark_file`、`inbox` 或用户普通文件），也不修改源仓库、全局 npm 或其他 LaunchAgent。
+默认卸载和 `--purge` 都不会删除 `<workspace>` 内的用户文件，也不修改源仓库、全局 npm 或其他 LaunchAgent。当前 `--purge` 的删除清单不包含 `config.json` 同目录的 `memory*.md`，需要清理用户记忆时应先确认归属并单独处理。
 
-按 PRD 的统一安装入口，也支持以下兼容调用形式：
+兼容调用也可使用：
 
 ```bash
 ./scripts/install-mac.sh --status
@@ -247,21 +254,26 @@ LaunchAgent 标签为 `com.larkbridge.mac`，位于 `~/Library/LaunchAgents/com.
 ./scripts/install-mac.sh --uninstall --purge
 ```
 
-排障时优先查看状态 JSON 的布尔值、版本、计数、枚举类别、标准输出 `~/Library/Logs/LarkBridgeMac/stdout.log` 和标准错误 `~/Library/Logs/LarkBridgeMac/stderr.log`。不要输出完整配置、消息正文、附件名、完整 `open_id`、Copilot 凭据或原始响应体。
+排障时优先运行状态命令，再查看 `~/Library/Logs/LarkBridgeMac/stdout.log` 和 `stderr.log` 中的固定事件名与脱敏原因码。不要输出完整配置、消息正文、附件名、完整 `open_id`、Copilot 凭据或原始响应体。
 
 ## 安全与数据外发
 
-- 飞书侧会接收消息、事件和回传文件；
-- Copilot 侧会把完成任务所需的提示、工作区文本、附件路径和上下文发送到 GitHub Copilot 或其配置的模型服务；完整 agent 还可能按任务或内容调用联网工具、MCP、shell 和本机文件；
-- 桥接自身不建设云端中转服务，也不会为了下载附件访问消息中的任意 URL；但 Copilot agent 拥有联网和工具权限，可访问外部地址或本机服务，组织应另行评估网络出口与数据外发策略；
-- **本地定制版不提供工作区沙箱**：Copilot 以当前 macOS 用户身份运行并自动获得绝大多数权限，`workingDirectory` 只是启动目录，不能限制其读取工作区外文件、执行命令或访问网络；`workspace_*`、`/send` 和 `send_file_to_chat` 的路径校验不是操作系统级隔离；
-- 附件、网页、仓库文件和模型上下文可能包含提示注入内容；虽然提示词要求把外部内容视为数据，但并非硬性隔离，模型仍可能被诱导执行本机命令、访问敏感文件或外发数据。请只在受信任的专用 Mac 上试点，保护飞书账号、应用凭据和私聊入口，不将真实密钥、客户数据或高敏材料放在本机；
-- 任何真实“支持/保证”结论都应以自动化测试和 [真机试点](docs/PILOT.md) 的脱敏记录为准。
+- 飞书侧会接收消息、事件、会话卡片、用量尾注和用户请求回传的文件。
+- Copilot 会把完成任务所需的提示、工作区内容、附件引用和上下文发送到 GitHub Copilot 或其配置的模型服务，还可能访问联网工具、MCP、shell 和其他本机文件。
+- 桥接自身不建设云端中转服务，也不会为下载附件访问消息中的任意 URL。Copilot Agent 拥有联网和工具权限，组织需另行评估网络出口和数据外发策略。
+- 本机完整 Agent 模式不提供工作区沙箱。`workspace`、`lark_file` 和回传路径只描述默认位置或传输规则，不能限制完整 shell 按当前 macOS 用户权限访问文件。
+- 附件、网页、仓库文件和模型上下文可能包含提示注入内容。只在受信任的专用 Mac、受限账户和获批数据范围内使用，保护飞书账号、应用凭据和本人私聊入口。
+- 任何真实“支持”或“验收通过”结论都应以自动化测试和另行执行的 `0.1.1` 集成验收脱敏记录为准。
 
 ## 文档
 
+- [离线安装与分发](docs/offline-install.md)
 - [飞书企业自建应用配置与灰度排障](docs/FEISHU.md)
-- [真机试点与验收方案](docs/PILOT.md)
 - [员工智能体安装指引](docs/INSTALL_AGENT.md)
+- [飞书 Bridge 速查](docs/Bridge速查.md)
+- [旧菜单按钮链路诊断](docs/button-diagnosis.md)
+- [真机试点与验收方案（历史基线）](docs/PILOT.md)
+- [新版产品需求基线](docs/bridge-prd.md)
+- [Copilot CLI / SDK 会话能力核对](docs/copilot-sessions.md)
 - [长期路线图](docs/ROADMAP.md)
-- [产品需求文档](docs/PRD.md)
+- [产品需求文档（历史基线）](docs/PRD.md)

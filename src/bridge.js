@@ -9,8 +9,7 @@ import {
   createAttachmentContext,
   isWaitingForFileReply,
 } from './attachment-context.js';
-import { isSendPath } from './files.js';
-import { parseSendCommand } from './delivery.js';
+import { isOutgoingPath } from './files.js';
 import { parseFeishuPost } from './feishu-post.js';
 
 const DEFAULT_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -19,11 +18,9 @@ const DEFAULT_MAX_QUEUE_SIZE = 1_000;
 const DEFAULT_MAX_CONTENT_CHARS = 256 * 1024;
 
 const MESSAGES = Object.freeze({
-  resetDone: '已新开对话，上下文已清空',
+  resetDone: '已新建会话',
   resetFailed: '会话重置失败，请稍后重试。',
-  sendUsage: '用法：/send <工作区相对路径>',
-  sendReadFailed: '无法回传该文件，请确认它是工作区内的普通相对路径文件。',
-  sendFailed: '文件已读取，但发送失败，请稍后重试。',
+  sessionsUnavailable: '当前无法打开会话列表，请稍后重试。',
   attachmentFailed: '附件下载或保存失败，本次未调用 Copilot。',
   unsupported: '请发送文字、图片或普通文件，也可以把说明和附件一起发送。',
   unsupportedPost: '这条图文消息无法完整接收。请单独发送图片或普通文件，不要发送文件夹。',
@@ -33,6 +30,7 @@ const MESSAGES = Object.freeze({
   statePersistFailed: '本地状态保存失败，本次消息未处理。',
   copilotFailed: '处理失败，请稍后重试。',
   copilotPartialFailed: '生成未能完成，请稍后重试。',
+  copilotTimeout: '处理超时，本次未返回可显示内容。',
   copilotEmpty: 'Copilot 未返回可显示的内容。',
   copilotModelUnavailable:
     '当前固定的 Copilot 默认模型不可用，请联系管理员检查模型配置后重试。',
@@ -40,6 +38,7 @@ const MESSAGES = Object.freeze({
 
 const MAX_ATTACHMENTS = 5;
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,256}$/;
+const SAFE_COPILOT_ERROR_CODE = /^COPILOT_[A-Z0-9_]{1,80}$/;
 
 function emit(logger, level, event, fields = {}) {
   try {
@@ -71,6 +70,25 @@ function copilotErrorCode(error) {
   }
 }
 
+function safeCopilotErrorCode(error) {
+  const code = copilotErrorCode(error);
+  return code && SAFE_COPILOT_ERROR_CODE.test(code)
+    ? code
+    : 'COPILOT_UNKNOWN';
+}
+
+function copilotPartialOutput(error) {
+  try {
+    return error &&
+      typeof error === 'object' &&
+      typeof error.partialText === 'string'
+      ? error.partialText
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function isSafeResourceKey(value) {
   return typeof value === 'string' && SAFE_KEY.test(value);
 }
@@ -92,17 +110,29 @@ async function inboxRelativePath(workspace, localPath) {
   const segments = nativeRelative.split(path.sep);
   if (
     segments.length < 3 ||
-    segments[0] !== 'inbox' ||
+    segments[0] !== 'lark_file' ||
     !segments[1].startsWith('msg-') ||
     segments.some(
       (segment) => segment.length === 0 || segment === '.' || segment === '..',
     )
   ) {
-    throw fixedError('receipt_path_not_in_inbox');
+    throw fixedError('receipt_path_not_in_lark_file');
   }
 
   const relativePath = segments.join('/');
-  if (!isSendPath(relativePath)) {
+  const unsafeInboundPath =
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(relativePath) ||
+    relativePath.startsWith('~') ||
+    relativePath.includes('\\') ||
+    relativePath.includes(':') ||
+    segments.some(
+      (segment) =>
+        segment.startsWith('.') ||
+        /[<>:"|?*]/u.test(segment) ||
+        /[. ]$/u.test(segment) ||
+        Buffer.byteLength(segment, 'utf8') > 255,
+    );
+  if (unsafeInboundPath) {
     throw fixedError('receipt_path_unsafe');
   }
   return relativePath;
@@ -131,16 +161,15 @@ function validateOptions(options) {
     throw fixedError('invalid_bridge_options');
   }
 
-  const { config, feishu, copilot, files, clock, logger } = options;
+  const { config, feishu, copilot, files, ownerBinding, clock, logger } = options;
+  const configuredOwnerIds = config?.allowedOpenIds;
   if (
     !config ||
     typeof config !== 'object' ||
     typeof config.workspace !== 'string' ||
     !path.isAbsolute(config.workspace) ||
-    !Array.isArray(config.allowedOpenIds) ||
-    config.allowedOpenIds.length !== 1 ||
-    typeof config.allowedOpenIds[0] !== 'string' ||
-    config.allowedOpenIds[0].length === 0
+    !Array.isArray(configuredOwnerIds) ||
+    configuredOwnerIds.length > 1
   ) {
     throw fixedError('invalid_bridge_config');
   }
@@ -160,6 +189,8 @@ function validateOptions(options) {
   for (const method of ['saveIncoming', 'readOutgoing']) {
     requireMethod(files, method, 'invalid_files_dependency');
   }
+  requireMethod(ownerBinding, 'authorizeMessage', 'invalid_owner_binding_dependency');
+  requireMethod(ownerBinding, 'getOwnerOpenId', 'invalid_owner_binding_dependency');
   if (clock !== undefined && typeof clock !== 'function') {
     throw fixedError('invalid_bridge_clock');
   }
@@ -172,16 +203,18 @@ function validateOptions(options) {
 
   return {
     workspace: path.resolve(config.workspace),
-    allowedOpenId: config.allowedOpenIds[0],
   };
 }
 
 export async function createBridge(options) {
-  const { workspace, allowedOpenId } = validateOptions(options);
+  const { workspace } = validateOptions(options);
   const {
     feishu,
     copilot,
     files,
+    ownerBinding,
+    sessionIntegration = null,
+    createdSessionIds = null,
     statePath = null,
     statusPath = null,
     dedupeTtlMs = DEFAULT_DEDUPE_TTL_MS,
@@ -217,6 +250,11 @@ export async function createBridge(options) {
   if (statePath && statusPath && path.resolve(statePath) === path.resolve(statusPath)) {
     throw fixedError('conflicting_state_paths');
   }
+  if (sessionIntegration !== null) {
+    for (const method of ['openSessions', 'recordTurn']) {
+      requireMethod(sessionIntegration, method, 'invalid_session_integration');
+    }
+  }
 
   const warn = (event) => emit(logger, 'warn', event);
   const dedupe = createDedupeStore({
@@ -244,6 +282,10 @@ export async function createBridge(options) {
   let currentTaskFailure = null;
   let workerPromise = Promise.resolve();
   let stopPromise = null;
+  const authorizations = new Set();
+  const activeChatsByOwner = new Map();
+  const processCreatedSessionIds =
+    createdSessionIds instanceof Set ? createdSessionIds : new Set();
   const stopFeishuOnce = stopOnce(feishu, 'feishu_stop_failed');
   const stopCopilotOnce = stopOnce(copilot, 'copilot_stop_failed');
 
@@ -284,8 +326,21 @@ export async function createBridge(options) {
     return { kind: 'message', chatId };
   }
 
+  function currentOwnerOpenId() {
+    try {
+      const ownerOpenId = ownerBinding.getOwnerOpenId();
+      return typeof ownerOpenId === 'string' && ownerOpenId.length > 0
+        ? ownerOpenId
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   function ownerTarget() {
-    return { kind: 'owner', openId: allowedOpenId };
+    const openId = currentOwnerOpenId();
+    if (!openId) throw fixedError('owner_not_bound');
+    return { kind: 'owner', openId };
   }
 
   async function sendTargetText(target, text, stage) {
@@ -322,6 +377,129 @@ export async function createBridge(options) {
     }
   }
 
+  function usageNotice(value) {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return value.trim();
+    }
+    if (!value || typeof value !== 'object') return null;
+    return typeof value.text === 'string' && value.text.trim().length > 0
+      ? value.text.trim()
+      : null;
+  }
+
+  function normalizeCopilotResult(result) {
+    if (typeof result === 'string') {
+      return {
+        text: result,
+        usage: null,
+        sessionId: null,
+        sessionCreated: false,
+      };
+    }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      return {
+        text: '',
+        usage: null,
+        sessionId: null,
+        sessionCreated: false,
+      };
+    }
+    const text = [result.text, result.content, result.message]
+      .find((value) => typeof value === 'string') ?? '';
+    const sessionId = [result.sessionId, result.session?.sessionId, result.session?.id]
+      .find((value) => typeof value === 'string' && value.length > 0) ?? null;
+    const sessionCreated =
+      result.sessionCreated === true ||
+      result.created === true ||
+      result.freshSession === true ||
+      result.session?.created === true;
+    return {
+      text,
+      usage: usageNotice(result.usage ?? result.usageResult),
+      sessionId,
+      sessionCreated,
+    };
+  }
+
+  function normalizeSessionInfo(value) {
+    if (typeof value === 'string' && value.length > 0) {
+      return { sessionId: value, createdInProcess: false };
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { sessionId: null, createdInProcess: false };
+    }
+    const sessionId = [value.sessionId, value.session?.sessionId, value.session?.id]
+      .find((item) => typeof item === 'string' && item.length > 0) ?? null;
+    return {
+      sessionId,
+      createdInProcess: value.createdInProcess === true || value.sessionCreated === true,
+    };
+  }
+
+  async function getCopilotSessionInfo() {
+    try {
+      if (typeof copilot.getSessionInfo === 'function') {
+        return normalizeSessionInfo(await copilot.getSessionInfo());
+      }
+      if (typeof copilot.getCurrentSessionId === 'function') {
+        return normalizeSessionInfo(await copilot.getCurrentSessionId());
+      }
+    } catch {
+      // Session introspection is best effort and must not change a reply.
+    }
+    return { sessionId: null, createdInProcess: false };
+  }
+
+  async function getCurrentSessionId() {
+    const info = await getCopilotSessionInfo();
+    return info.sessionId;
+  }
+
+  async function observeCopilotSession(result) {
+    let sessionId = result.sessionId;
+    let createdInProcess = result.sessionCreated;
+    const info = await getCopilotSessionInfo();
+    if (!sessionId && info.sessionId) sessionId = info.sessionId;
+    if (info.createdInProcess) createdInProcess = true;
+    if (sessionId && createdInProcess) {
+      processCreatedSessionIds.add(sessionId);
+    }
+    return { sessionId, sessionCreated: createdInProcess };
+  }
+
+  function recordCompletedTurn(task, userText, assistantText, result) {
+    if (!sessionIntegration || typeof sessionIntegration.recordTurn !== 'function') return;
+    if (!result.sessionId || !processCreatedSessionIds.has(result.sessionId)) return;
+    if (
+      typeof task.ownerOpenId !== 'string' ||
+      task.ownerOpenId.length === 0 ||
+      typeof task.chatId !== 'string' ||
+      task.chatId.length === 0
+    ) {
+      return;
+    }
+    try {
+      const pending = sessionIntegration.recordTurn({
+        sessionId: result.sessionId,
+        openId: task.ownerOpenId,
+        chatId: task.chatId,
+        userText,
+        assistantText,
+      });
+      void Promise.resolve(pending).catch(() => {
+        emit(logger, 'warn', 'session_record_failed');
+      });
+    } catch {
+      emit(logger, 'warn', 'session_record_failed');
+    }
+  }
+
+  function combineFinalText(text, notice) {
+    const cleanText = typeof text === 'string' ? text : '';
+    if (cleanText.trim().length === 0) return notice ?? '';
+    return notice ? `${cleanText}\n\n${notice}` : cleanText;
+  }
+
   async function respondWithCopilot(
     task,
     text,
@@ -343,6 +521,9 @@ export async function createBridge(options) {
     let onAbort = null;
     try {
     let accumulated = '';
+    const outputSegments = [];
+    let currentSegment = null;
+    let deliveredFile = false;
     // 一次只允许一条卡片更新在途。积压的增量合并成下一份完整快照，
     // 结束前等待在途更新，避免晚到的局部内容覆盖最终答复。
     let sentLength = 0;
@@ -375,17 +556,23 @@ export async function createBridge(options) {
       return cancelPromise;
     }
 
-    // 本地定制：每轮都允许回传产物（仍受每轮一个文件、20 MiB 等代码限制）。
-    const sendFile = (relativePath, isActive) => {
+    // 模型可按用户意图在同一有效轮次回传多份本机可读文件。
+    // 收件聊天固定为本轮入站来源，模型不能指定目标。
+    const sendFile = async (relativePath, isActive) => {
       const run = () =>
         deliverFile(
           chatId,
           relativePath,
           () => !isCancelled() && isActive(),
         );
-      return round
+      const result = round
         ? attachmentContext.runDelivery(round.id, relativePath, run)
         : run();
+      const outcome = await result;
+      if (outcome === 'sent') {
+        deliveredFile = true;
+      }
+      return outcome;
     };
 
     try {
@@ -459,7 +646,35 @@ export async function createBridge(options) {
       return pumpPromise;
     }
 
-    const onDelta = (delta) => {
+    const appendDelta = (delta, metadata) => {
+      const messageId =
+        metadata &&
+        typeof metadata === 'object' &&
+        typeof metadata.messageId === 'string'
+          ? metadata.messageId
+          : null;
+      if (!currentSegment || currentSegment.messageId !== messageId) {
+        if (accumulated.length > 0) {
+          accumulated += '\n\n';
+        }
+        currentSegment = { messageId, text: '' };
+        outputSegments.push(currentSegment);
+      }
+      currentSegment.text += delta;
+      accumulated += delta;
+    };
+
+    const lastUsefulSegment = () => {
+      for (let index = outputSegments.length - 1; index >= 0; index -= 1) {
+        const text = outputSegments[index].text;
+        if (text.trim().length > 0) {
+          return text;
+        }
+      }
+      return '';
+    };
+
+    const onDelta = (delta, metadata) => {
       if (
         streamClosed ||
         isCancelled() ||
@@ -468,7 +683,7 @@ export async function createBridge(options) {
       ) {
         return;
       }
-      accumulated += delta;
+      appendDelta(delta, metadata);
       if (reply && !updateFailed) {
         void startPump();
       }
@@ -479,40 +694,76 @@ export async function createBridge(options) {
       if (pumpPromise) await pumpPromise;
     }
 
-    let finalText;
+    let result;
     try {
-      const result = controller
+      result = controller
         ? await copilot.ask(prompt, onDelta, sendFile, {
             signal: controller.signal,
           })
         : await copilot.ask(prompt, onDelta, sendFile);
-      if (typeof result === 'string' && result.length > 0) {
-        finalText = result;
-      } else if (accumulated.length > 0) {
-        finalText = accumulated;
-      }
+      result = normalizeCopilotResult(result);
+      const observed = await observeCopilotSession(result);
+      result.sessionId = observed.sessionId;
+      result.sessionCreated = observed.sessionCreated;
     } catch (error) {
       await closeStream();
       if (isCancelled()) {
         await cancelExchange();
         return 'cancelled';
       }
-      emit(logger, 'warn', 'copilot_ask_failed');
+      const errorCode = copilotErrorCode(error);
+      emit(logger, 'warn', 'copilot_ask_failed', {
+        code: safeCopilotErrorCode(error),
+      });
       const modelUnavailable =
-        copilotErrorCode(error) === 'COPILOT_MODEL_UNAVAILABLE';
+        errorCode === 'COPILOT_MODEL_UNAVAILABLE';
+      const reportedPartial = copilotPartialOutput(error);
+      const usableText =
+        reportedPartial === null ? lastUsefulSegment() : reportedPartial;
+      const hasUsableText = usableText.trim().length > 0;
+      const lifecycleStopped = [
+        'COPILOT_TIMEOUT',
+        'COPILOT_EMPTY_RESPONSE',
+        'COPILOT_ABORTED',
+        'COPILOT_STOPPED',
+      ].includes(errorCode);
+      const notice = usageNotice(error?.usage ?? error?.usageResult);
+      const partialReply = combineFinalText(usableText, notice);
+
+      if (!modelUnavailable && hasUsableText && lifecycleStopped) {
+        await finishReply(reply, chatId, partialReply, 'final');
+        if (round && !isCancelled()) {
+          attachmentContext.completeRound(round.id);
+        }
+        return 'done';
+      }
+
       markTaskFailure(
-        modelUnavailable ? 'copilot_model_unavailable' : 'copilot_failed',
+        modelUnavailable
+          ? 'copilot_model_unavailable'
+          : errorCode === 'COPILOT_TIMEOUT'
+            ? 'copilot_timeout'
+            : errorCode === 'COPILOT_EMPTY_RESPONSE'
+              ? 'copilot_empty'
+              : 'copilot_failed',
       );
       const failureMessage = modelUnavailable
         ? MESSAGES.copilotModelUnavailable
-        : MESSAGES.copilotFailed;
-      const failureText = accumulated
-        ? `${accumulated}\n\n${
-            modelUnavailable
-              ? MESSAGES.copilotModelUnavailable
-              : MESSAGES.copilotPartialFailed
-          }`
-        : failureMessage;
+        : errorCode === 'COPILOT_TIMEOUT'
+          ? MESSAGES.copilotTimeout
+          : errorCode === 'COPILOT_EMPTY_RESPONSE'
+            ? MESSAGES.copilotEmpty
+            : MESSAGES.copilotFailed;
+      const failureText = combineFinalText(
+        hasUsableText
+          ? `${usableText}\n\n${
+              modelUnavailable
+                ? MESSAGES.copilotModelUnavailable
+                : MESSAGES.copilotPartialFailed
+            }`
+          : failureMessage,
+        notice,
+      );
       await finishReply(reply, chatId, failureText, 'error');
       if (round && !isCancelled()) {
         attachmentContext.completeRound(round.id);
@@ -526,7 +777,20 @@ export async function createBridge(options) {
       return 'cancelled';
     }
 
+    const resultText = result.text.trim().length > 0
+      ? result.text
+      : lastUsefulSegment();
+    const assistantText = resultText.trim().length > 0 ? resultText : null;
+    const finalText = combineFinalText(resultText, result.usage);
     if (!finalText) {
+      if (deliveredFile) {
+        await cancelReply(reply);
+        recordCompletedTurn(task, text, null, result);
+        if (round && !isCancelled()) {
+          attachmentContext.completeRound(round.id);
+        }
+        return 'done';
+      }
       emit(logger, 'warn', 'copilot_empty_response');
       markTaskFailure('copilot_empty');
       await finishReply(reply, chatId, MESSAGES.copilotEmpty, 'error');
@@ -549,6 +813,7 @@ export async function createBridge(options) {
           : null,
       );
     }
+    recordCompletedTurn(task, text, assistantText, result);
     if (round && !isCancelled()) {
       attachmentContext.completeRound(round.id);
     }
@@ -560,34 +825,190 @@ export async function createBridge(options) {
       }
     }
   }
+  function normalizeResetResult(value) {
+    if (typeof value === 'string' && value.length > 0) {
+      return { sessionId: value, sessionCreated: true };
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { sessionId: null, sessionCreated: false };
+    }
+    const sessionId = [value.sessionId, value.session?.sessionId, value.session?.id]
+      .find((item) => typeof item === 'string' && item.length > 0) ?? null;
+    return {
+      sessionId,
+      sessionCreated: Boolean(sessionId),
+    };
+  }
 
-  async function resetCopilotSession() {
+  async function recordNewSession(task, resetResult) {
+    if (
+      !resetResult.sessionId ||
+      !task ||
+      typeof task.ownerOpenId !== 'string' ||
+      typeof task.chatId !== 'string' ||
+      !sessionIntegration ||
+      typeof sessionIntegration.recordNewSession !== 'function'
+    ) {
+      return;
+    }
+    processCreatedSessionIds.add(resetResult.sessionId);
     try {
-      await copilot.reset();
-      return true;
+      await sessionIntegration.recordNewSession({
+        sessionId: resetResult.sessionId,
+        openId: task.ownerOpenId,
+        chatId: task.chatId,
+      });
     } catch {
-      emit(logger, 'warn', 'copilot_reset_failed');
-      markTaskFailure('reset_failed');
-      return false;
+      emit(logger, 'warn', 'session_record_failed');
     }
   }
 
-  async function handleReset(target) {
+  async function resetCopilotSession() {
+    try {
+      let resetResult = normalizeResetResult(await copilot.reset());
+      const info = await getCopilotSessionInfo();
+      if (!resetResult.sessionId && info.sessionId) {
+        resetResult = { sessionId: info.sessionId, sessionCreated: info.createdInProcess };
+      }
+      if (resetResult.sessionId && resetResult.sessionCreated) {
+        processCreatedSessionIds.add(resetResult.sessionId);
+      }
+      return { ok: true, resetResult };
+    } catch (error) {
+      emit(logger, 'warn', 'copilot_reset_failed', {
+        code: safeCopilotErrorCode(error),
+      });
+      markTaskFailure('reset_failed');
+      return { ok: false, resetResult: null };
+    }
+  }
+
+  async function handleReset(target, task = null) {
     attachmentContext.clearAll();
-    const reset = await resetCopilotSession();
+    const { ok, resetResult } = await resetCopilotSession();
+    if (ok) {
+      await recordNewSession(task, resetResult);
+    }
     const stage = target.kind === 'owner' ? 'menu_command' : 'command';
     const delivered = await sendTargetText(
       target,
-      reset ? MESSAGES.resetDone : MESSAGES.resetFailed,
+      ok ? MESSAGES.resetDone : MESSAGES.resetFailed,
       stage,
     );
     if (!delivered) {
       markTaskFailure(
-        reset ? 'reset_reply_failed' : 'reset_failure_reply_failed',
+        ok ? 'reset_reply_failed' : 'reset_failure_reply_failed',
       );
     }
   }
 
+  function brokerError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
+  function hasActiveBridgeWork() {
+    return Boolean(activeTask || workerRunning || queue.length > 0 || authorizations.size > 0);
+  }
+
+  async function getSessionActionContext({ ownerOpenId, chatId } = {}) {
+    const owner = currentOwnerOpenId();
+    const chats = owner ? activeChatsByOwner.get(owner) : null;
+    if (
+      !owner ||
+      owner !== ownerOpenId ||
+      !chats ||
+      !chats.has(chatId)
+    ) {
+      throw brokerError('SESSION_CONTEXT_UNAVAILABLE', 'Session context is unavailable.');
+    }
+    return {
+      currentSessionId: await getCurrentSessionId(),
+      busy: hasActiveBridgeWork(),
+    };
+  }
+
+  async function handleSessionResume(task) {
+    try {
+      if (forceStopping) {
+        throw brokerError('COPILOT_STOPPED', 'Copilot adapter has been stopped.');
+      }
+      const resume = typeof copilot.resumeSession === 'function'
+        ? copilot.resumeSession
+        : copilot.resume;
+      if (typeof resume !== 'function') {
+        throw brokerError('COPILOT_RESUME_UNAVAILABLE', 'Session resume is unavailable.');
+      }
+      const result = await resume.call(copilot, task.sessionId);
+      const info = normalizeSessionInfo(result);
+      const actual = info.sessionId;
+      if (actual !== task.sessionId) {
+        throw brokerError('COPILOT_RESUME_MISMATCH', 'Session resume did not match.');
+      }
+      if (info.createdInProcess) {
+        processCreatedSessionIds.add(actual);
+      }
+      attachmentContext.clearAll();
+      task.resolve({
+        sessionId: actual,
+        createdInProcess: info.createdInProcess || processCreatedSessionIds.has(actual),
+      });
+    } catch (error) {
+      task.reject(error);
+    }
+  }
+
+  function resumeSession(sessionId, { ownerOpenId, chatId } = {}) {
+    if (forceStopping) {
+      return Promise.reject(brokerError('COPILOT_STOPPED', 'Bridge is stopping.'));
+    }
+    if (hasActiveBridgeWork()) {
+      return Promise.reject(brokerError('SESSION_TURN_BUSY', 'A turn is still active.'));
+    }
+    const owner = currentOwnerOpenId();
+    const chats = owner ? activeChatsByOwner.get(owner) : null;
+    if (!owner || owner !== ownerOpenId || !chats || !chats.has(chatId)) {
+      return Promise.reject(brokerError('SESSION_CONTEXT_UNAVAILABLE', 'Session context is unavailable.'));
+    }
+    return new Promise((resolve, reject) => {
+      queue.push({
+        kind: 'session_resume',
+        sessionId,
+        ownerOpenId,
+        chatId,
+        persisted: Promise.resolve(true),
+        resolve,
+        reject,
+      });
+      emit(logger, 'info', 'event_queued', { queueLength: queue.length });
+      void runtimeStatus.setPending(pendingCount());
+      kickWorker();
+    });
+  }
+  async function handleSessions(task) {
+    const ownerOpenId = task.ownerOpenId ?? currentOwnerOpenId();
+    if (!sessionIntegration || !ownerOpenId) {
+      markTaskFailure('sessions_unavailable');
+      await sendPlainText(task.chatId, MESSAGES.sessionsUnavailable, 'command');
+      return;
+    }
+    try {
+      await sessionIntegration.openSessions({
+        ownerOpenId,
+        chatId: task.chatId,
+        currentSessionId: await getCurrentSessionId(),
+      });
+    } catch (error) {
+      const code = error && typeof error.code === 'string' &&
+        /^SESSION_[A-Z0-9_]{1,80}$/.test(error.code)
+        ? error.code
+        : 'SESSION_UNAVAILABLE';
+      emit(logger, 'warn', 'sessions_open_failed', { code });
+      markTaskFailure('sessions_unavailable');
+      await sendPlainText(task.chatId, MESSAGES.sessionsUnavailable, 'command');
+    }
+  }
   async function handleMenuHelp() {
     if (forceStopping) return;
     const delivered = await sendTargetText(
@@ -598,12 +1019,18 @@ export async function createBridge(options) {
     if (!delivered) markTaskFailure('menu_reply_failed');
   }
 
-  async function deliverFile(chatId, relativePath, isActive = () => true) {
-    if (!isSendPath(relativePath)) return 'invalid_path';
+  async function deliverFile(chatId, requestedPath, isActive = () => true) {
+    let pathAllowed = false;
+    try {
+      pathAllowed = isOutgoingPath(requestedPath);
+    } catch {
+      pathAllowed = false;
+    }
+    if (!pathAllowed) return 'invalid_path';
     if (forceStopping || !isActive()) return 'cancelled';
     let outgoing;
     try {
-      outgoing = await files.readOutgoing(workspace, relativePath);
+      outgoing = await files.readOutgoing(workspace, requestedPath);
       if (
         !outgoing ||
         typeof outgoing !== 'object' ||
@@ -643,7 +1070,8 @@ export async function createBridge(options) {
   function isOrdinaryTextTask(task) {
     const text = parsedTextContent(task);
     if (text === null) return false;
-    return text.trim() !== '/new' && parseSendCommand(text) === null;
+    const command = text.trim();
+    return command !== '/new' && command !== '/sessions';
   }
 
   function isPromptlessAttachment(task) {
@@ -717,22 +1145,11 @@ export async function createBridge(options) {
 
     const trimmed = parsed.text.trim();
     if (trimmed === '/new') {
-      await handleReset(messageTarget(task.chatId));
+      await handleReset(messageTarget(task.chatId), task);
       return;
     }
-
-    const sendCommand = parseSendCommand(parsed.text);
-    if (sendCommand) {
-      if (!sendCommand.valid) {
-        markTaskFailure('send_path_rejected');
-        await sendPlainText(task.chatId, MESSAGES.sendUsage, 'command');
-        return;
-      }
-      const status = await deliverFile(task.chatId, sendCommand.relativePath);
-      if (status !== 'sent' && status !== 'cancelled') {
-        await sendPlainText(task.chatId, status === 'delivery_unknown'
-          ? MESSAGES.sendFailed : MESSAGES.sendReadFailed, 'command');
-      }
+    if (trimmed === '/sessions') {
+      await handleSessions(task);
       return;
     }
 
@@ -835,10 +1252,7 @@ export async function createBridge(options) {
             return;
           }
         }
-        if (
-          !waitingContinuation &&
-          !task.joinsPendingText
-        ) {
+        if (!waitingContinuation && !task.joinsPendingText) {
           await sendPlainText(task.chatId, ATTACHMENT_RECEIVED_TEXT, 'message');
         }
       }
@@ -948,6 +1362,9 @@ export async function createBridge(options) {
       case 'menu_help':
         await handleMenuHelp();
         break;
+      case 'session_resume':
+        await handleSessionResume(task);
+        break;
       case 'reject':
         markTaskFailure(
           task.reason === 'too_large'
@@ -1034,88 +1451,145 @@ export async function createBridge(options) {
   }
 
   // 两种入口共享同一条串行队列。队满时不能提前标记去重，否则重投也会被丢弃。
-  function acceptEvent(rawEvent, classify, ignoredEvent) {
-    if (!accepting || !rawEvent || typeof rawEvent !== 'object') return;
-    try {
-      const result = classify(rawEvent, allowedOpenId, maxContentChars);
-      if (result.reason) {
-        emit(logger, 'info', ignoredEvent, result);
-        return;
-      }
-      if (queue.length >= maxQueueSize) {
-        emit(logger, 'warn', ignoredEvent, { reason: 'queue_full' });
-        return;
-      }
+  function rememberOwnerChat(ownerOpenId, chatId) {
+    if (typeof ownerOpenId !== 'string' || typeof chatId !== 'string') return;
+    let chats = activeChatsByOwner.get(ownerOpenId);
+    if (!chats) {
+      chats = new Set();
+      activeChatsByOwner.set(ownerOpenId, chats);
+    }
+    chats.add(chatId);
+  }
 
-      const { duplicate, persisted } = dedupe.checkAndMark(result.id);
-      if (duplicate) {
-        emit(logger, 'info', ignoredEvent, { reason: 'duplicate' });
-        return;
-      }
-      const task = { ...result.task, persisted };
-      if (
-        task.kind === 'attachment' &&
-        isPromptlessAttachment(task)
-      ) {
-        const roundId = attachmentContext.interruptRound(task.chatId);
-        if (roundId) {
-          task.joinRoundId = roundId;
-          task.joinsPendingText = true;
-        } else {
-          let queuedText = null;
-          for (const queued of queue) {
-            if (
-              queued.kind === 'text' &&
-              queued.chatId === task.chatId &&
-              isOrdinaryTextTask(queued)
-            ) {
-              queuedText = queued;
-            }
-          }
-          if (queuedText) {
-            queuedText.deferForAttachment = true;
-            task.joinsPendingText = true;
-          }
-          if (
-            activeQueueTask &&
-            activeQueueTask.kind === 'text' &&
-            activeQueueTask.chatId === task.chatId &&
-            isOrdinaryTextTask(activeQueueTask)
-          ) {
-            activeQueueTask.deferForAttachment = true;
-            task.joinsPendingText = true;
-          }
-          if (
-            !task.joinsPendingText &&
-            attachmentContext.hasAwaitingFile(task.chatId)
-          ) {
-            task.awaitsContinuation = true;
-          }
-        }
-      }
-      queue.push(task);
-      emit(logger, 'info', 'event_queued', { queueLength: queue.length });
-      void runtimeStatus.setPending(pendingCount());
-      kickWorker();
+  function enqueueClassifiedEvent(result, ignoredEvent, acceptedBeforeStop = false) {
+    if ((!accepting && !acceptedBeforeStop) || forceStopping) return;
+    if (!result || result.reason) {
+      emit(logger, 'info', ignoredEvent, result?.reason ? result : { reason: 'invalid' });
+      return;
+    }
+    if (queue.length >= maxQueueSize) {
+      emit(logger, 'warn', ignoredEvent, { reason: 'queue_full' });
+      return;
+    }
+
+    let checked;
+    try {
+      checked = dedupe.checkAndMark(result.id);
     } catch {
       emit(logger, 'error', 'event_processing_failed');
+      return;
+    }
+    if (checked.duplicate) {
+      emit(logger, 'info', ignoredEvent, { reason: 'duplicate' });
+      return;
+    }
+
+    const task = {
+      ...result.task,
+      ownerOpenId: result.ownerOpenId ?? currentOwnerOpenId(),
+      persisted: checked.persisted,
+    };
+    if (task.kind === 'attachment' && isPromptlessAttachment(task)) {
+      const roundId = attachmentContext.interruptRound(task.chatId);
+      if (roundId) {
+        task.joinRoundId = roundId;
+        task.joinsPendingText = true;
+      } else {
+        let queuedText = null;
+        for (const queued of queue) {
+          if (
+            queued.kind === 'text' &&
+            queued.chatId === task.chatId &&
+            isOrdinaryTextTask(queued)
+          ) {
+            queuedText = queued;
+          }
+        }
+        if (queuedText) {
+          queuedText.deferForAttachment = true;
+          task.joinsPendingText = true;
+        }
+        if (
+          activeQueueTask &&
+          activeQueueTask.kind === 'text' &&
+          activeQueueTask.chatId === task.chatId &&
+          isOrdinaryTextTask(activeQueueTask)
+        ) {
+          activeQueueTask.deferForAttachment = true;
+          task.joinsPendingText = true;
+        }
+        if (
+          !task.joinsPendingText &&
+          attachmentContext.hasAwaitingFile(task.chatId)
+        ) {
+          task.awaitsContinuation = true;
+        }
+      }
+    }
+    queue.push(task);
+    emit(logger, 'info', 'event_queued', { queueLength: queue.length });
+    void runtimeStatus.setPending(pendingCount());
+    kickWorker();
+  }
+
+  function trackAuthorization(operation) {
+    const pending = Promise.resolve()
+      .then(operation)
+      .catch(() => {
+        emit(logger, 'warn', 'event_authorization_failed');
+      })
+      .finally(() => {
+        authorizations.delete(pending);
+      });
+    authorizations.add(pending);
+    void pending;
+  }
+
+  async function waitForAuthorizations() {
+    while (authorizations.size > 0) {
+      await Promise.allSettled([...authorizations]);
     }
   }
 
   function onMenuEvent(event) {
-    acceptEvent(event, classifyMenu, 'menu_event_ignored');
+    if (!accepting || !event || typeof event !== 'object') return;
+    const ownerOpenId = currentOwnerOpenId();
+    if (!ownerOpenId) {
+      emit(logger, 'info', 'menu_event_ignored', { reason: 'binding_required' });
+      return;
+    }
+    try {
+      enqueueClassifiedEvent(
+        classifyMenu(event, ownerOpenId),
+        'menu_event_ignored',
+      );
+    } catch {
+      emit(logger, 'error', 'menu_event_processing_failed');
+    }
   }
 
   function onEvent(event) {
-    acceptEvent(event, classifyMessage, 'event_ignored');
+    if (!accepting || !event || typeof event !== 'object') return;
+    trackAuthorization(async () => {
+      const result = await ownerBinding.authorizeMessage(event, {
+        maxContentChars,
+      });
+      if (forceStopping) return;
+      if (!result.reason && result.task) {
+        rememberOwnerChat(result.ownerOpenId, result.task.chatId);
+      }
+      enqueueClassifiedEvent(result, 'event_ignored', true);
+    });
   }
 
   async function flush() {
-    await waitForDrain();
+    do {
+      await waitForAuthorizations();
+      await waitForDrain();
+    } while (authorizations.size > 0 || workerRunning || queue.length > 0);
     await dedupe.flush();
     await runtimeStatus.flush();
   }
-
   async function setConnected(connected) {
     if (typeof connected !== 'boolean') {
       throw fixedError('invalid_connection_state');
@@ -1125,21 +1599,41 @@ export async function createBridge(options) {
 
   async function stop({ drain = true } = {}) {
     accepting = false;
+    try {
+      sessionIntegration?.stop?.();
+    } catch {
+      emit(logger, 'warn', 'session_integration_stop_failed');
+    }
     if (!drain) {
       forceStopping = true;
       attachmentContext.abortAll();
-      queue.length = 0;
+      for (const task of queue.splice(0)) {
+        if (task.kind === 'session_resume') {
+          task.reject(brokerError('COPILOT_STOPPED', 'Bridge is stopping.'));
+        }
+      }
       void runtimeStatus.setPending(pendingCount());
     }
 
     if (!stopPromise) {
       stopPromise = (async () => {
         if (forceStopping) {
+          await waitForAuthorizations();
           await Promise.all([stopFeishuOnce(), stopCopilotOnce()]);
           await workerPromise;
         } else {
-          await stopFeishuOnce();
-          await waitForDrain();
+          do {
+            await waitForAuthorizations();
+            await stopFeishuOnce();
+            await waitForDrain();
+            if (sessionIntegration && typeof sessionIntegration.flush === 'function') {
+              await sessionIntegration.flush();
+            }
+          } while (
+            authorizations.size > 0 ||
+            workerRunning ||
+            queue.length > 0
+          );
           await stopCopilotOnce();
           if (forceStopping) await workerPromise;
         }
@@ -1163,5 +1657,7 @@ export async function createBridge(options) {
     flush,
     setConnected,
     stop,
+    getSessionActionContext,
+    resumeSession,
   };
 }

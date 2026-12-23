@@ -11,21 +11,44 @@ async function importSource(name) {
 }
 
 test('index integration contract finds every required module and export', async () => {
-  const [config, files, feishu, copilot, bridge, index] = await Promise.all([
+  const [
+    config,
+    files,
+    feishu,
+    copilot,
+    bridge,
+    ownerBinding,
+    memory,
+    usage,
+    sessionBrowser,
+    sessionIntegration,
+    index,
+  ] = await Promise.all([
     importSource('config.js'),
     importSource('files.js'),
     importSource('feishu.js'),
     importSource('copilot.js'),
     importSource('bridge.js'),
+    importSource('owner-binding.js'),
+    importSource('memory.js'),
+    importSource('usage.js'),
+    importSource('session-browser.js'),
+    importSource('session-integration.js'),
     importSource('index.js'),
   ]);
 
   assert.equal(typeof config.loadConfig, 'function');
   assert.equal(typeof files.saveIncoming, 'function');
   assert.equal(typeof files.readOutgoing, 'function');
+  assert.equal(typeof files.isOutgoingPath, 'function');
   assert.equal(typeof feishu.createFeishu, 'function');
   assert.equal(typeof copilot.createCopilot, 'function');
   assert.equal(typeof bridge.createBridge, 'function');
+  assert.equal(typeof ownerBinding.createOwnerBinding, 'function');
+  assert.equal(typeof memory.createMemoryStore, 'function');
+  assert.equal(typeof usage.createUsageTracker, 'function');
+  assert.equal(typeof sessionBrowser.createSessionBrowser, 'function');
+  assert.equal(typeof sessionIntegration.createSessionIntegration, 'function');
   assert.equal(typeof index.startFeishuBridge, 'function');
 
   const feishuAdapter = feishu.createFeishu({
@@ -52,6 +75,7 @@ test('index wires message and menu callbacks through separate start arguments', 
   const { startFeishuBridge } = await importSource('index.js');
   let messageHandler;
   let menuHandler;
+  let integrationStarted = false;
   const seen = [];
   const feishu = {
     async start(onEvent, onMenu) {
@@ -67,8 +91,15 @@ test('index wires message and menu callbacks through separate start arguments', 
       seen.push(['menu', event]);
     },
   };
+  const sessionIntegration = {
+    start() {
+      integrationStarted = true;
+    },
+    stop() {},
+  };
 
-  await startFeishuBridge(feishu, bridge);
+  await startFeishuBridge(feishu, bridge, sessionIntegration);
+  assert.equal(integrationStarted, true);
   assert.equal(typeof messageHandler, 'function');
   assert.equal(typeof menuHandler, 'function');
   messageHandler({ synthetic: 'message' });

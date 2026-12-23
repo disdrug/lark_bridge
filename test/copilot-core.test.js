@@ -134,6 +134,8 @@ function createHarness(overrides = {}) {
     startImpl: null,
     resumeImpl: null,
     createSessionImpl: null,
+    emitFinalAssistantMessage: true,
+    emitSessionIdle: true,
   };
 
   state.onTurn = (session) => {
@@ -144,7 +146,7 @@ function createHarness(overrides = {}) {
       data: { deltaContent: 'hidden reasoning' },
     });
     session.emit('tool.execution_start', {
-      data: { toolName: 'workspace_list' },
+      data: { toolName: 'read_file' },
     });
     session.emit('assistant.message_delta', {
       agentId: 'subagent-1',
@@ -162,9 +164,16 @@ function createHarness(overrides = {}) {
       this.handlers = new Map();
       this.subscribedTypes = [];
       this.sendCalls = [];
+      this.optionUpdates = [];
       this.abortCalls = 0;
       this.disconnectCalls = 0;
       this.rpc = {
+        options: {
+          update: async (params) => {
+            this.optionUpdates.push(params);
+            return { success: true };
+          },
+        },
         model: {
           getCurrent: async () => {
             state.currentModelCalls += 1;
@@ -175,6 +184,33 @@ function createHarness(overrides = {}) {
           },
         },
       };
+      if (overrides.eventDrivenSession) {
+        this.send = async (options) => {
+          this.sendCalls.push({ options });
+          const turnIndex = this.sendCalls.length;
+          void Promise.resolve()
+            .then(() => state.onTurn(this, options, turnIndex))
+            .then(
+              (message) => {
+                if (
+                  message?.data?.content &&
+                  state.emitFinalAssistantMessage !== false
+                ) {
+                  this.emit('assistant.message', message);
+                }
+                if (state.emitSessionIdle !== false) {
+                  this.emit('session.idle', { data: { mode: 'default' } });
+                }
+              },
+              (error) => {
+                this.emit('session.error', {
+                  data: { message: error?.message ?? 'synthetic turn error' },
+                });
+              },
+            );
+          return `user-message-${turnIndex}`;
+        };
+      }
     }
 
     on(type, handler) {
@@ -311,6 +347,8 @@ test('buildCopilotRuntimeEnv keeps only safe OS/network variables and strips sec
     PATH: '/usr/bin',
     HTTPS_PROXY: 'https://proxy.internal.example',
     LANG: 'en_US.UTF-8',
+    COPILOT_HOME: '/home/synthetic/.copilot',
+    GH_CONFIG_DIR: '/home/synthetic/.config/gh',
     LARK_APP_SECRET: 'feishu-secret-sentinel',
     FEISHU_ACCESS_TOKEN: 'feishu-token-sentinel',
     GITHUB_TOKEN: 'github-token-sentinel',
@@ -322,6 +360,8 @@ test('buildCopilotRuntimeEnv keeps only safe OS/network variables and strips sec
   assert.equal(env.HOME, '/home/synthetic');
   assert.equal(env.PATH, '/usr/bin');
   assert.equal(env.HTTPS_PROXY, 'https://proxy.internal.example');
+  assert.equal(env.COPILOT_HOME, '/home/synthetic/.copilot');
+  assert.equal(env.GH_CONFIG_DIR, '/home/synthetic/.config/gh');
   assert.equal(env.COPILOT_TELEMETRY_DISABLED, 'true');
   assert.equal(env.COPILOT_DISABLE_KEYTAR, undefined);
   const serialized = JSON.stringify(env);
@@ -564,7 +604,18 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   const config = baseConfig(workspace, copilotPath);
   const adapter = await createCopilotAdapter(config, harness.deps);
 
-  assert.deepEqual(Object.keys(adapter).sort(), ['ask', 'reset', 'stop']);
+  assert.deepEqual(
+    Object.keys(adapter).sort(),
+    [
+      'ask',
+      'createNewSession',
+      'getCurrentSessionId',
+      'getSessionInfo',
+      'reset',
+      'resumeSession',
+      'stop',
+    ],
+  );
   assert.equal(harness.deps.stateDirectory, runtime);
   assert.equal(harness.state.connectionOptions.path, copilotPath);
   assert.deepEqual(harness.state.connectionOptions.args, []);
@@ -583,7 +634,9 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
 
   const output = [];
   const result = await adapter.ask('Synthetic prompt', (delta) => output.push(delta));
-  assert.equal(result, 'Hello final');
+  assert.equal(result.text, 'Hello final');
+  assert.equal(result.usage.visible, false);
+  assert.equal(result.usage.text, null);
   assert.deepEqual(output, ['Hel', 'lo']);
 
   const clientOptions = harness.state.clientOptions;
@@ -598,14 +651,12 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   const sessionConfig = harness.state.sessionConfigs[0];
   assert.equal(harness.state.listModelsCalls, 1);
   assert.equal(harness.state.currentModelCalls, 1);
-  assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+  assert.equal(sessionConfig.model, undefined);
   assert.equal(sessionConfig.systemMessage.mode, 'append');
   assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
   assert.match(sessionConfig.systemMessage.content, /attachments/);
   assert.equal(sessionConfig.workingDirectory, await realpath(workspace));
-  assert.equal(sessionConfig.inference.allowMultipleToolCalls, undefined);
-  assert.equal(sessionConfig.inference.reasoningEffort, 'high');
-  assert.equal(sessionConfig.inference.contextTier, 'default');
+  assert.equal(sessionConfig.inference, undefined);
   assert.equal(sessionConfig.events.streaming, true);
   assert.equal(sessionConfig.events.includeSubAgentStreamingEvents, false);
   assert.equal(sessionConfig.permissions.mode, 'manual');
@@ -620,7 +671,7 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.equal(sessionConfig.tools.excludedTools, undefined);
   assert.deepEqual(
     sessionConfig.tools.definitions.map((tool) => tool.name),
-    ['workspace_list', 'workspace_read_text', 'workspace_write_text', 'send_file_to_chat'],
+    ['send_file_to_chat'],
   );
   assert.ok(
     sessionConfig.tools.definitions.every(
@@ -628,8 +679,8 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
     ),
   );
   assert.deepEqual(sessionConfig.permissions.onRequest({
-    kind: 'custom-tool',
-    toolName: 'workspace_read_text',
+    kind: 'shell',
+    fullCommandText: 'pwd',
   }), { kind: 'approve-once' });
 
   const serializedConfig = JSON.stringify(sessionConfig);
@@ -646,7 +697,7 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   );
   assert.equal(
     session.emit('tool.execution_start', {
-      data: { toolName: 'workspace_list' },
+      data: { toolName: 'read_file' },
     }),
     0,
   );
@@ -694,7 +745,7 @@ test('permission guard approves every tool except managed approvals and unauthor
   await adapter.stop();
 });
 
-test('delivery tool is scoped to the active owner request and consumed before the first send', async (t) => {
+test('delivery tool stays scoped to the active turn and allows multiple files', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const { state, deps } = createHarness({ stateDirectory: runtime });
   const adapter = await createCopilotAdapter(baseConfig(workspace, path.join(root, 'copilot')), deps);
@@ -703,35 +754,62 @@ test('delivery tool is scoped to the active owner request and consumed before th
   let handler;
   let context;
   let checkActive;
-  const args = { relativePath: '演示.pptx' };
-  await writeFile(path.join(workspace, '演示.pptx'), 'synthetic');
+  const relativePath = '演示.pptx';
+  const absolutePath = path.join(workspace, relativePath);
+  await writeFile(absolutePath, 'synthetic');
   state.onTurn = async (session) => {
     const config = state.sessionConfigs[0];
     handler = config.tools.definitions.find((tool) => tool.name === 'send_file_to_chat').handler;
     context = { sessionId: session.sessionId };
-    const check = () => config.permissions.onRequest({ kind: 'custom-tool', toolName: 'send_file_to_chat' }).kind;
+    const check = () =>
+      config.permissions.onRequest({
+        kind: 'custom-tool',
+        toolName: 'send_file_to_chat',
+      }).kind;
     attempts.push(check());
-    attempts.push((await handler(args, { sessionId: 'other' })).status);
-    attempts.push((await handler(args, { ...context, agentId: 'sub' })).status);
-    attempts.push((await handler({ ...args, chatId: 'other' }, context)).status);
-    const first = handler(args, context);
-    attempts.push((await handler(args, context)).status);
-    attempts.push((await first).status);
+    attempts.push((await handler({ relativePath }, { sessionId: 'other' })).status);
+    attempts.push((await handler({ relativePath }, { ...context, agentId: 'sub' })).status);
+    attempts.push((await handler({ relativePath, chatId: 'other' }, context)).status);
+    const results = await Promise.all([
+      handler({ relativePath }, context),
+      handler({ relativePath: absolutePath }, context),
+    ]);
+    attempts.push(...results.map((result) => result.status));
     attempts.push(check());
     return { data: { content: 'done' } };
   };
   const sends = [];
-  await adapter.ask('发给我', undefined, async (file, active) => {
+  const result = await adapter.ask('发给我', undefined, async (file, active) => {
     checkActive = active;
     sends.push([file, active()]);
     return 'sent';
   });
-  assert.deepEqual(sends, [['演示.pptx', true]]);
+  assert.equal(result.text, 'done');
+  assert.deepEqual(sends, [
+    [relativePath, true],
+    [relativePath, true],
+    [absolutePath, true],
+  ]);
   assert.equal(checkActive(), false);
   assert.deepEqual(attempts, [
-    'approve-once', 'not_requested', 'not_requested', 'invalid_path', 'not_requested', 'sent', 'reject',
+    'approve-once',
+    'not_requested',
+    'sent',
+    'invalid_path',
+    'sent',
+    'sent',
+    'approve-once',
   ]);
-  assert.deepEqual(await handler(args, context), { status: 'not_requested' });
+  assert.deepEqual(await handler({ relativePath }, context), {
+    status: 'not_requested',
+  });
+  assert.equal(
+    state.sessionConfigs[0].permissions.onRequest({
+      kind: 'custom-tool',
+      toolName: 'send_file_to_chat',
+    }).kind,
+    'reject',
+  );
 });
 
 test('delivery tool keeps the turn authorization when the path does not exist', async (t) => {
@@ -795,21 +873,30 @@ test('adapter continues one session and serializes concurrent asks without delta
   assert.equal(harness.state.sessions[0].sendCalls.length, 1);
   assert.deepEqual(seenFirst, []);
   resolveFirst();
-  assert.equal(await first, 'ONE');
+  assert.equal((await first).text, 'ONE');
   assert.deepEqual(seenFirst, ['one']);
 
-  assert.equal(await second, 'TWO');
+  assert.equal((await second).text, 'TWO');
   assert.deepEqual(seenSecond, ['two']);
   assert.deepEqual(seenFirst, ['one']);
   assert.equal(harness.state.createSessionCalls, 1);
   assert.equal(harness.state.resumeCalls.length, 0);
   assert.equal(harness.state.listModelsCalls, 1);
   assert.equal(harness.state.currentModelCalls, 1);
-  assert.deepEqual(
-    harness.state.sessions[0].subscribedTypes,
-    ['assistant.message_delta', 'assistant.message_delta'],
-  );
-  assert.equal(harness.state.sessions[0].sendCalls[0].timeout, 1500);
+  for (const type of [
+    'assistant.message_delta',
+    'assistant.message',
+    'tool.execution_start',
+    'tool.execution_progress',
+    'tool.execution_complete',
+  ]) {
+    assert.equal(
+      harness.state.sessions[0].subscribedTypes.filter((entry) => entry === type).length,
+      2,
+      `expected two ${type} subscriptions`,
+    );
+  }
+  assert.ok(harness.state.sessions[0].sendCalls[0].timeout > 500);
   await adapter.stop();
 });
 
@@ -824,41 +911,65 @@ test('onDelta callback failures do not abort or corrupt the final response', asy
   const result = await adapter.ask('hello', () => {
     throw new Error('callback failure sentinel');
   });
-  assert.equal(result, 'Hello final');
+  assert.equal(result.text, 'Hello final');
   await adapter.stop();
 });
 
-test('reset and /new rotate to fresh sessions without sending /new to the model', async (t) => {
+test('reset and /new eagerly create fresh sessions without sending /new to the model', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({ stateDirectory: runtime });
+  const created = [];
   const adapter = await createCopilotAdapter(
     baseConfig(workspace, path.join(root, 'bin', 'copilot')),
-    harness.deps,
+    {
+      ...harness.deps,
+      onSessionCreated: (input) => created.push(input),
+    },
   );
 
-  await adapter.ask('first');
+  assert.equal((await adapter.ask('first')).text, 'Hello final');
   assert.equal(harness.state.sessions[0].sendCalls.length, 1);
+  assert.deepEqual(await adapter.getSessionInfo(), {
+    sessionId: 'session-1',
+    createdInProcess: true,
+    active: true,
+  });
 
-  await adapter.reset();
-  assert.equal(harness.state.sessions[0].disconnectCalls, 1);
-  assert.equal(harness.sessionStore.peek(), null);
+  const resetInfo = await adapter.reset();
+  assert.deepEqual(resetInfo, {
+    sessionId: 'session-2',
+    createdInProcess: true,
+    active: true,
+  });
+  assert.equal(harness.state.createSessionCalls, 2);
+  assert.equal(harness.sessionStore.peek().sessionId, 'session-2');
+  await waitFor(
+    () => harness.state.sessions[0].disconnectCalls === 1,
+    'previous session cleanup',
+  );
 
   const newReply = await adapter.ask('/new');
-  assert.equal(newReply, '已新开对话，上下文已清空');
+  assert.equal(newReply.text, '已新建会话');
+  assert.equal(newReply.usage.text, null);
+  assert.equal(harness.state.createSessionCalls, 3);
   assert.equal(harness.state.sessions[0].sendCalls.length, 1);
-  assert.equal(harness.state.createSessionCalls, 1);
+  assert.equal(harness.state.sessions[1].sendCalls.length, 0);
 
-  await adapter.ask('next session');
-  assert.equal(harness.state.createSessionCalls, 2);
-  assert.equal(harness.state.sessions[1].sessionId, 'session-2');
-  assert.equal(harness.state.sessions[1].sendCalls.length, 1);
+  assert.equal((await adapter.ask('next session')).text, 'Hello final');
+  assert.equal(harness.state.createSessionCalls, 3);
+  assert.equal(await adapter.getCurrentSessionId(), 'session-3');
+  assert.equal(harness.state.sessions[2].sendCalls.length, 1);
   assert.equal(harness.state.listModelsCalls, 1);
-  assert.equal(harness.state.currentModelCalls, 2);
+  assert.equal(harness.state.currentModelCalls, 3);
+  assert.deepEqual(created, [
+    { sessionId: 'session-1', workspace: await realpath(workspace) },
+    { sessionId: 'session-2', workspace: await realpath(workspace) },
+    { sessionId: 'session-3', workspace: await realpath(workspace) },
+  ]);
   for (const sessionConfig of harness.state.sessionConfigs) {
-    assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+    assert.equal(sessionConfig.model, undefined);
     assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
-    assert.equal(sessionConfig.inference.reasoningEffort, 'high');
-    assert.equal(sessionConfig.inference.contextTier, 'default');
+    assert.equal(sessionConfig.inference, undefined);
   }
   await adapter.stop();
 });
@@ -898,92 +1009,192 @@ test('ask timeout aborts and disconnects, ignores late events, and resumes witho
   };
   const resumedSeen = [];
   const result = await adapter.ask('continue', (delta) => resumedSeen.push(delta));
-  assert.equal(result, 'resumed final');
+  assert.equal(result.text, 'resumed final');
   assert.deepEqual(resumedSeen, ['resumed']);
   assert.deepEqual(harness.state.resumeCalls, ['session-1']);
   assert.equal(harness.state.createSessionCalls, 1);
   assert.equal(harness.state.listModelsCalls, 1);
   assert.equal(harness.state.currentModelCalls, 2);
   for (const sessionConfig of harness.state.sessionConfigs) {
-    assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
+    assert.equal(sessionConfig.model, undefined);
     assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
-    assert.equal(sessionConfig.inference.reasoningEffort, 'high');
-    assert.equal(sessionConfig.inference.contextTier, 'default');
+    assert.equal(sessionConfig.inference, undefined);
   }
   await adapter.stop();
 });
 
-test('unsupported model catalog entries fail ask before session creation without fallback', async (t) => {
-  const variants = [
-    {
-      label: 'missing exact model',
-      configure(state) {
-        state.modelCatalog = [
-          {
-            ...supportedModel(),
-            id: 'auto',
-          },
-        ];
-      },
-    },
-    {
-      label: 'missing high reasoning effort',
-      configure(state) {
-        state.modelCatalog = [
-          {
-            ...supportedModel(),
-            supportedReasoningEfforts: ['low', 'medium'],
-          },
-        ];
-      },
-    },
-    {
-      label: 'wrong default prompt budget',
-      configure(state) {
-        const model = supportedModel();
-        model.billing.tokenPrices.maxPromptTokens = 100_000;
-        state.modelCatalog = [model];
-      },
-    },
-    {
-      label: 'catalog failure',
-      configure(state) {
-        state.listModelsImpl = async () => {
-          throw new Error('raw catalog failure secret');
-        };
-      },
-    },
-  ];
+test('active long-running tool work resets the idle timeout until the final response', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    timeoutMs: 160,
+  });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
+    harness.deps,
+  );
+  t.after(() => adapter.stop());
 
-  for (const variant of variants) {
-    const { workspace, runtime } = await createTestDirs(t);
-    const harness = createHarness({ stateDirectory: runtime });
-    variant.configure(harness.state);
-    const adapter = await createCopilotAdapter(
-      baseConfig(workspace, path.join(runtime, 'copilot')),
-      harness.deps,
-    );
-
-    await assert.rejects(adapter.ask(variant.label), (error) => {
-      assert.equal(error.name, 'CopilotBridgeError');
-      assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
-      assert.equal(
-        error.message,
-        'Required Copilot model configuration is unavailable.',
-      );
-      assert.equal(error.message.includes('raw catalog failure secret'), false);
-      return true;
+  harness.state.onTurn = async (session) => {
+    for (let index = 0; index < 6; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      session.emit('tool.execution_progress', { data: { index } });
+    }
+    session.emit('assistant.message_delta', {
+      data: {
+        deltaContent: 'long task complete',
+        messageId: 'message-final',
+      },
     });
-    assert.equal(harness.state.listModelsCalls, 1);
-    assert.equal(harness.state.createSessionCalls, 0);
-    assert.equal(harness.state.resumeCalls.length, 0);
-    assert.equal(harness.state.currentModelCalls, 0);
-    assert.equal(harness.state.sessions.length, 0);
-    await adapter.stop();
-  }
+    session.emit('assistant.message', {
+      data: {
+        content: 'long task complete',
+        messageId: 'message-final',
+      },
+    });
+    return { data: { content: 'long task complete' } };
+  };
+
+  assert.equal((await adapter.ask('long task')).text, 'long task complete');
+  assert.equal(harness.state.sessions[0].abortCalls, 0);
+  assert.ok(harness.state.sessions[0].sendCalls[0].timeout > 160);
 });
 
-test('unsupported model prevents resuming a persisted session without replacing it', async (t) => {
+test('completed assistant output wins over a late transport or cleanup rejection', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({ stateDirectory: runtime });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
+    harness.deps,
+  );
+  t.after(() => adapter.stop());
+
+  const seen = [];
+  harness.state.onTurn = async (session) => {
+    session.emit('assistant.message_delta', {
+      data: { deltaContent: 'Let me inspect first.', messageId: 'message-progress' },
+    });
+    session.emit('assistant.message', {
+      data: {
+        content: 'Let me inspect first.',
+        messageId: 'message-progress',
+        toolRequests: [{ toolCallId: 'tool-1', toolName: 'read_file' }],
+      },
+    });
+    session.emit('tool.execution_start', { data: { toolCallId: 'tool-1' } });
+    session.emit('assistant.message_delta', {
+      data: { deltaContent: '最终总结', messageId: 'message-final' },
+    });
+    session.emit('assistant.message', {
+      data: { content: '最终总结', messageId: 'message-final' },
+    });
+    throw new Error('late cleanup failure');
+  };
+
+  assert.equal(
+    (await adapter.ask('long task', (delta) => seen.push(delta))).text,
+    '最终总结',
+  );
+  assert.deepEqual(seen, ['Let me inspect first.', '最终总结']);
+});
+
+test('streamed final text survives an empty completion without leaking tool progress as partial output', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({ stateDirectory: runtime });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
+    harness.deps,
+  );
+  t.after(() => adapter.stop());
+
+  harness.state.onTurn = async (session) => {
+    session.emit('assistant.message_delta', {
+      data: { deltaContent: 'Let me inspect first.', messageId: 'message-progress' },
+    });
+    session.emit('assistant.message', {
+      data: {
+        content: 'Let me inspect first.',
+        messageId: 'message-progress',
+        toolRequests: [{ toolCallId: 'tool-1', toolName: 'read_file' }],
+      },
+    });
+    session.emit('tool.execution_start', { data: { toolCallId: 'tool-1' } });
+    session.emit('tool.execution_complete', { data: { toolCallId: 'tool-1' } });
+    session.emit('assistant.message_delta', {
+      data: { deltaContent: '最终总结', messageId: 'message-final' },
+    });
+    return { data: { content: '' } };
+  };
+
+  assert.equal((await adapter.ask('empty completion')).text, '最终总结');
+});
+
+test('idle timeout reports only the latest useful assistant text to the bridge', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    timeoutMs: 30,
+  });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
+    harness.deps,
+  );
+  t.after(() => adapter.stop());
+
+  harness.state.onTurn = async (session) => {
+    session.emit('assistant.message_delta', {
+      data: { deltaContent: 'Let me inspect first.', messageId: 'message-progress' },
+    });
+    session.emit('assistant.message', {
+      data: {
+        content: 'Let me inspect first.',
+        messageId: 'message-progress',
+        toolRequests: [{ toolCallId: 'tool-1', toolName: 'read_file' }],
+      },
+    });
+    session.emit('tool.execution_start', { data: { toolCallId: 'tool-1' } });
+    session.emit('assistant.message_delta', {
+      data: { deltaContent: '有用的部分总结', messageId: 'message-final' },
+    });
+    return new Promise(() => {});
+  };
+
+  await assert.rejects(
+    adapter.ask('stalled final response'),
+    (error) => {
+      assert.equal(error.code, 'COPILOT_TIMEOUT');
+      assert.equal(error.partialText, '有用的部分总结');
+      return true;
+    },
+  );
+});
+
+test('local runtime model catalog is accepted without overriding the CLI selection', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    currentModel: {
+      modelId: 'auto',
+      reasoningEffort: 'medium',
+      contextTier: 'long_context',
+    },
+  });
+  harness.state.modelCatalog = [
+    { id: 'auto', capabilities: { supports: { toolCalls: true } } },
+  ];
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(root, 'bin', 'copilot')),
+    harness.deps,
+  );
+
+  assert.equal((await adapter.ask('local model')).text, 'Hello final');
+  assert.equal(harness.state.sessionConfigs[0].model, undefined);
+  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.currentModelCalls, 1);
+  await adapter.stop();
+});
+
+test('model catalog failure is sanitized and preserves a persisted session', async (t) => {
   const { workspace, runtime } = await createTestDirs(t);
   const canonicalWorkspace = await realpath(workspace);
   const record = {
@@ -995,62 +1206,40 @@ test('unsupported model prevents resuming a persisted session without replacing 
   const harness = createHarness({
     stateDirectory: runtime,
     sessionStore: store,
-    modelCatalog: [supportedModel()],
   });
-  harness.state.modelCatalog = [
-    {
-      ...supportedModel(),
-      capabilities: {
-        supports: {
-          toolCalls: true,
-          reasoningEffort: false,
-        },
-      },
-    },
-  ];
+  harness.state.listModelsImpl = async () => {
+    throw new Error('raw catalog failure secret');
+  };
   const adapter = await createCopilotAdapter(
     baseConfig(workspace, path.join(runtime, 'copilot')),
     harness.deps,
   );
 
-  await assert.rejects(
-    adapter.ask('resume please'),
-    (error) => error.code === 'COPILOT_MODEL_UNAVAILABLE',
-  );
-  assert.equal(harness.state.listModelsCalls, 1);
+  await assert.rejects(adapter.ask('resume please'), (error) => {
+    assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
+    assert.equal(error.message.includes('raw catalog failure secret'), false);
+    return true;
+  });
   assert.equal(harness.state.resumeCalls.length, 0);
   assert.equal(harness.state.createSessionCalls, 0);
   assert.deepEqual(store.peek(), record);
   await adapter.stop();
 });
 
-test('runtime model mismatch fails ask and never silently proceeds or saves a session', async (t) => {
+test('invalid current model result disconnects the candidate and never saves it', async (t) => {
   const { workspace, runtime } = await createTestDirs(t);
-  const harness = createHarness({
-    stateDirectory: runtime,
-    currentModel: {
-      modelId: 'auto',
-      reasoningEffort: 'medium',
-      contextTier: 'long_context',
-    },
-  });
+  const harness = createHarness({ stateDirectory: runtime });
+  harness.state.currentModelImpl = () => null;
   const adapter = await createCopilotAdapter(
     baseConfig(workspace, path.join(runtime, 'copilot')),
     harness.deps,
   );
 
-  await assert.rejects(
-    adapter.ask('must not run on a fallback model'),
-    (error) => {
-      assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
-      assert.equal(error.message.includes('auto'), false);
-      assert.equal(error.message.includes('medium'), false);
-      return true;
-    },
-  );
-  assert.equal(harness.state.listModelsCalls, 1);
+  await assert.rejects(adapter.ask('must not proceed'), (error) => {
+    assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
+    return true;
+  });
   assert.equal(harness.state.createSessionCalls, 1);
-  assert.equal(harness.state.currentModelCalls, 1);
   assert.equal(harness.state.sessions[0].sendCalls.length, 0);
   assert.equal(harness.state.sessions[0].disconnectCalls, 1);
   assert.equal(harness.sessionStore.peek(), null);
@@ -1247,7 +1436,15 @@ test('session operations refuse a redirected state directory without touching it
   const record = { version: 1, workspace, sessionId: 'original' };
   const target = path.join(workspace, 'session-' + hash + '.json');
   await writeFile(target, JSON.stringify(record));
-  await symlink(workspace, path.join(runtime, 'bridge-state'));
+  try {
+    await symlink(workspace, path.join(runtime, 'bridge-state'));
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+      t.skip('symlink creation is not permitted on this platform');
+      return;
+    }
+    throw error;
+  }
   await assert.rejects(store.load(), { code: 'COPILOT_SESSION_STATE_READ_FAILED' });
   await assert.rejects(store.save({ ...record, sessionId: 'new' }), {
     code: 'COPILOT_SESSION_STATE_WRITE_FAILED',

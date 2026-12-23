@@ -1,7 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 
-import { MAX_FILE_BYTES as MAX_UPLOAD_BYTES } from './files.js';
+import { MAX_INCOMING_FILE_BYTES, MAX_OUTGOING_FILE_BYTES } from './files.js';
+import {
+  createSessionActionController,
+  renderSessionCard,
+} from './session-cards.js';
 
 const FEISHU_DOMAIN_URL = 'https://open.feishu.cn';
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
@@ -36,6 +40,7 @@ const ERROR_MESSAGES = Object.freeze({
   feishu_rate_limited: 'Feishu rate limit exceeded',
   feishu_sdk_unavailable: 'Feishu SDK is unavailable',
   feishu_stream_closed: 'Streaming reply is already finished',
+  feishu_download_too_large: 'File exceeds the Feishu download limit',
   feishu_stream_too_long: 'Streaming reply exceeds the safe card count',
   feishu_timeout: 'Feishu request timed out',
   feishu_transport_error: 'Feishu transport failed',
@@ -92,6 +97,30 @@ function apiCodeFrom(value) {
 function httpStatusFrom(value) {
   const status = value?.response?.status ?? value?.status;
   return Number.isInteger(status) ? status : undefined;
+}
+
+function declaredContentLength(headers) {
+  if (headers === null || headers === undefined) return null;
+  let raw;
+  try {
+    raw =
+      typeof headers.get === 'function'
+        ? headers.get('content-length')
+        : headers['content-length'] ?? headers['Content-Length'];
+  } catch {
+    return null;
+  }
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/u.test(trimmed)) return null;
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return null;
+  }
 }
 
 function normalizeError(value) {
@@ -435,6 +464,10 @@ export function createFeishu(config, dependencies = {}) {
     }
   };
 
+  const sessionActions = createSessionActionController({
+    logger: { warn: (event) => diagnostic(event) },
+  });
+
   let sdk = dependencies.sdk ? sdkNamespace(dependencies.sdk) : null;
   let client = dependencies.client || null;
   let connection = null;
@@ -566,6 +599,15 @@ export function createFeishu(config, dependencies = {}) {
     if (response?.code !== undefined && Number(response.code) !== 0) {
       throw new FeishuAdapterError('feishu_api_error', { apiCode: Number(response.code) });
     }
+    const declaredLength = declaredContentLength(response?.headers);
+    if (declaredLength !== null && declaredLength > BigInt(MAX_INCOMING_FILE_BYTES)) {
+      try {
+        response?.getReadableStream?.()?.destroy?.();
+      } catch {
+        // Best-effort cleanup when rejecting an oversized resource.
+      }
+      throw new FeishuAdapterError('feishu_download_too_large');
+    }
     let readable;
     try {
       readable = response?.getReadableStream?.();
@@ -587,7 +629,7 @@ export function createFeishu(config, dependencies = {}) {
     if (data.length === 0) {
       throw new FeishuAdapterError('feishu_upload_empty');
     }
-    if (data.length > MAX_UPLOAD_BYTES) {
+    if (data.length > MAX_OUTGOING_FILE_BYTES) {
       throw new FeishuAdapterError('feishu_upload_too_large');
     }
 
@@ -651,6 +693,50 @@ export function createFeishu(config, dependencies = {}) {
     const clean = sanitizeText(text);
     if (clean.length === 0) return;
     await sendPlainText(openId, clean, 'open_id');
+  }
+
+  async function sendSessionCard(chatId, view) {
+    requireId(chatId);
+    const card = renderSessionCard(view);
+    const activeClient = await ensureClient();
+    const response = await withTimeout(
+      () =>
+        activeClient.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: chatId,
+            msg_type: 'interactive',
+            content: JSON.stringify(card),
+            uuid: makeUuid(),
+          },
+        }),
+      requestTimeoutMs,
+    );
+    const data = extractData(response);
+    if (typeof data?.message_id !== 'string' || data.message_id === '') {
+      throw new FeishuAdapterError('feishu_transport_error');
+    }
+    return data.message_id;
+  }
+
+  async function updateSessionCard(messageId, view) {
+    requireId(messageId);
+    const card = renderSessionCard(view);
+    const activeClient = await ensureClient();
+    const response = await withTimeout(
+      () =>
+        activeClient.im.v1.message.patch({
+          path: { message_id: messageId },
+          data: { content: JSON.stringify(card) },
+        }),
+      requestTimeoutMs,
+    );
+    assertApiResponse(response);
+    return messageId;
+  }
+
+  function onSessionAction(listener) {
+    return sessionActions.onSessionAction(listener);
   }
 
   function createReply(chatId) {
@@ -1345,6 +1431,10 @@ export function createFeishu(config, dependencies = {}) {
         if (!event?.sender || !event?.message) return;
         invokeFireAndForget(onEvent, event);
       },
+      'card.action.trigger': (data) => {
+        if (connection !== current) return;
+        return sessionActions.handleActionEvent(data);
+      },
       'application.bot.menu_v6': (data) => {
         if (connection !== current || typeof onMenu !== 'function') return;
         diagnostic('menu_event_received');
@@ -1404,6 +1494,9 @@ export function createFeishu(config, dependencies = {}) {
     sendFile,
     sendText,
     sendTextToOpenId,
+    sendSessionCard,
+    updateSessionCard,
+    onSessionAction,
     createReply,
   };
 }

@@ -14,9 +14,39 @@ import {
   verifyInstallManifest,
 } from "../scripts/lib/installer.js";
 import { collectStatus } from "../scripts/lib/status.js";
+import { detectOfflinePackage } from "../scripts/lib/offline.js";
 
 const SECRET = "OFFLINE_SENTINEL_SECRET_7f31";
 const AUTH_ERROR = "AUTH_ERROR_SENTINEL_2c8d";
+const ROOT_PACKAGE = JSON.parse(
+  await fsp.readFile(new URL("../package.json", import.meta.url), "utf8"),
+);
+const RUNTIME_COMPAT_MODULES = [
+  "attachment-context.js",
+  "bridge-events.js",
+  "bridge-menu.js",
+  "bridge-state.js",
+  "bridge.js",
+  "copilot-core.js",
+  "copilot-policy.js",
+  "feishu-post.js",
+  "feishu.js",
+  "files.js",
+  "memory.js",
+  "owner-binding.js",
+  "private-files.js",
+  "session-browser.js",
+  "session-cards.js",
+  "session-integration.js",
+  "usage.js",
+];
+const EXTRA_RUNTIME_MODULES = ["extra-runtime.js"];
+const EXCLUDED_RUNTIME_MODULES = ["delivery.js", "copilot-tools.js"];
+
+function bumpPatch(version) {
+  const [major, minor, patch] = version.split(".").map(Number);
+  return `${major}.${minor}.${patch + 1}`;
+}
 
 function fakeLaunchctl() {
   const state = {
@@ -94,8 +124,11 @@ async function makeFixture(t) {
     fakeCopilot,
     rawConfig,
     npmCalls: 0,
+    currentVersion: ROOT_PACKAGE.version,
+    nextVersion: bumpPatch(ROOT_PACKAGE.version),
+    offlineArch: null,
   };
-  await writeSourceVersion(fixture, "0.1.0", "v1", false);
+  await writeSourceVersion(fixture, fixture.currentVersion, "v1", false);
   await fsp.writeFile(path.join(repo, "docs", "private-notes.txt"), "not runtime");
   await fsp.writeFile(path.join(repo, "test", "not-runtime.test.js"), "not runtime");
   await fsp.writeFile(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
@@ -132,6 +165,7 @@ async function makeFixture(t) {
     launchctl,
     posixForbiddenWorkspaceRoots: [],
     uid: process.geteuid(),
+    offlineHostArchitecture: fixture.offlineArch ?? undefined,
     now: () => "2026-12-22T00:00:00.000Z",
     ...overrides,
   });
@@ -181,7 +215,136 @@ async function writeSourceVersion(fixture, version, marker, authFails) {
         "",
       ].join("\n"),
     ),
+    ...RUNTIME_COMPAT_MODULES.map((name) =>
+      fsp.writeFile(
+        path.join(fixture.repo, "src", name),
+        `export const moduleName = ${JSON.stringify(name)};\n`,
+      ),
+    ),
+    ...EXTRA_RUNTIME_MODULES.map((name) =>
+      fsp.writeFile(
+        path.join(fixture.repo, "src", name),
+        `export const marker = ${JSON.stringify(`extra-${marker}`)};\n`,
+      ),
+    ),
+    ...EXCLUDED_RUNTIME_MODULES.map((name) =>
+      fsp.writeFile(
+        path.join(fixture.repo, "src", name),
+        "export const retired = true;\n",
+      ),
+    ),
+    fsp.writeFile(
+      path.join(fixture.repo, "prompt.md"),
+      `# Synthetic bridge prompt (${marker})\n`,
+    ),
   ]);
+}
+
+async function enableOfflineBundle(
+  fixture,
+  {
+    arch = "arm64",
+    version = fixture.currentVersion,
+    omit = [],
+  } = {},
+) {
+  const repo = fixture.repo;
+  await fsp.rm(path.join(repo, "node_modules"), {
+    recursive: true,
+    force: true,
+  });
+  await Promise.all([
+    fsp.mkdir(path.join(repo, "runtime", "bin"), { recursive: true }),
+    fsp.mkdir(path.join(repo, "node_modules", "@microsoft", "copilot-sdk"), {
+      recursive: true,
+    }),
+    fsp.mkdir(path.join(repo, "node_modules", "@larksuiteoapi", "node-sdk"), {
+      recursive: true,
+    }),
+    fsp.mkdir(path.join(repo, "scripts", "lib"), { recursive: true }),
+  ]);
+  await Promise.all([
+    fsp.writeFile(path.join(repo, "runtime", "bin", "node"), "fixture node\n"),
+    fsp.writeFile(
+      path.join(repo, "runtime", "bin", "copilot"),
+      "fixture copilot\n",
+    ),
+    fsp.writeFile(
+      path.join(repo, "node_modules", "@microsoft", "copilot-sdk", "index.js"),
+      "export default true;\n",
+    ),
+    fsp.writeFile(
+      path.join(repo, "node_modules", "@larksuiteoapi", "node-sdk", "index.js"),
+      "export default true;\n",
+    ),
+    fsp.writeFile(
+      path.join(repo, "scripts", "install-mac.sh"),
+      "#!/bin/sh\nexit 0\n",
+    ),
+    fsp.writeFile(path.join(repo, "scripts", "install.js"), "export {};\n"),
+    ...[
+      "close-terminal-tab.applescript",
+      "common.js",
+      "copilot-preflight.js",
+      "installer.js",
+      "offline.js",
+      "plist.js",
+      "select-node.sh",
+      "status.js",
+      "terminal-launcher.js",
+    ].map((name) =>
+      fsp.writeFile(path.join(repo, "scripts", "lib", name), "fixture\n"),
+    ),
+    fsp.writeFile(path.join(repo, "scripts", "status-mac.sh"), "#!/bin/sh\n"),
+    fsp.writeFile(
+      path.join(repo, "scripts", "uninstall-mac.sh"),
+      "#!/bin/sh\n",
+    ),
+    fsp.writeFile(
+      path.join(repo, "offline-manifest.json"),
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          version,
+          arch,
+          platform: "darwin",
+          rootDirectory: "LarkBridge",
+          node: {
+            version: "26.15.1",
+            path: "runtime/bin/node",
+            mode: "0755",
+          },
+          copilot: {
+            version: "1.0.129",
+            path: "runtime/bin/copilot",
+            mode: "0755",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    ),
+  ]);
+  await fsp.chmod(path.join(repo, "runtime", "bin", "node"), 0o755);
+  await fsp.chmod(path.join(repo, "runtime", "bin", "copilot"), 0o755);
+  for (const relativePath of omit) {
+    await fsp.rm(path.join(repo, ...relativePath.split("/")), {
+      recursive: true,
+      force: true,
+    });
+  }
+  fixture.offlineArch = arch;
+}
+
+async function writePrivateStateFiles(stateDirectory, entries) {
+  await fsp.mkdir(stateDirectory, { recursive: true, mode: 0o700 });
+  await fsp.chmod(stateDirectory, 0o700);
+  for (const [filePath, contents] of entries) {
+    await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    await fsp.chmod(path.dirname(filePath), 0o700);
+    await fsp.writeFile(filePath, contents, { mode: 0o600 });
+    await fsp.chmod(filePath, 0o600);
+  }
 }
 
 test("install copies only runtime files, checks auth in staging, updates, reports safe status and stays standalone", async (t) => {
@@ -190,7 +353,7 @@ test("install copies only runtime files, checks auth in staging, updates, report
 
   const first = await install(fixture.installOptions(launchctl));
   assert.deepEqual(first, {
-    version: "0.1.0",
+    version: fixture.currentVersion,
     configUpdated: true,
     serverRestarted: true,
   });
@@ -203,17 +366,36 @@ test("install copies only runtime files, checks auth in staging, updates, report
     "node_modules",
     "package-lock.json",
     "package.json",
+    "prompt.md",
     "src",
   ]);
   const srcEntries = (await fsp.readdir(path.join(fixture.layout.appDir, "src"))).sort();
-  assert.deepEqual(srcEntries, ["config.js", "copilot.js", "index.js"]);
+  assert.deepEqual(
+    srcEntries,
+    [
+      "config.js",
+      "copilot.js",
+      "index.js",
+      ...RUNTIME_COMPAT_MODULES,
+      ...EXTRA_RUNTIME_MODULES,
+    ].sort(),
+  );
+  for (const excluded of EXCLUDED_RUNTIME_MODULES) {
+    assert.equal(srcEntries.includes(excluded), false);
+  }
+  assert.equal(
+    await fsp.readFile(path.join(fixture.layout.appDir, "prompt.md"), "utf8"),
+    "# Synthetic bridge prompt (v1)\n",
+  );
   const manifest = await readInstallManifest(fixture.layout.appDir);
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, fixture.currentVersion);
+  assert.equal(manifest.installMode, "online");
   assert.equal(await verifyInstallManifest(fixture.layout.appDir, manifest), true);
 
   const configBytes = await fsp.readFile(fixture.layout.configPath);
   const savedConfig = JSON.parse(configBytes.toString("utf8"));
   assert.equal(savedConfig.appSecret, SECRET);
+  assert.deepEqual(savedConfig.allowedOpenIds, ["ou_owner"]);
   assert.equal(savedConfig.workspaceEnabled, true);
   assert.equal(savedConfig.workspace, await fsp.realpath(fixture.workspace));
   const filesRoot = path.join(fixture.workspace, "lark_file");
@@ -228,14 +410,21 @@ test("install copies only runtime files, checks auth in staging, updates, report
   assert.equal(plist.includes("ou_owner"), false);
   assert.equal(plist.includes(fixture.workspace), false);
 
-  await writeSourceVersion(fixture, "0.2.0", "v2", false);
+  const preservedState = new Map([
+    [path.join(fixture.layout.stateDir, "bindings", "cli_unit_valid.json"), "{\"bound\":true}\n"],
+    [path.join(fixture.layout.stateDir, "memory", "cli_unit_valid.md"), "# memory\n"],
+    [path.join(fixture.layout.stateDir, "sessions", "cli_unit_valid.json"), "{\"session\":true}\n"],
+  ]);
+  await writePrivateStateFiles(fixture.layout.stateDir, preservedState);
+
+  await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);
   const updated = await install(
     fixture.installOptions(launchctl, {
       configMode: { type: "preserve" },
     }),
   );
   assert.deepEqual(updated, {
-    version: "0.2.0",
+    version: fixture.nextVersion,
     configUpdated: false,
     serverRestarted: true,
   });
@@ -244,6 +433,20 @@ test("install copies only runtime files, checks auth in staging, updates, report
     await fsp.readFile(path.join(fixture.layout.appDir, "src", "index.js"), "utf8"),
     /v2/u,
   );
+  assert.equal(
+    await fsp.readFile(path.join(fixture.layout.appDir, "prompt.md"), "utf8"),
+    "# Synthetic bridge prompt (v2)\n",
+  );
+  assert.match(
+    await fsp.readFile(
+      path.join(fixture.layout.appDir, "src", "extra-runtime.js"),
+      "utf8",
+    ),
+    /extra-v2/u,
+  );
+  for (const [filePath, contents] of preservedState) {
+    assert.equal(await fsp.readFile(filePath, "utf8"), contents);
+  }
   assert.equal(launchctl.state.calls.filter((call) => call[0] === "bootout").length, 1);
   assert.equal(launchctl.state.calls.filter((call) => call[0] === "start").length, 2);
 
@@ -293,7 +496,8 @@ test("install copies only runtime files, checks auth in staging, updates, report
   const status = await collectStatus(statusOptions);
   assert.equal(status.status, "healthy");
   assert.equal(status.exitCode, 0);
-  assert.equal(status.version, "0.2.0");
+  assert.equal(status.version, fixture.nextVersion);
+  assert.equal(status.installMode, "online");
   assert.equal(status.runtimeState, "valid");
   assert.equal(status.runtime.updatedAt, "2026-12-22T00:00:00.000Z");
   assert.equal(status.runtime.connected, true);
@@ -361,6 +565,364 @@ test("install copies only runtime files, checks auth in staging, updates, report
   assert.equal(degraded.runtime.connected, true);
 });
 
+test("fresh installs accept omitted or empty allowedOpenIds without selecting an owner", async (t) => {
+  const cases = [
+    { label: "omitted", allowedOpenIds: undefined, viaFile: true },
+    { label: "empty", allowedOpenIds: [], viaFile: false },
+  ];
+
+  for (const testCase of cases) {
+    const fixture = await makeFixture(t);
+    const launchctl = fakeLaunchctl();
+    const raw = {
+      appId: fixture.rawConfig.appId,
+      appSecret: fixture.rawConfig.appSecret,
+      workspace: fixture.rawConfig.workspace,
+      copilotPath: fixture.rawConfig.copilotPath,
+    };
+    if (testCase.allowedOpenIds !== undefined) {
+      raw.allowedOpenIds = testCase.allowedOpenIds;
+    }
+
+    let configMode = { type: "object", raw };
+    if (testCase.viaFile) {
+      const sourceConfigPath = path.join(
+        fixture.base,
+        `fresh-config-${testCase.label}.json`,
+      );
+      await fsp.writeFile(
+        sourceConfigPath,
+        `${JSON.stringify(raw, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+      configMode = { type: "file", path: sourceConfigPath };
+    }
+
+    const result = await install(
+      fixture.installOptions(launchctl, { configMode }),
+    );
+    assert.equal(result.configUpdated, true);
+    assert.equal(result.serverRestarted, true);
+
+    const saved = JSON.parse(
+      await fsp.readFile(fixture.layout.configPath, "utf8"),
+    );
+    assert.equal(saved.appId, fixture.rawConfig.appId);
+    assert.equal(saved.appSecret, SECRET);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(saved, "allowedOpenIds"),
+      false,
+    );
+    assert.equal(launchctl.state.loaded, true);
+  }
+});
+
+test("offline install copies bundled runtime and dependencies without npm or a system Copilot", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  const checkedCopilotPaths = [];
+  await enableOfflineBundle(fixture);
+  const raw = {
+    appId: fixture.rawConfig.appId,
+    appSecret: fixture.rawConfig.appSecret,
+    workspace: fixture.rawConfig.workspace,
+  };
+
+  const result = await install(
+    fixture.installOptions(launchctl, {
+      configMode: { type: "object", raw },
+      verifyCli: async (executable) => {
+        checkedCopilotPaths.push(executable);
+        return true;
+      },
+    }),
+  );
+
+  assert.deepEqual(result, {
+    version: fixture.currentVersion,
+    configUpdated: true,
+    serverRestarted: true,
+  });
+  assert.equal(fixture.npmCalls, 0);
+  assert.deepEqual(checkedCopilotPaths, [
+    path.join(fixture.repo, "runtime", "bin", "copilot"),
+  ]);
+
+  const manifest = await readInstallManifest(fixture.layout.appDir);
+  assert.equal(manifest.version, fixture.currentVersion);
+  assert.equal(manifest.installMode, "offline");
+  assert.equal(
+    manifest.nodePath,
+    path.join(fixture.layout.appDir, "runtime", "bin", "node"),
+  );
+  assert.equal(
+    manifest.copilotPath,
+    path.join(fixture.layout.appDir, "runtime", "bin", "copilot"),
+  );
+  assert.equal(await verifyInstallManifest(fixture.layout.appDir, manifest), true);
+  for (const relativePath of [
+    "prompt.md",
+    "runtime/bin/node",
+    "runtime/bin/copilot",
+    "node_modules/@microsoft/copilot-sdk/index.js",
+    "node_modules/@larksuiteoapi/node-sdk/index.js",
+    "src/memory.js",
+    "src/owner-binding.js",
+    "src/session-integration.js",
+  ]) {
+    assert.equal(
+      (await fsp.stat(path.join(fixture.layout.appDir, relativePath))).isFile(),
+      true,
+    );
+  }
+
+  const config = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(config.copilotPath, manifest.copilotPath);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(config, "allowedOpenIds"),
+    false,
+  );
+  const plist = await fsp.readFile(fixture.layout.plistPath, "utf8");
+  assert.match(plist, new RegExp(manifest.nodePath.replaceAll("\\", "\\\\"), "u"));
+  assert.equal(plist.includes(fixture.repo), false);
+
+  await fsp.rm(fixture.repo, { recursive: true, force: true });
+  assert.equal(await verifyInstallManifest(fixture.layout.appDir, manifest), true);
+  const status = await collectStatus({
+    layout: fixture.layout,
+    repoRoot: fixture.repo,
+    env: { PATH: path.dirname(process.execPath), HOME: fixture.home },
+    launchctl,
+    posixForbiddenWorkspaceRoots: [],
+    uid: process.geteuid(),
+    countInstances: () => 1,
+    checkInstalledCopilot: async () => true,
+    readCopilotVersion: async () => "1.0.129",
+  });
+  assert.equal(status.version, fixture.currentVersion);
+  assert.equal(status.installMode, "offline");
+  assert.equal(status.configValid, true);
+  assert.equal(status.nodeOk, true);
+  assert.equal(status.copilotOk, true);
+});
+
+test("offline install rejects wrong architecture and incomplete bundles before changing the install", async (t) => {
+  const cases = [
+    {
+      label: "wrong architecture",
+      setup: async (fixture) =>
+        enableOfflineBundle(fixture, { arch: "x64" }),
+      overrides: { offlineHostArchitecture: "arm64" },
+      code: "OFFLINE_ARCH_MISMATCH",
+    },
+    {
+      label: "missing manifest",
+      setup: async (fixture) =>
+        enableOfflineBundle(fixture, { omit: ["offline-manifest.json"] }),
+      code: "OFFLINE_MANIFEST_MISSING",
+    },
+    {
+      label: "missing bundled Copilot",
+      setup: async (fixture) =>
+        enableOfflineBundle(fixture, {
+          omit: ["runtime/bin/copilot"],
+        }),
+      code: "OFFLINE_BUNDLE_INCOMPLETE",
+    },
+    {
+      label: "missing required runtime module",
+      setup: async (fixture) =>
+        enableOfflineBundle(fixture, { omit: ["src/memory.js"] }),
+      code: "OFFLINE_BUNDLE_INCOMPLETE",
+    },
+    {
+      label: "missing production dependency",
+      setup: async (fixture) =>
+        enableOfflineBundle(fixture, {
+          omit: ["node_modules/@larksuiteoapi/node-sdk"],
+        }),
+      code: "OFFLINE_BUNDLE_INCOMPLETE",
+    },
+  ];
+
+  for (const testCase of cases) {
+    const fixture = await makeFixture(t);
+    const launchctl = fakeLaunchctl();
+    await testCase.setup(fixture);
+    await assert.rejects(
+      install(
+        fixture.installOptions(launchctl, {
+          configMode: {
+            type: "object",
+            raw: {
+              appId: fixture.rawConfig.appId,
+              appSecret: fixture.rawConfig.appSecret,
+              workspace: fixture.rawConfig.workspace,
+            },
+          },
+          ...testCase.overrides,
+        }),
+      ),
+      (error) => {
+        assert.equal(error.code, testCase.code, testCase.label);
+        return true;
+      },
+    );
+    assert.equal(fixture.npmCalls, 0);
+    assert.equal(launchctl.state.calls.length, 0);
+    await assert.rejects(fsp.lstat(fixture.layout.appDir));
+    await assert.rejects(fsp.lstat(fixture.layout.configPath));
+  }
+});
+
+test("offline CLI rejects a bundled Node process slice that differs from the manifest", async (t) => {
+  const fixture = await makeFixture(t);
+  await enableOfflineBundle(fixture, { arch: "arm64" });
+  await assert.rejects(
+    detectOfflinePackage(fixture.repo, {
+      hostArchitecture: "arm64",
+      processExecutable: path.join(fixture.repo, "runtime", "bin", "node"),
+      processArchitecture: "x64",
+      requireBundledNode: true,
+    }),
+    (error) => error.code === "OFFLINE_ARCH_MISMATCH",
+  );
+});
+
+test("offline upgrade preserves config, owner binding, memory and sessions", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  await install(fixture.installOptions(launchctl));
+  const beforeConfig = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  const preservedState = new Map([
+    [
+      path.join(
+        fixture.layout.stateDir,
+        "owner-bindings",
+        "app-hash",
+        "binding.json",
+      ),
+      "{\"bound\":true}\n",
+    ],
+    [
+      path.join(fixture.layout.stateDir, "memory", "memory-app-hash.md"),
+      "# 用户记忆\n",
+    ],
+    [
+      path.join(fixture.layout.stateDir, "bridge-state", "session-app-hash.json"),
+      "{\"session\":true}\n",
+    ],
+  ]);
+  await writePrivateStateFiles(fixture.layout.stateDir, preservedState);
+
+  await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);
+  await enableOfflineBundle(fixture, { version: fixture.nextVersion });
+  const result = await install(
+    fixture.installOptions(launchctl, {
+      configMode: { type: "preserve" },
+    }),
+  );
+
+  assert.equal(result.version, fixture.nextVersion);
+  assert.equal(result.configUpdated, true);
+  assert.equal(fixture.npmCalls, 1);
+  const afterConfig = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(afterConfig.appId, beforeConfig.appId);
+  assert.equal(afterConfig.appSecret, beforeConfig.appSecret);
+  assert.deepEqual(afterConfig.allowedOpenIds, beforeConfig.allowedOpenIds);
+  assert.equal(afterConfig.workspace, beforeConfig.workspace);
+  assert.equal(afterConfig.workspaceEnabled, beforeConfig.workspaceEnabled);
+  assert.equal(
+    afterConfig.copilotPath,
+    path.join(fixture.layout.appDir, "runtime", "bin", "copilot"),
+  );
+  for (const [filePath, contents] of preservedState) {
+    assert.equal(await fsp.readFile(filePath, "utf8"), contents);
+  }
+
+  const manifest = await readInstallManifest(fixture.layout.appDir);
+  assert.equal(manifest.version, fixture.nextVersion);
+  assert.equal(manifest.installMode, "offline");
+  assert.equal(await verifyInstallManifest(fixture.layout.appDir, manifest), true);
+  const plist = await fsp.readFile(fixture.layout.plistPath, "utf8");
+  assert.match(plist, /app\/runtime\/bin\/node/u);
+  assert.equal(plist.includes(fixture.repo), false);
+
+  const offlineConfigBytes = await fsp.readFile(fixture.layout.configPath);
+  const thirdVersion = bumpPatch(fixture.nextVersion);
+  await writeSourceVersion(fixture, thirdVersion, "v3", false);
+  await enableOfflineBundle(fixture, { version: thirdVersion });
+  const secondOfflineUpgrade = await install(
+    fixture.installOptions(launchctl, {
+      configMode: { type: "preserve" },
+    }),
+  );
+  assert.equal(secondOfflineUpgrade.version, thirdVersion);
+  assert.equal(secondOfflineUpgrade.configUpdated, false);
+  assert.deepEqual(
+    await fsp.readFile(fixture.layout.configPath),
+    offlineConfigBytes,
+  );
+  for (const [filePath, contents] of preservedState) {
+    assert.equal(await fsp.readFile(filePath, "utf8"), contents);
+  }
+});
+
+test("online upgrade replaces an offline-managed Copilot path and keeps online install working", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  await enableOfflineBundle(fixture);
+  await install(
+    fixture.installOptions(launchctl, {
+      configMode: {
+        type: "object",
+        raw: {
+          appId: fixture.rawConfig.appId,
+          appSecret: fixture.rawConfig.appSecret,
+          workspace: fixture.rawConfig.workspace,
+        },
+      },
+    }),
+  );
+
+  await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);
+  await fsp.rm(path.join(fixture.repo, "offline-manifest.json"));
+  await fsp.rm(path.join(fixture.repo, "runtime"), {
+    recursive: true,
+    force: true,
+  });
+  const result = await install(
+    fixture.installOptions(launchctl, {
+      configMode: { type: "preserve" },
+      copilotPath: undefined,
+      env: {
+        PATH: `${fixture.base}${path.delimiter}${path.dirname(process.execPath)}`,
+        HOME: fixture.home,
+      },
+    }),
+  );
+
+  assert.equal(result.version, fixture.nextVersion);
+  assert.equal(result.configUpdated, true);
+  assert.equal(fixture.npmCalls, 1);
+  const installed = JSON.parse(
+    await fsp.readFile(fixture.layout.configPath, "utf8"),
+  );
+  assert.equal(
+    await fsp.realpath(installed.copilotPath),
+    await fsp.realpath(fixture.fakeCopilot),
+  );
+  const manifest = await readInstallManifest(fixture.layout.appDir);
+  assert.equal(manifest.installMode, "online");
+  await assert.rejects(fsp.lstat(path.join(fixture.layout.appDir, "runtime")));
+});
+
 test("failed launch start rolls back app, config and plist; failed auth never touches the live install", async (t) => {
   const fixture = await makeFixture(t);
   const launchctl = fakeLaunchctl();
@@ -372,7 +934,7 @@ test("failed launch start rolls back app, config and plist; failed auth never to
     path.join(fixture.layout.appDir, "src", "index.js"),
   );
 
-  await writeSourceVersion(fixture, "0.2.0", "v2", false);
+  await writeSourceVersion(fixture, fixture.nextVersion, "v2", false);
   launchctl.state.failStart = true;
   await assert.rejects(
     install(
@@ -393,14 +955,17 @@ test("failed launch start rolls back app, config and plist; failed auth never to
     await fsp.readFile(path.join(fixture.layout.appDir, "src", "index.js")),
     oldIndex,
   );
-  assert.equal((await readInstallManifest(fixture.layout.appDir)).version, "0.1.0");
+  assert.equal(
+    (await readInstallManifest(fixture.layout.appDir)).version,
+    fixture.currentVersion,
+  );
   const leftovers = (await fsp.readdir(fixture.layout.appSupportDir)).filter(
     (name) => name.startsWith(".backup-") || name.startsWith(".install-"),
   );
   assert.deepEqual(leftovers, []);
 
   const callsBeforeAuthFailure = launchctl.state.calls.length;
-  await writeSourceVersion(fixture, "0.3.0", "v3", true);
+  await writeSourceVersion(fixture, bumpPatch(fixture.nextVersion), "v3", true);
   await assert.rejects(
     install(
       fixture.installOptions(launchctl, {
@@ -428,6 +993,12 @@ test("uninstall keeps user data by default; purge removes bridge-owned files but
   await install(fixture.installOptions(launchctl));
   await fsp.mkdir(path.join(fixture.layout.stateDir, "nested"), { recursive: true });
   await fsp.writeFile(path.join(fixture.layout.stateDir, "nested", "queue.json"), "{}");
+  const preservedState = new Map([
+    [path.join(fixture.layout.stateDir, "bindings", "cli_unit_valid.json"), "{\"bound\":true}\n"],
+    [path.join(fixture.layout.stateDir, "memory", "cli_unit_valid.md"), "# memory\n"],
+    [path.join(fixture.layout.stateDir, "sessions", "cli_unit_valid.json"), "{\"session\":true}\n"],
+  ]);
+  await writePrivateStateFiles(fixture.layout.stateDir, preservedState);
   await fsp.mkdir(fixture.layout.runtimeDir, { recursive: true });
   await fsp.writeFile(path.join(fixture.layout.runtimeDir, "lock"), "1");
   const userFile = path.join(fixture.workspace, "user-data.txt");
@@ -443,6 +1014,9 @@ test("uninstall keeps user data by default; purge removes bridge-owned files but
   assert.equal((await fsp.stat(fixture.layout.runtimeDir)).isDirectory(), true);
   assert.equal((await fsp.stat(fixture.layout.logsDir)).isDirectory(), true);
   assert.equal(await fsp.readFile(userFile, "utf8"), "keep this");
+  for (const [filePath, contents] of preservedState) {
+    assert.equal(await fsp.readFile(filePath, "utf8"), contents);
+  }
 
   const purged = await uninstall({
     layout: fixture.layout,
@@ -495,6 +1069,7 @@ test("installer persists an auto-resolved absolute Copilot path when config omit
     await fsp.realpath(fixture.fakeCopilot),
   );
   assert.equal(installed.appSecret, SECRET);
+  assert.deepEqual(installed.allowedOpenIds, ["ou_owner"]);
 });
 
 test("interrupted transaction recovery restores backups and committed markers only clean old artifacts", async (t) => {
@@ -660,7 +1235,7 @@ test("preconfigured install creates a missing dedicated workspace only after sta
   )}\n`;
   await fsp.writeFile(sourceConfigPath, sourceText, { mode: 0o600 });
 
-  await writeSourceVersion(fixture, "0.1.0", "v1", true);
+  await writeSourceVersion(fixture, fixture.currentVersion, "v1", true);
   await assert.rejects(
     install(
       fixture.installOptions(launchctl, {
@@ -674,13 +1249,13 @@ test("preconfigured install creates a missing dedicated workspace only after sta
   await assert.rejects(fsp.lstat(fixture.layout.configPath));
   assert.equal(launchctl.state.loaded, false);
 
-  await writeSourceVersion(fixture, "0.1.0", "v1", false);
+  await writeSourceVersion(fixture, fixture.currentVersion, "v1", false);
   const installed = await install(
     fixture.installOptions(launchctl, {
       configMode: { type: "file", path: sourceConfigPath },
     }),
   );
-  assert.equal(installed.version, "0.1.0");
+  assert.equal(installed.version, fixture.currentVersion);
   const workspaceStats = await fsp.stat(newWorkspace);
   assert.equal(workspaceStats.isDirectory(), true);
   assert.deepEqual(await fsp.readdir(newWorkspace), ["lark_file"]);

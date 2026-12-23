@@ -26,6 +26,7 @@ import {
 } from "./lib/installer.js";
 import { collectStatus } from "./lib/status.js";
 import { launchTerminalInstall } from "./lib/terminal-launcher.js";
+import { detectOfflinePackage } from "./lib/offline.js";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
@@ -92,8 +93,10 @@ function printHelp() {
       "Secrets are accepted only through hidden interactive input or a config file path.",
       "--terminal opens the interactive installer in Terminal and closes the window on success.",
       "Interactive install checks Copilot CLI login before asking for Feishu app secrets.",
+      "A fresh install does not ask for open_id; the first valid private-chat user is bound automatically.",
+      "Offline packages use their bundled Node.js, Copilot CLI and dependencies without system Node.js or npm ci.",
       "First install then asks whether to use a specified Copilot working directory [Y/n].",
-      "Answer n to use the private Application Support workspace and its lark_file directory.",
+      "Answer n to use the private Application Support workspace root.",
       "",
     ].join("\n"),
   );
@@ -227,9 +230,8 @@ export async function promptIdentity({
   askSecret = askHidden,
 } = {}) {
   const appId = (await ask("Feishu/Lark app ID: ")).trim();
-  const allowedOpenId = (await ask("Owner open_id (ou_...): ")).trim();
   const appSecret = await askSecret("Feishu/Lark app secret (hidden): ");
-  return { appId, appSecret, allowedOpenIds: [allowedOpenId] };
+  return { appId, appSecret };
 }
 
 export async function collectInteractiveConfig(
@@ -274,31 +276,37 @@ export async function prepareInteractiveConfig({
   preflightCopilotAuth = (copilotPath) =>
     checkCopilotAuthPreflight(copilotPath, { sourceEnv: env }),
   onPreflightSuccess = () => {},
+  bundledCopilotPath = null,
+  configuredCopilotPath = null,
 } = {}) {
-  const copilotAnswer = await promptCopilotCliPath(ask);
   let copilotPath;
-  try {
-    copilotPath = copilotAnswer
-      ? resolveSuppliedExecutable(expandHome(copilotAnswer, layout.homeDir))
-      : resolveAutoCopilot();
-  } catch (error) {
-    if (
-      error instanceof InstallerError &&
-      (error.code === "COPILOT_NOT_FOUND" ||
-        error.code === "EXECUTABLE_NOT_RUNNABLE" ||
-        error.code === "EXECUTABLE_NOT_FILE")
-    ) {
-      throw new InstallerError(
-        "COPILOT_NOT_FOUND",
-        "GitHub Copilot CLI executable was not found; install it with `npm install -g @github/copilot` or enter its absolute path, then rerun ./scripts/install-mac.sh",
-      );
+  if (bundledCopilotPath) {
+    copilotPath = bundledCopilotPath;
+  } else {
+    const copilotAnswer = await promptCopilotCliPath(ask);
+    try {
+      copilotPath = copilotAnswer
+        ? resolveSuppliedExecutable(expandHome(copilotAnswer, layout.homeDir))
+        : resolveAutoCopilot();
+    } catch (error) {
+      if (
+        error instanceof InstallerError &&
+        (error.code === "COPILOT_NOT_FOUND" ||
+          error.code === "EXECUTABLE_NOT_RUNNABLE" ||
+          error.code === "EXECUTABLE_NOT_FILE")
+      ) {
+        throw new InstallerError(
+          "COPILOT_NOT_FOUND",
+          "GitHub Copilot CLI executable was not found; install it with `npm install -g @github/copilot` or enter its absolute path, then rerun ./scripts/install-mac.sh",
+        );
+      }
+      throw error;
     }
-    throw error;
   }
   const auth = await preflightCopilotAuth(copilotPath);
   await onPreflightSuccess({ copilotPath, auth });
   return collectInteractiveConfig(layout, {
-    copilotPath,
+    copilotPath: configuredCopilotPath ?? copilotPath,
     ask,
     askSecret,
     askWorkspace,
@@ -354,6 +362,9 @@ async function runMain(args) {
     return;
   }
 
+  const offline = await detectOfflinePackage(REPO_ROOT, {
+    requireBundledNode: true,
+  });
   await recoverInterruptedInstall(layout, { uid });
   let configMode;
   if (parsed.configPath) {
@@ -362,8 +373,16 @@ async function runMain(args) {
     configMode = { type: "preserve" };
   } else {
     requireTerminal();
+    const configuredCopilotPath = offline
+      ? path.posix.join(
+          layout.appDir,
+          ...offline.copilot.relativePath.split("/"),
+        )
+      : null;
     const raw = await prepareInteractiveConfig({
       layout,
+      bundledCopilotPath: offline?.copilotPath,
+      configuredCopilotPath,
       onPreflightSuccess: ({ auth }) => {
         const version =
           typeof auth?.version === "string" ? ` (${auth.version})` : "";
@@ -383,6 +402,7 @@ async function runMain(args) {
     pathImpl: path.posix,
     uid,
     posixSecurity: true,
+    offline,
   });
   process.stdout.write(
     `${JSON.stringify({

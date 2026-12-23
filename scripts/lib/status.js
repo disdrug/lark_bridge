@@ -213,6 +213,10 @@ export async function collectStatus(options) {
     /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(manifest.version)
       ? manifest.version
       : null;
+  const installMode =
+    manifest?.installMode === "offline" || manifest?.installMode === "online"
+      ? manifest.installMode
+      : null;
 
   const plistStats = await lstatOrNull(layout.plistPath);
   const agentInstalled =
@@ -412,6 +416,7 @@ export async function collectStatus(options) {
         : STATUS_EXIT.degraded,
     installed,
     version,
+    installMode,
     manifestComplete,
     standalone,
     configPresent,

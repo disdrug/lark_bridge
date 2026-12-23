@@ -1,10 +1,9 @@
-# 飞书 Bridge 速查 · 0.1.0
+# 飞书 Bridge 速查 · 0.1.1
 
 ## 飞书后台
 
-1. [开发者后台](https://open.feishu.cn/app) → 企业自建应用 → 开启「机器人」。从飞书工作台或搜索进入单聊，不用建工作台小组件。
-2. [本次试点：快速复制 Open ID](https://open.feishu.cn/api-explorer/cli_aba311ba85f89d3c?apiName=create&project=im&resource=message&version=v1) → `receive_id_type` 选 `open_id` → 选手机登录的本人，复制 `ou_…`。**换应用必须在[调试台](https://open.feishu.cn/api-explorer)切换 App ID 后重新查。**
-3. 权限管理 → 批量导入以下 5 项应用身份权限，依次用于接收私聊、回复、下载、上传、流式卡片。群聊权限不能替代第一项。
+1. [开发者后台](https://open.feishu.cn/app) → 企业自建应用 → 开启“机器人”。首次绑定前把可用范围只设为本人。
+2. 权限管理 → 批量导入以下 5 项应用身份权限，用于接收私聊、发送、下载、上传和流式卡片。菜单“发送文字”不增加权限。
 
 ```json
 {"scopes":{"tenant":[
@@ -16,25 +15,39 @@
 ],"user":[]}}
 ```
 
-4. **先启动 Bridge**，再到「事件与回调 → 事件配置」保存长连接，订阅 `im.message.receive_v1` 和 `application.bot.menu_v6`。回调配置留空。
-5. 机器人 → 自定义菜单 → 悬浮菜单 → **新建会话** → 推送事件 → 事件 ID 填 `new_session`。可用范围选本人，创建版本并发布。飞书 7.22+，发布后等约 5 分钟。
+3. **先启动本地 Bridge**，再到“事件与回调 → 事件配置”保存“使用长连接接收事件”，添加 `im.message.receive_v1`。需要点击 `/sessions` 卡片按钮时，另在长连接中添加“卡片回传交互 `card.action.trigger`”。
+4. 机器人 → 机器人自定义菜单 → **可切换菜单**。添加两个**发送文字**项：“新建会话”填 `/new`，“切换会话”填 `/sessions`。不占输入框上方空间，不需要旧事件 `application.bot.menu_v6`。
+5. 创建应用版本、完成管理员审核并发布，在目标客户端确认菜单、事件和权限已生效。卡片按钮不可用时，先核对 `card.action.trigger` 是否订阅并发布。
 
-## 启停命令
+## 安装与绑定
 
-Mac 在仓库目录运行 `./scripts/install-mac.sh`，先检查 Copilot CLI 登录状态（未登录先在终端执行 `copilot login`），通过后再按提示填 App ID、本人 Open ID、App Secret 和工作区。智能体代开终端可用 `./scripts/install-mac.sh --terminal`，成功后窗口自动关闭，失败保留提示。安装后随用户登录后台启动，关终端不影响；睡眠或注销时不可用。
+- 本版最终用户分发采用离线 macOS ZIP，包内含 Node、锁定生产依赖和独立 Copilot CLI，源码仓库不存放大包。入口、命令、校验和升级方式以 [离线安装与分发](offline-install.md) 和实际打包交付为准。DMG/PKG 目前只有方案。
+- 使用源码仓库联调时可在仓库执行 `./scripts/install-mac.sh`，先检查 Copilot 登录，再按提示填 App ID、隐藏输入的 App Secret 和工作区。智能体代开终端可加 `--terminal`。
+- 新装不填写本人 `open_id`。可用范围先设为本人，安装完成后由本人发送第一条有效私聊，发送者自动绑定并立即持久化。旧配置中的单值 `allowedOpenIds` 继续沿用。
+- 安装后随登录启动。关闭终端不影响运行，睡眠或注销期间不可用。
+
+## 常用命令与行为
 
 ```bash
 ./scripts/status-mac.sh                                      # 查状态
-launchctl kickstart "gui/$(id -u)/com.larkbridge.mac"        # 手动启动已注册服务
-launchctl kickstart -k "gui/$(id -u)/com.larkbridge.mac"     # 改配置后重启
-launchctl bootout "gui/$(id -u)/com.larkbridge.mac"          # 停止并卸载本次登录的服务
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.larkbridge.mac.plist"  # 停止后重新加载并启动
+launchctl kickstart "gui/$(id -u)/com.larkbridge.mac"        # 启动已注册服务
+launchctl kickstart -k "gui/$(id -u)/com.larkbridge.mac"     # 重启
+launchctl bootout "gui/$(id -u)/com.larkbridge.mac"          # 停止并卸载本次登录服务
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.larkbridge.mac.plist"
 ```
 
-Windows 本次仅前台调试：仓库目录执行 `node .\.local-win-retry.mjs`，仅临时脚本仍在且未运行时可用。输入 `q` 回车或连接满 40 分钟退出并清理脚本。**同一应用切到 Mac 前先停 Windows。**
+- 普通对话直接发文字、图片或普通文件，不需要 `@`。
+- `/new` 新建会话，同时后台总结旧会话并更新 config 旁的用户记忆，最多 50 条，分为偏好、身份和习惯。身份仅来自用户主动说明的稳定角色、背景或身份，随后预连接新会话。总结失败不影响新会话。
+- `/sessions` 按需发送单张卡片，可翻页、查看记录并继续。只显示本次桥接进程、当前绑定用户、当前工作区的会话，重启后列表清空。
+- 入站附件保存到 `<workspace>/lark_file/msg-<随机>/<原文件名>`。当前不使用 Range，单文件必须小于 `100,000,000` 字节。旧 `inbox` 不迁移。
+- 回传文件直接用自然语言说明，可在一轮中回传多个本机常规文件。单文件必须非空且不超过 `30,000,000` 字节。`/send` 用户命令已取消。
+- 每轮有可靠 SDK 用量时，最终回复末尾自动显示 `本消息花费 <数值> credit`。无可靠数据时不估算。
 
-## 快速排错
+## 排障
 
-- 新版可把文字和附件一起发。取文件可说“把刚才那个 PPT 发给我”，也可直接发 `/send 报告.pptx`。
-- 私聊先发 `/new`，收到「会话已重置。」再发「你好」。`unauthorized`：先核对同一应用下本人的 Open ID。Mac 配置在 `~/Library/Application Support/LarkBridgeMac/config.json`，改完重启。
-- `/new` 能用但按钮报 `unsupported_key`：检查已发布菜单的事件 ID 是否精确为 `new_session`，不要选「发送文字消息」。
+- `unauthorized`：确认发送者是当前绑定用户，且消息在本人单聊中。不要输出完整 `open_id`。
+- 普通消息正常但卡片按钮无反应：核对 `card.action.trigger` 是否加入长连接订阅，并创建版本发布。
+- 旧悬浮菜单无反应：本版不再使用 `application.bot.menu_v6`，改为可切换菜单“发送文字”。旧链路证据见 [旧菜单按钮链路诊断](button-diagnosis.md)。
+- 附件未保存：确认入站文件小于 `100,000,000` 字节、应用具备资源权限且本地磁盘正常。当前下载不带 Range。
+- 文件未回传：确认文件存在、可读、为普通文件、非空且不超过 `30,000,000` 字节，并确认回传发生在当前绑定用户的有效轮次。
+- 配置在 `~/Library/Application Support/LarkBridgeMac/config.json`，改后重启 LaunchAgent。不要把配置内容发到聊天或工单。

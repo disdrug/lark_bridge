@@ -5,10 +5,28 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { createBridge } from '../src/bridge.js';
+import { classifyMessage } from '../src/bridge-events.js';
 import { createFeishu } from '../src/feishu.js';
 
 const OWNER_OPEN_ID = 'ou_owner_menu_contract';
 const OTHER_OPEN_ID = 'ou_stranger_menu_contract';
+const MAX_CONTENT_CHARS = 256 * 1024;
+
+function createOwnerBinding(ownerOpenId) {
+  return {
+    getOwnerOpenId() {
+      return ownerOpenId;
+    },
+    async authorizeMessage(event, options = {}) {
+      const result = classifyMessage(
+        event,
+        ownerOpenId,
+        options.maxContentChars ?? MAX_CONTENT_CHARS,
+      );
+      return result.reason ? result : { ...result, ownerOpenId };
+    },
+  };
+}
 
 test('B SDK menu event shape integrates with bridge reset and matches /new feedback', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'lark-bridge-menu-it-'));
@@ -58,7 +76,7 @@ test('B SDK menu event shape integrates with bridge reset and matches /new feedb
   const config = {
     appId: 'cli_9f5343c580712544',
     appSecret: 'synthetic-contract-secret-only',
-    allowedOpenIds: [OWNER_OPEN_ID],
+    allowedOpenIds: [],
     workspace,
     copilotPath: '/synthetic/copilot',
   };
@@ -86,6 +104,7 @@ test('B SDK menu event shape integrates with bridge reset and matches /new feedb
     feishu,
     copilot,
     files,
+    ownerBinding: createOwnerBinding(OWNER_OPEN_ID),
     statePath: path.join(stateDirectory, 'bridge-state.json'),
     statusPath: path.join(stateDirectory, 'status.json'),
   });
@@ -138,7 +157,7 @@ test('B SDK menu event shape integrates with bridge reset and matches /new feedb
     assert.equal(calls.requests[0].data.receive_id, OWNER_OPEN_ID);
     assert.equal(
       calls.requests[0].data.content,
-      JSON.stringify({ text: '已新开对话，上下文已清空' }),
+      JSON.stringify({ text: '已新建会话' }),
     );
 
     calls.events['application.bot.menu_v6'](ownerEvent);

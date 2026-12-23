@@ -98,7 +98,7 @@ export async function createCopilot(config, options = {}) {
     stateDirectory = options.stateDirectory;
   }
 
-  return createCopilotAdapter(config, {
+  const adapterDeps = {
     verifyExecutable: verifyCopilotExecutable,
     createClient: (clientOptions) => new CopilotClient(clientOptions),
     makeRuntimeConnection: (connectionOptions) =>
@@ -110,5 +110,16 @@ export async function createCopilot(config, options = {}) {
       resolveWorkspacePath(workspace, '.', { allowDirectory: true }),
     stateDirectory,
     sourceEnv: process.env,
-  });
+  };
+  for (const key of [
+    'memoryStore',
+    'getMemoryStore',
+    'usageTracker',
+    'onSessionCreated',
+  ]) {
+    if (Object.hasOwn(options, key)) {
+      adapterDeps[key] = options[key];
+    }
+  }
+  return createCopilotAdapter(config, adapterDeps);
 }

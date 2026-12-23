@@ -69,3 +69,7 @@ playwright-report/
 *.swo
 
 # package-lock.json is intentionally tracked as the dependency lock.
+
+# Offline distribution build cache and generated artifacts (never commit).
+.cache/offline-build/
+artifacts/offline/

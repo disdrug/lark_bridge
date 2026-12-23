@@ -20,7 +20,11 @@ import test from 'node:test';
 
 import {
   MAX_FILE_BYTES,
+  MAX_INCOMING_FILE_BYTES,
+  MAX_OUTGOING_FILE_BYTES,
+  isOutgoingPath,
   readOutgoing,
+  resolveOutgoingPath,
   resolveWorkspacePath,
   saveIncoming,
 } from '../src/files.js';
@@ -48,6 +52,14 @@ async function maybeSymlink(t, target, linkPath, type) {
     await symlink(target, linkPath, type);
     return true;
   } catch (error) {
+    if (process.platform === 'win32' && type === 'dir') {
+      try {
+        await symlink(target, linkPath, 'junction');
+        return true;
+      } catch (junctionError) {
+        error = junctionError;
+      }
+    }
     if (['EPERM', 'EACCES', 'ENOSYS'].includes(error?.code)) {
       t.skip(`Symbolic links unavailable: ${error.code}`);
       return false;
@@ -56,8 +68,10 @@ async function maybeSymlink(t, target, linkPath, type) {
   }
 }
 
-test('exports the bidirectional 20 MiB limit', () => {
-  assert.equal(MAX_FILE_BYTES, 20 * 1024 * 1024);
+test('exports separate Feishu upload and non-range download limits', () => {
+  assert.equal(MAX_OUTGOING_FILE_BYTES, 30 * 1000 * 1000);
+  assert.equal(MAX_INCOMING_FILE_BYTES, 100 * 1000 * 1000 - 1);
+  assert.equal(MAX_FILE_BYTES, MAX_OUTGOING_FILE_BYTES);
 });
 
 test('resolveWorkspacePath supports workspace root listing and nested non-hidden files', async (t) => {
@@ -132,7 +146,7 @@ test('resolveWorkspacePath allows only a missing final file in an existing safe 
   );
 });
 
-test('workspace path aliases canonicalize inbox paths for /send and restricted tools', async (t) => {
+test('workspace aliases canonicalize lark_file uploads and outgoing paths', async (t) => {
   const { base } = await createWorkspace(t);
   const realVar = path.join(base, 'private', 'var');
   const realWorkspace = path.join(realVar, 'workspace');
@@ -164,7 +178,7 @@ test('workspace path aliases canonicalize inbox paths for /send and restricted t
     .split(path.sep)
     .join('/');
   const segments = relative.split('/');
-  assert.equal(segments[0], 'inbox');
+  assert.equal(segments[0], 'lark_file');
   assert.match(segments[1], /^msg-/u);
   assert.equal(segments[2], '别名路径报告.xlsx');
 
@@ -172,21 +186,23 @@ test('workspace path aliases canonicalize inbox paths for /send and restricted t
     allowDirectory: true,
   });
   assert.equal(root, canonicalWorkspace);
-  assert.deepEqual(await readdir(root), ['inbox']);
+  assert.deepEqual(await readdir(root), ['lark_file']);
 
-  const inbox = await resolveWorkspacePath(workspaceAlias, 'inbox', {
-    allowDirectory: true,
-  });
-  assert.equal(inbox, path.join(canonicalWorkspace, 'inbox'));
+  const incomingDirectory = await resolveWorkspacePath(
+    workspaceAlias,
+    'lark_file',
+    { allowDirectory: true },
+  );
+  assert.equal(incomingDirectory, path.join(canonicalWorkspace, 'lark_file'));
 
   const messageDirectory = await resolveWorkspacePath(
     workspaceAlias,
-    `inbox/${segments[1]}`,
+    `lark_file/${segments[1]}`,
     { allowDirectory: true },
   );
   assert.equal(
     messageDirectory,
-    path.join(canonicalWorkspace, 'inbox', segments[1]),
+    path.join(canonicalWorkspace, 'lark_file', segments[1]),
   );
 
   const restrictedResolved = await resolveWorkspacePath(
@@ -198,6 +214,12 @@ test('workspace path aliases canonicalize inbox paths for /send and restricted t
   const outgoing = await readOutgoing(workspaceAlias, relative);
   assert.equal(outgoing.fileName, '别名路径报告.xlsx');
   assert.equal(outgoing.data.toString('utf8'), 'alias-safe-content');
+  const absoluteOutgoing = await readOutgoing(workspaceAlias, saved);
+  assert.equal(absoluteOutgoing.data.toString('utf8'), 'alias-safe-content');
+  assert.equal(
+    await resolveOutgoingPath(workspaceAlias, relative),
+    saved,
+  );
 
   await assert.rejects(
     resolveWorkspacePath(
@@ -213,20 +235,23 @@ test('workspace path aliases canonicalize inbox paths for /send and restricted t
       resolveWorkspacePath(workspaceAlias, 'escape-link/outside.txt'),
       /Symbolic links are not allowed/u,
     );
-    await assert.rejects(
-      readOutgoing(workspaceAlias, 'escape-link/outside.txt'),
-      /Symbolic links are not allowed/u,
-    );
+    const followed = await readOutgoing(workspaceAlias, 'escape-link/outside.txt');
+    assert.equal(followed.data.toString('utf8'), 'OUTSIDE_SENTINEL');
   }
 
-  const internalInboxLink = path.join(realWorkspace, 'inbox-link');
-  if (await maybeSymlink(t, inbox, internalInboxLink, 'dir')) {
+  const internalIncomingLink = path.join(realWorkspace, 'lark-file-link');
+  if (await maybeSymlink(t, incomingDirectory, internalIncomingLink, 'dir')) {
     await assert.rejects(
-      resolveWorkspacePath(workspaceAlias, 'inbox-link', {
+      resolveWorkspacePath(workspaceAlias, 'lark-file-link', {
         allowDirectory: true,
       }),
       /Symbolic links are not allowed/u,
     );
+    const followed = await readOutgoing(
+      workspaceAlias,
+      `lark-file-link/${segments[1]}/${segments[2]}`,
+    );
+    assert.equal(followed.data.toString('utf8'), 'alias-safe-content');
   }
 });
 
@@ -289,7 +314,7 @@ test('resolveWorkspacePath rejects sensitive configuration, logs, databases and 
   }
 });
 
-test('saveIncoming writes Chinese Office and ordinary files into fresh inbox directories', async (t) => {
+test('saveIncoming writes Chinese Office and ordinary files into fresh lark_file directories', async (t) => {
   const { workspace, canonicalWorkspace } = await createWorkspace(t);
   const cases = [
     ['季度 预算.xlsx', Buffer.from('xlsx bytes')],
@@ -310,13 +335,14 @@ test('saveIncoming writes Chinese Office and ordinary files into fresh inbox dir
     assert.equal(path.basename(saved), name);
 
     const relative = path.relative(canonicalWorkspace, saved);
+    const portableRelative = relative.split(path.sep).join('/');
     const parts = relative.split(path.sep);
-    assert.equal(parts[0], 'inbox');
+    assert.equal(parts[0], 'lark_file');
     assert.equal(parts.length, 3);
     assert.match(parts[1], /^msg-/u);
     assert.deepEqual(await readFile(saved), content);
     assert.equal(
-      await resolveWorkspacePath(workspace, relative),
+      await resolveWorkspacePath(workspace, portableRelative),
       saved,
     );
   }
@@ -358,30 +384,31 @@ test('saveIncoming sanitizes unsafe names and never overwrites duplicate names',
   assert.equal(await readFile(second, 'utf8'), 'second');
 });
 
-test('saveIncoming under lark_file keeps legacy inbox and original files untouched', async (t) => {
+test('saveIncoming uses lark_file and leaves legacy inbox and existing files untouched', async (t) => {
   const { workspace } = await createWorkspace(t);
-  const fileRoot = path.join(workspace, 'lark_file');
+  const incomingDirectory = path.join(workspace, 'lark_file');
   const legacyFile = path.join(workspace, 'inbox', 'msg-legacy', 'legacy.xlsx');
   const originalFile = path.join(workspace, 'original.txt');
   const existingUpload = path.join(
-    fileRoot,
-    'inbox',
+    incomingDirectory,
     'msg-existing',
     'report.xlsx',
   );
+  const existingRootFile = path.join(incomingDirectory, 'report.xlsx');
   await mkdir(path.dirname(legacyFile), { recursive: true });
   await mkdir(path.dirname(existingUpload), { recursive: true });
   await writeFile(legacyFile, 'legacy bytes');
   await writeFile(originalFile, 'original bytes');
   await writeFile(existingUpload, 'existing upload bytes');
+  await writeFile(existingRootFile, 'existing root bytes');
 
   const first = await saveIncoming(
-    fileRoot,
+    workspace,
     'report.xlsx',
     streamOf('first upload'),
   );
   const second = await saveIncoming(
-    fileRoot,
+    workspace,
     'report.xlsx',
     streamOf('second upload'),
   );
@@ -389,24 +416,29 @@ test('saveIncoming under lark_file keeps legacy inbox and original files untouch
   assert.notEqual(first, second);
   assert.notEqual(first, existingUpload);
   assert.notEqual(second, existingUpload);
+  assert.notEqual(first, existingRootFile);
+  assert.notEqual(second, existingRootFile);
+  const canonicalIncomingDirectory = await realpath(incomingDirectory);
   for (const saved of [first, second]) {
-    assert.equal(path.dirname(path.dirname(saved)), path.join(fileRoot, 'inbox'));
+    assert.equal(path.dirname(path.dirname(saved)), canonicalIncomingDirectory);
     assert.equal(path.basename(path.dirname(saved)).startsWith('msg-'), true);
     assert.equal(path.basename(saved), 'report.xlsx');
   }
   assert.equal(await readFile(first, 'utf8'), 'first upload');
   assert.equal(await readFile(second, 'utf8'), 'second upload');
   assert.equal(await readFile(existingUpload, 'utf8'), 'existing upload bytes');
+  assert.equal(await readFile(existingRootFile, 'utf8'), 'existing root bytes');
   assert.equal(await readFile(legacyFile, 'utf8'), 'legacy bytes');
   assert.equal(await readFile(originalFile, 'utf8'), 'original bytes');
 });
 
-test('file tools reject a symlink lark_file root without touching its target', async (t) => {
+test('saveIncoming rejects a symlink lark_file root while absolute outgoing reads still work', async (t) => {
   const { base, workspace } = await createWorkspace(t);
   const outside = path.join(base, 'outside');
+  const outsideFile = path.join(outside, 'outside.txt');
   const symlinkRoot = path.join(workspace, 'lark_file');
   await mkdir(outside);
-  await writeFile(path.join(outside, 'outside.txt'), 'outside sentinel');
+  await writeFile(outsideFile, 'outside sentinel');
   if (!(await maybeSymlink(t, outside, symlinkRoot, 'dir'))) {
     return;
   }
@@ -416,21 +448,15 @@ test('file tools reject a symlink lark_file root without touching its target', a
     /Invalid workspace/u,
   );
   await assert.rejects(
-    saveIncoming(symlinkRoot, 'blocked.txt', streamOf('blocked')),
-    /Invalid workspace/u,
+    saveIncoming(workspace, 'blocked.txt', streamOf('blocked')),
+    /Invalid lark_file directory/u,
   );
-  await assert.rejects(
-    readOutgoing(symlinkRoot, 'outside.txt'),
-    /Invalid workspace/u,
-  );
+  const outgoing = await readOutgoing(workspace, outsideFile);
+  assert.equal(outgoing.data.toString('utf8'), 'outside sentinel');
   assert.deepEqual(await readdir(outside), ['outside.txt']);
-  assert.equal(
-    await readFile(path.join(outside, 'outside.txt'), 'utf8'),
-    'outside sentinel',
-  );
 });
 
-test('saveIncoming allows sensitive-looking names inside inbox while outgoing rejects them', async (t) => {
+test('saveIncoming and readOutgoing allow sensitive-looking ordinary files', async (t) => {
   const { workspace, canonicalWorkspace } = await createWorkspace(t);
   const saved = await saveIncoming(
     workspace,
@@ -440,26 +466,31 @@ test('saveIncoming allows sensitive-looking names inside inbox while outgoing re
 
   assert.equal(path.basename(saved), 'config.json');
   assert.equal(await readFile(saved, 'utf8'), '{"fake":true}');
-  const relative = path.relative(canonicalWorkspace, saved);
-  await assert.rejects(
-    readOutgoing(workspace, relative),
-    /Protected path is not allowed/u,
-  );
+  const relative = path.relative(canonicalWorkspace, saved).split(path.sep).join('/');
+  assert.equal((await readOutgoing(workspace, relative)).data.toString('utf8'), '{"fake":true}');
+  assert.equal((await readOutgoing(workspace, saved)).data.toString('utf8'), '{"fake":true}');
 });
 
-test('saveIncoming accepts exactly MAX_FILE_BYTES and aborts early above it without residue', async (t) => {
+test('saveIncoming enforces the Feishu non-range download limit without residue', async (t) => {
   const { workspace } = await createWorkspace(t);
+  const exactChunk = Buffer.alloc(1024 * 1024);
+  const exactChunks = Array.from(
+    { length: Math.floor(MAX_INCOMING_FILE_BYTES / exactChunk.length) },
+    () => exactChunk,
+  );
+  const remainder = MAX_INCOMING_FILE_BYTES % exactChunk.length;
+  if (remainder > 0) exactChunks.push(exactChunk.subarray(0, remainder));
   const exactPath = await saveIncoming(
     workspace,
     'exact.bin',
-    Readable.from(
-      Array.from({ length: 20 }, () => Buffer.alloc(1024 * 1024)),
-    ),
+    Readable.from(exactChunks),
   );
-  assert.equal((await lstat(exactPath)).size, MAX_FILE_BYTES);
+  assert.equal((await lstat(exactPath)).size, MAX_INCOMING_FILE_BYTES);
 
   let chunksRequested = 0;
   let returnCalled = false;
+  const chunk = Buffer.alloc(4 * 1024 * 1024);
+  const overflowChunks = Math.floor(MAX_INCOMING_FILE_BYTES / chunk.length) + 1;
   const oversized = {
     [Symbol.asyncIterator]() {
       return {
@@ -467,7 +498,7 @@ test('saveIncoming accepts exactly MAX_FILE_BYTES and aborts early above it with
           chunksRequested += 1;
           return {
             done: false,
-            value: Buffer.alloc(4 * 1024 * 1024),
+            value: chunk,
           };
         },
         async return() {
@@ -478,16 +509,16 @@ test('saveIncoming accepts exactly MAX_FILE_BYTES and aborts early above it with
     },
   };
 
-  const inboxEntriesBefore = await readdir(path.join(workspace, 'inbox'));
+  const incomingEntriesBefore = await readdir(path.join(workspace, 'lark_file'));
   await assert.rejects(
     saveIncoming(workspace, 'oversized.bin', oversized),
     /File too large/u,
   );
-  const inboxEntriesAfter = await readdir(path.join(workspace, 'inbox'));
+  const incomingEntriesAfter = await readdir(path.join(workspace, 'lark_file'));
 
   assert.equal(returnCalled, true);
-  assert.equal(chunksRequested, 6);
-  assert.deepEqual(inboxEntriesAfter, inboxEntriesBefore);
+  assert.equal(chunksRequested, overflowChunks);
+  assert.deepEqual(incomingEntriesAfter, incomingEntriesBefore);
 });
 
 test('saveIncoming cleans partial files and does not leak stream error content', async (t) => {
@@ -507,29 +538,30 @@ test('saveIncoming cleans partial files and does not leak stream error content',
     return true;
   });
 
-  assert.deepEqual(await readdir(path.join(workspace, 'inbox')), []);
+  assert.deepEqual(await readdir(path.join(workspace, 'lark_file')), []);
 });
 
-test('saveIncoming rejects a symlink inbox without writing to its target', async (t) => {
+test('saveIncoming rejects a symlink lark_file directory without writing to its target', async (t) => {
   const { base, workspace } = await createWorkspace(t);
   const outside = path.join(base, 'outside');
   await mkdir(outside);
-  if (!(await maybeSymlink(t, outside, path.join(workspace, 'inbox'), 'dir'))) {
+  if (!(await maybeSymlink(t, outside, path.join(workspace, 'lark_file'), 'dir'))) {
     return;
   }
 
   await assert.rejects(
     saveIncoming(workspace, 'file.txt', streamOf('blocked')),
-    /Invalid inbox directory/u,
+    /Invalid lark_file directory/u,
   );
   assert.deepEqual(await readdir(outside), []);
 });
 
-test('resolveWorkspacePath and readOutgoing reject linked directories and directories', async (t) => {
+test('outgoing paths follow linked directories to readable ordinary files', async (t) => {
   const { base, workspace } = await createWorkspace(t);
   const outside = path.join(base, 'outside');
+  const outsideFile = path.join(outside, 'outside-data.txt');
   await mkdir(outside);
-  await writeFile(path.join(outside, 'outside-data.txt'), 'OUTSIDE_SENTINEL');
+  await writeFile(outsideFile, 'OUTSIDE_SENTINEL');
   await mkdir(path.join(workspace, 'real-dir'));
 
   if (!(await maybeSymlink(t, outside, path.join(workspace, 'linked-dir'), 'dir'))) {
@@ -540,30 +572,32 @@ test('resolveWorkspacePath and readOutgoing reject linked directories and direct
     resolveWorkspacePath(workspace, 'linked-dir/outside-data.txt'),
     /Symbolic links are not allowed/u,
   );
-  await assert.rejects(
-    readOutgoing(workspace, 'linked-dir/outside-data.txt'),
-    /Symbolic links are not allowed/u,
+  const relative = await readOutgoing(workspace, 'linked-dir/outside-data.txt');
+  assert.equal(relative.data.toString('utf8'), 'OUTSIDE_SENTINEL');
+  const absolute = await readOutgoing(
+    workspace,
+    path.join(workspace, 'linked-dir', 'outside-data.txt'),
   );
+  assert.equal(absolute.data.toString('utf8'), 'OUTSIDE_SENTINEL');
   await assert.rejects(
     readOutgoing(workspace, 'real-dir'),
     /Directory path is not allowed/u,
   );
+  await assert.rejects(
+    readOutgoing(workspace, path.join(workspace, 'real-dir')),
+    /Directory path is not allowed/u,
+  );
 });
 
-test('resolveWorkspacePath and readOutgoing reject symbolic file links', async (t) => {
+test('resolveWorkspacePath rejects symbolic file links while readOutgoing follows them', async (t) => {
   const { base, workspace } = await createWorkspace(t);
   const outside = path.join(base, 'outside');
+  const outsideFile = path.join(outside, 'outside-data.txt');
+  const linkedFile = path.join(workspace, 'linked.txt');
   await mkdir(outside);
-  await writeFile(path.join(outside, 'outside-data.txt'), 'OUTSIDE_SENTINEL');
+  await writeFile(outsideFile, 'OUTSIDE_SENTINEL');
 
-  if (
-    !(await maybeSymlink(
-      t,
-      path.join(outside, 'outside-data.txt'),
-      path.join(workspace, 'linked.txt'),
-      'file',
-    ))
-  ) {
+  if (!(await maybeSymlink(t, outsideFile, linkedFile, 'file'))) {
     return;
   }
 
@@ -571,13 +605,14 @@ test('resolveWorkspacePath and readOutgoing reject symbolic file links', async (
     resolveWorkspacePath(workspace, 'linked.txt'),
     /Symbolic links are not allowed/u,
   );
-  await assert.rejects(
-    readOutgoing(workspace, 'linked.txt'),
-    /Symbolic links are not allowed/u,
-  );
+  for (const candidate of ['linked.txt', linkedFile]) {
+    const result = await readOutgoing(workspace, candidate);
+    assert.equal(result.fileName, 'linked.txt');
+    assert.equal(result.data.toString('utf8'), 'OUTSIDE_SENTINEL');
+  }
 });
 
-test('readOutgoing returns exact Buffer data for a normal nested file', async (t) => {
+test('readOutgoing returns exact Buffer data for relative and absolute paths', async (t) => {
   const { workspace, canonicalWorkspace } = await createWorkspace(t);
   await mkdir(path.join(workspace, '交付 文件'));
   const content = Buffer.from([0, 10, 20, 30, 255, 128, 1, 2, 3]);
@@ -585,75 +620,148 @@ test('readOutgoing returns exact Buffer data for a normal nested file', async (t
   const filePath = path.join(workspace, '交付 文件', fileName);
   await writeFile(filePath, content);
 
-  const result = await readOutgoing(workspace, '交付 文件/最终 结果.pptx');
-  assert.equal(result.fileName, fileName);
-  assert.ok(Buffer.isBuffer(result.data));
-  assert.deepEqual(result.data, content);
-  assert.equal(
-    createHash('sha256').update(result.data).digest('hex'),
-    createHash('sha256').update(content).digest('hex'),
-  );
+  for (const candidate of ['交付 文件/最终 结果.pptx', filePath]) {
+    const result = await readOutgoing(workspace, candidate);
+    assert.equal(result.fileName, fileName);
+    assert.ok(Buffer.isBuffer(result.data));
+    assert.deepEqual(result.data, content);
+    assert.equal(
+      createHash('sha256').update(result.data).digest('hex'),
+      createHash('sha256').update(content).digest('hex'),
+    );
+  }
   assert.equal(
     await resolveWorkspacePath(workspace, '交付 文件/最终 结果.pptx'),
     path.join(canonicalWorkspace, '交付 文件', fileName),
   );
+  assert.equal(
+    await resolveOutgoingPath(workspace, filePath),
+    await realpath(filePath),
+  );
 });
 
-test('readOutgoing rejects hidden, sensitive, traversal and oversized files', async (t) => {
-  const { workspace } = await createWorkspace(t);
-  await writeFile(path.join(workspace, '.env'), 'FAKE_SENTINEL');
-  await writeFile(path.join(workspace, 'config.json'), '{"fake":true}');
-  await writeFile(path.join(workspace, 'audit.log'), 'fake log');
-  await mkdir(path.join(workspace, 'state'));
-  await writeFile(path.join(workspace, 'state', 'job.json'), '{}');
-  const oversized = path.join(workspace, 'oversized.bin');
-  await writeFile(oversized, '');
-  await truncate(oversized, MAX_FILE_BYTES + 1);
-
-  const rejected = [
-    '.env',
-    '.hidden',
-    'config.json',
-    'audit.log',
-    'state/job.json',
-    '../outside.txt',
-    '%2e%2e%2foutside.txt',
-    path.join(workspace, 'clover.txt'),
+test('readOutgoing accepts hidden, sensitive-looking and outside ordinary files', async (t) => {
+  const { base, workspace } = await createWorkspace(t);
+  const files = [
+    ['.env', 'FAKE_SENTINEL'],
+    ['config.json', '{"fake":true}'],
+    ['audit.log', 'fake log'],
+    [path.join('state', 'job.json'), '{}'],
   ];
-
-  for (const candidate of rejected) {
-    await assert.rejects(readOutgoing(workspace, candidate), candidate);
+  for (const [relative, content] of files) {
+    const filePath = path.join(workspace, relative);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, content);
+    assert.equal((await readOutgoing(workspace, relative)).data.toString('utf8'), content);
+    assert.equal((await readOutgoing(workspace, filePath)).data.toString('utf8'), content);
   }
 
-  await assert.rejects(readOutgoing(workspace, 'oversized.bin'), /File too large/u);
+  const outsideFile = path.join(base, 'outside.txt');
+  await writeFile(outsideFile, 'OUTSIDE_SENTINEL');
+  const outside = await readOutgoing(workspace, outsideFile);
+  assert.equal(outside.fileName, 'outside.txt');
+  assert.equal(outside.data.toString('utf8'), 'OUTSIDE_SENTINEL');
+
+  await assert.rejects(
+    resolveWorkspacePath(workspace, 'config.json'),
+    /Protected path is not allowed/u,
+  );
 });
 
-test('readOutgoing accepts exactly MAX_FILE_BYTES', async (t) => {
+test('isOutgoingPath and resolveOutgoingPath support absolute and workspace-relative paths', async (t) => {
+  const { base, workspace } = await createWorkspace(t);
+  const relativePath = path.join(workspace, 'nested', 'report.txt');
+  const outsidePath = path.join(base, 'outside.txt');
+  await mkdir(path.dirname(relativePath));
+  await writeFile(relativePath, 'report');
+  await writeFile(outsidePath, 'outside');
+
+  assert.equal(isOutgoingPath(path.join(workspace, 'report.txt')), true);
+  assert.equal(isOutgoingPath('nested/config.json'), true);
+  assert.equal(isOutgoingPath(relativePath), true);
+  assert.equal(isOutgoingPath(outsidePath), true);
+  assert.equal(isOutgoingPath('../outside.txt'), false);
+  assert.equal(isOutgoingPath('nested/../../outside.txt'), false);
+  assert.equal(isOutgoingPath(''), false);
+  assert.equal(isOutgoingPath(123), false);
+  assert.equal(isOutgoingPath('bad\u0000path'), false);
+  assert.equal(isOutgoingPath(path.join(workspace, 'nested') + path.sep), false);
+
+  assert.equal(
+    await resolveOutgoingPath(workspace, 'nested/report.txt'),
+    await realpath(relativePath),
+  );
+  assert.equal(
+    await resolveOutgoingPath(workspace, relativePath),
+    await realpath(relativePath),
+  );
+  assert.equal(await resolveOutgoingPath(workspace, outsidePath), await realpath(outsidePath));
+  await assert.rejects(
+    resolveOutgoingPath(workspace, 'nested/missing.txt'),
+    /Path not found/u,
+  );
+});
+
+test('readOutgoing rejects traversal, missing paths, invalid input and oversized files', async (t) => {
+  const { base, workspace } = await createWorkspace(t);
+  const outsideFile = path.join(base, 'outside.txt');
+  const missing = path.join(base, 'missing.txt');
+  const oversized = path.join(workspace, 'oversized.bin');
+  await writeFile(outsideFile, 'outside');
+  await writeFile(oversized, '');
+  await truncate(oversized, MAX_OUTGOING_FILE_BYTES + 1);
+
+  await assert.rejects(
+    readOutgoing(workspace, '../outside.txt'),
+    /Path traversal is not allowed/u,
+  );
+  await assert.rejects(
+    readOutgoing(workspace, missing),
+    /Path not found/u,
+  );
+  await assert.rejects(
+    readOutgoing(workspace, 'missing.txt'),
+    /Path not found/u,
+  );
+  await assert.rejects(
+    readOutgoing(workspace, 'bad\u0000path'),
+    /Invalid path/u,
+  );
+  await assert.rejects(
+    readOutgoing(workspace, 'oversized.bin'),
+    /File too large/u,
+  );
+  await assert.rejects(
+    readOutgoing(workspace, oversized),
+    /File too large/u,
+  );
+
+  const absoluteOutside = await readOutgoing(workspace, outsideFile);
+  assert.equal(absoluteOutside.data.toString('utf8'), 'outside');
+});
+
+test('readOutgoing accepts the maximum Feishu upload size', async (t) => {
   const { workspace } = await createWorkspace(t);
   const filePath = path.join(workspace, 'exact.bin');
-  const content = Buffer.alloc(MAX_FILE_BYTES, 0x5a);
+  const content = Buffer.alloc(MAX_OUTGOING_FILE_BYTES, 0x5a);
   await writeFile(filePath, content);
 
   const result = await readOutgoing(workspace, 'exact.bin');
   assert.equal(result.fileName, 'exact.bin');
-  assert.equal(result.data.length, MAX_FILE_BYTES);
+  assert.equal(result.data.length, MAX_OUTGOING_FILE_BYTES);
   assert.equal(result.data[0], 0x5a);
   assert.equal(result.data.at(-1), 0x5a);
 });
 
-test('readOutgoing rejects hard-linked files', async (t) => {
+test('readOutgoing accepts hard-linked files by relative and absolute path', async (t) => {
   const { workspace } = await createWorkspace(t);
   const original = path.join(workspace, 'original.txt');
   const alias = path.join(workspace, 'alias.txt');
   await writeFile(original, 'hard-link sentinel');
   await link(original, alias);
 
-  await assert.rejects(
-    readOutgoing(workspace, 'alias.txt'),
-    /Hard links are not allowed/u,
-  );
-  await assert.rejects(
-    readOutgoing(workspace, 'original.txt'),
-    /Hard links are not allowed/u,
-  );
+  for (const candidate of ['alias.txt', alias, 'original.txt', original]) {
+    const result = await readOutgoing(workspace, candidate);
+    assert.equal(result.data.toString('utf8'), 'hard-link sentinel');
+  }
 });
