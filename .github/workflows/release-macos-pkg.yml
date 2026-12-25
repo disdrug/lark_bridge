@@ -586,13 +586,15 @@ jobs:
           const directories = configModule.getBridgeDirectories(smokeHome);
           assert.equal(directories.homeDir, smokeHome);
           assert.ok(directories.appSupportDir.startsWith(smokeHome));
+          const syntheticRawConfig = {
+            appId: "cli_synthetic_smoke",
+            appSecret: "synthetic_secret_smoke_value",
+            allowedOpenIds: [],
+            workspaceEnabled: false,
+            copilotPath: path.join(smokeHome, "external-bin", "copilot"),
+          };
           const syntheticConfig = configModule.validateConfig(
-            {
-              appId: "cli_synthetic_smoke",
-              appSecret: "synthetic_secret_smoke_value",
-              workspaceEnabled: false,
-              copilotPath: path.join(smokeHome, "external-bin", "copilot"),
-            },
+            syntheticRawConfig,
             {
               homeDir: smokeHome,
               appSupportDir: directories.appSupportDir,
@@ -623,11 +625,21 @@ jobs:
           });
           assert.equal(path.isAbsolute(ownerPath), true);
           assert.ok(ownerPath.startsWith(stateDirectory));
+          const ownerConfigDirectory = path.join(smokeHome, "owner-smoke-config");
+          const ownerConfigPath = path.join(ownerConfigDirectory, "config.json");
+          await mkdir(ownerConfigDirectory, { recursive: true, mode: 0o700 });
+          await writeFile(
+            ownerConfigPath,
+            JSON.stringify(syntheticRawConfig, null, 2) + "\n",
+            { encoding: "utf8", mode: 0o600 },
+          );
           const ownerStore = ownerModule.createOwnerBinding({
-            config: { appId: "cli_synthetic_smoke", allowedOpenIds: [] },
+            config: syntheticConfig,
+            configPath: ownerConfigPath,
             stateDirectory,
           });
           assert.equal(typeof ownerStore.load, "function");
+          assert.equal(await ownerStore.load(), null);
 
           await assert.rejects(access(path.join(directories.appSupportDir, "config.json")));
           process.stdout.write(
