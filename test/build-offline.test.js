@@ -220,7 +220,7 @@ async function createRepositoryFixture() {
   return fixture;
 }
 
-test("package, lockfile, README, and downloader share the 0.1.3 release version", async () => {
+test("package, lockfile, downloader, and README share the 0.1.3 local arm64 release version", async () => {
   const packageJson = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package.json"), "utf8"));
   const lock = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package-lock.json"), "utf8"));
   const version = packageJson.version;
@@ -228,29 +228,19 @@ test("package, lockfile, README, and downloader share the 0.1.3 release version"
   assert.equal(lock.version, version);
   assert.equal(lock.packages[""].version, version);
 
-  const downloaderBytes = await fsp.readFile(
+  const downloader = await fsp.readFile(
     path.join(REPO_ROOT_FROM_TEST, "scripts", "download-pkg.sh"),
+    "utf8",
   );
-  const downloader = downloaderBytes.toString("utf8");
   assert.ok(downloader.includes(`RELEASE_TAG="v${version}"`));
   assert.ok(downloader.includes(`RELEASE_VERSION="${version}"`));
 
   const readme = await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "README.md"), "utf8");
-  assert.ok(readme.startsWith(`# LarkBridge for Mac ${version}`));
+  assert.ok(readme.includes(version), "README is missing the current version");
   assert.ok(
-    readme.includes(
-      `https://github.com/disdrug/lark_bridge/releases/download/v${version}/download-pkg.sh`,
-    ),
+    readme.includes(`LarkBridge-${version}-macos-arm64.pkg`),
+    "README is missing the local arm64 PKG name",
   );
-  for (const asset of [
-    `LarkBridge-${version}-macos-arm64.pkg`,
-    `LarkBridge-${version}-macos-x64.pkg`,
-    `lark-bridge-mac-${version}-macos-arm64.zip`,
-    `lark-bridge-mac-${version}-macos-x64.zip`,
-  ]) {
-    assert.ok(readme.includes(asset), `README is missing ${asset}`);
-  }
-  assert.ok(readme.includes(`'${sha256(downloaderBytes)}'`), "README downloader pin is stale");
 });
 
 test("offline builder creates deterministic arm64 and x64 archives with strict whitelist and manifest", async () => {

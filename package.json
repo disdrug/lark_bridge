@@ -12,7 +12,9 @@
     "start": "node src/index.js",
     "test": "node --import ./scripts/prepare-test-env.mjs --test",
     "test:offline-build": "node --test test/build-offline.test.js",
-    "build:offline": "node scripts/build-offline.js"
+    "build:offline": "node scripts/build-offline.js",
+    "test:build-mac-local": "node --test test/build-mac-local.test.js",
+    "build:mac-local": "bash scripts/build-mac-local.sh"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.78.0",

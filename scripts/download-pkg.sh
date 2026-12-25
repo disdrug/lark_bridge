@@ -42,7 +42,7 @@ usage() {
   cat <<'EOF'
 用法：download-pkg.sh [--download-only]
 
-下载并校验 LarkBridge for Mac v0.1.3 内测 PKG，然后打开 macOS 系统安装器。
+下载并校验 LarkBridge for Mac v0.1.3 Apple Silicon 内测 PKG，然后打开 macOS 系统安装器。
 
 选项：
   --download-only  仅下载并校验 PKG，不打开系统安装器
@@ -89,26 +89,22 @@ esac
 downloads_dir="${HOME}/Downloads"
 
 machine=$(uname -m)
-package_arch=""
+package_arch="arm64"
 arch_description=""
 case "$machine" in
   arm64)
-    package_arch="arm64"
     arch_description="Apple Silicon"
     ;;
   x86_64)
     proc_translated=$(sysctl -in sysctl.proc_translated 2>/dev/null || true)
     if [ "$proc_translated" = "1" ]; then
-      package_arch="arm64"
       arch_description="Apple Silicon（通过 Rosetta 运行）"
     else
       arm64_hardware=$(sysctl -in hw.optional.arm64 2>/dev/null || true)
       if [ "$arm64_hardware" = "1" ]; then
-        package_arch="arm64"
         arch_description="Apple Silicon"
       else
-        package_arch="x64"
-        arch_description="Intel Mac"
+        fail "download-pkg.sh 仅支持 Apple Silicon M 系列，不支持 Intel Mac"
       fi
     fi
     ;;
@@ -152,7 +148,7 @@ download_file() {
     --output "$download_output" \
     --write-out '%{http_code}\n%{url_effective}\n' \
     "$download_url" >"$download_trace"; then
-    printf '错误：下载%s失败，请检查网络、GitHub 可用性或重定向状态\n' "$download_label" >&2
+    printf '错误：下载%s失败。当前版本 v%s 可能尚未发布；请检查网络，或优先使用本地 Mac 构建的 PKG。\n' "$download_label" "$RELEASE_VERSION" >&2
     return 1
   fi
 

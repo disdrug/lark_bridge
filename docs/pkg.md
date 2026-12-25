@@ -1,60 +1,59 @@
-# LarkBridge macOS 内测 PKG 构建与分发
+# LarkBridge macOS arm64 本机 PKG 构建与验收
 
-- 产品版本：由项目根 `package.json` 的 `version` 决定，当前为 `0.1.2`
-- 目标架构：macOS `arm64` 与 `x64`
-- 分发范围：无 Developer ID 的组织内测预发布
+- 产品版本：由根目录 `package.json` 决定，当前为 `0.1.3`
+- 目标架构：仅 Apple Silicon M 系列原生 `arm64`
+- 分发范围：Mac 本机未签名内部包；当前没有 `v0.1.3` Release 或下载资产
 - 构建工具：Apple 原生 `pkgbuild`、`productbuild`、`pkgutil`、`lipo`、`plutil`、`ditto`、`shasum`
-- 生成器入口：`bash scripts/build-pkg.sh arm64` 或 `bash scripts/build-pkg.sh x64`
-- 获取方式：从 [v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的 PKG；若尚未列出资产，使用源码安装。修复 `src/config.js` 打包漏项前生成的 ZIP/PKG 均不合格，不得分发或作为升级输入。
+- 本机统一入口：`npm run build:mac-local`（等价 `bash scripts/build-mac-local.sh`），不接受构建参数
+- 默认输出：`artifacts/macos-arm64/<version>/`；重复构建使用 `<version>-2/`、`<version>-3/` 等新目录
+- 执行位置：`Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge`，以 Apple Silicon 原生 macOS 执行
+
+现行约束以 [仓库执行约定](../AGENTS.md) 为准：Git 仅同步代码，不使用 GitHub Actions 或托管 runner，不构建、测试或发布 Intel `x64` 包。默认构建不发布、不安装、不打开应用，也不影响现有服务。
 
 ## 1. 构建接口与产物
 
-命令必须在 macOS 上、项目根目录执行，且对应离线 ZIP 已经生成。
+在 Apple Silicon 原生 arm64 Terminal 的仓库根目录直接执行，不需要额外确认或转交其他会话：
 
 ```bash
-bash scripts/build-pkg.sh arm64
-bash scripts/build-pkg.sh x64
+npm run build:mac-local
+# 等价入口
+bash scripts/build-mac-local.sh
 ```
 
-输入文件固定为：
+脚本不接受构建参数，只支持 `--help`。它先确认是 Apple Silicon 原生 `arm64`，然后在临时工作目录中依次运行：
+
+```bash
+node scripts/build-offline.js --arch arm64 --output <temp-offline> --cache .cache/offline-build
+bash <temp-pkg-repo>/scripts/build-pkg.sh arm64
+```
+
+因此不需要手工运行 `npm run build:offline` 或 `bash scripts/build-pkg.sh`，也不会在仓库的 `artifacts/offline/`、`artifacts/pkg/` 留下中间物。`.cache/offline-build/` 仅保存已校验的下载和 npm 缓存。
+
+首次输出到：
 
 ```text
-artifacts/offline/lark-bridge-mac-<version>-macos-<arch>.zip
-artifacts/offline/lark-bridge-mac-<version>-macos-<arch>.zip.sha256
+artifacts/macos-arm64/0.1.3/LarkBridge-0.1.3-macos-arm64.pkg
+artifacts/macos-arm64/0.1.3/LarkBridge-0.1.3-macos-arm64.pkg.sha256
 ```
 
-输出文件固定为：
-
-```text
-artifacts/pkg/LarkBridge-<version>-macos-arm64.pkg
-artifacts/pkg/LarkBridge-<version>-macos-arm64.pkg.sha256
-artifacts/pkg/LarkBridge-<version>-macos-x64.pkg
-artifacts/pkg/LarkBridge-<version>-macos-x64.pkg.sha256
-```
-
-当前 `0.1.2` 的实际文件名是：
-
-```text
-artifacts/pkg/LarkBridge-0.1.2-macos-arm64.pkg
-artifacts/pkg/LarkBridge-0.1.2-macos-x64.pkg
-```
-
-`.pkg.sha256` 只有一行，格式为 `<64 位小写 SHA-256><两个空格><PKG 文件名>`。生成器先在 `artifacts/pkg/` 下建立私有临时目录，完成构建和哈希计算后再移动到最终文件名。构建失败时不会删除已有正式产物，退出时也不会留下 `.pkg-build.*` 临时目录。
+已有同版本目录时，脚本创建 `artifacts/macos-arm64/0.1.3-2/`、`0.1.3-3/` 等新目录，只在新目录通过全部检查后写入上述两个文件，不覆盖旧构建。`.pkg.sha256` 只有一行，格式为 `<64 位小写 SHA-256><两个空格><PKG 文件名>`；构建失败或后置校验失败时不会发布未完成的 PKG。
 
 ## 2. 输入与架构审核
 
 生成器不会直接信任请求参数或 ZIP 文件名，构建前依次执行以下检查。
 
-1. 从 `package.json` 读取并验证语义版本，拼接输入和输出文件名。
+1. 从 `package.json` 读取并验证语义版本，拼接输入和输出文件名；`package-lock.json` 的版本必须与 `package.json` 一致。
 2. 精确解析离线 ZIP 的 `.sha256`，要求 64 位十六进制、两个空格和预期文件名，再运行 `shasum -a 256 -c`。
 3. 使用 `ditto -x -k` 解包，要求唯一顶层目录为 `LarkBridge`。
 4. 拒绝符号链接、设备、套接字等非普通文件，并拒绝 `._*`、`.AppleDouble`、`.DS_Store`、`__MACOSX` 等 AppleDouble 或 Finder 元数据。
-5. 校验 `SHA256SUMS` 的每一行，使用固定位置解析 64 位小写哈希、两个空格和完整相对路径。路径允许空格，拒绝绝对路径、反斜杠和 `..` 路径段。该校验不依赖 `NF == 2`，也不使用 BSD awk 兼容性不稳定的区间量词。
+5. 校验 `SHA256SUMS` 的每一行，使用固定位置解析 64 位小写哈希、两个空格和完整相对路径；拒绝绝对路径、反斜杠和 `..` 路径段。
 6. 运行 `shasum -a 256 -c SHA256SUMS`，核对完整载荷。
-7. 核对 `offline-manifest.json`、载荷内 `package.json` 和仓库 `package.json` 的版本一致，manifest 架构与命令参数一致。
-8. 使用 `lipo -archs` 核对 `runtime/bin/node` 的真实 Mach-O 架构，`arm64` 只接受 `arm64`，`x64` 只接受 `x86_64`。ZIP 与 PKG 不包含 `runtime/bin/copilot`。
+7. 核对 `offline-manifest.json`、载荷内 `package.json` 和仓库 `package.json` 的版本一致，manifest 架构必须为 `arm64`。
+8. 使用 `lipo -archs` 核对 `runtime/bin/node` 只支持 `arm64`；ZIP 与 PKG 均不得包含 `runtime/bin/copilot`。
 9. 确认官方 ZIP 中的 `scripts/lib/select-node.sh` 存在且导出 `resolve_larkbridge_node`，并确认 `scripts/install-mac.sh` 继续引用该文件。
-10. 确认载荷包含运行时 `src/config.js` 和核心 `src/` 入口；缺少任一必需文件立即失败。此前缺 `src/config.js` 的候选不得继续构建、分发或作为输入。
+10. 确认载荷包含运行时 `src/config.js` 和核心 `src/` 入口；缺少任一必需文件立即失败。此前缺 `src/config.js` 的候选不得继续构建、分发或安装。
+
+不要向 `build-pkg.sh` 传入 `x64`，也不要直接用旧的 Intel ZIP 作为输入。
 
 ## 3. .app 载荷布局与配置入口
 
@@ -176,11 +175,11 @@ productbuild
 | 任意卷安装 | 禁用 |
 | 自定义选择界面 | 禁用 |
 | Installer JavaScript | 禁用 |
-| 目标架构 | `arm64` 或 `x86_64`，与输入 ZIP 一致 |
+| 目标架构 | 仅 `arm64`，与输入 arm64 ZIP 一致 |
 | 包标识 | `com.larkbridge.mac.pkg` |
 | 版本 | 来自 `package.json` |
 
-同一 `com.larkbridge.mac.pkg` 标识和递增版本使 Installer 将后续包识别为升级。当前 0.1.2 PKG 为未签名内测包，生成器不调用 `productsign`、`codesign` 或 `notarytool`。
+同一 `com.larkbridge.mac.pkg` 标识和递增版本使 Installer 将后续包识别为升级。当前内部 arm64 PKG 为未签名包，生成器不调用 `productsign`、`codesign` 或 `notarytool`，也不发布。
 
 ### 4.4 用户态升级与首次配置
 
@@ -226,66 +225,63 @@ sudo /usr/sbin/pkgutil --forget com.larkbridge.mac.pkg
 
 只移除系统 app 不会删除用户配置或用户 LaunchAgent。只运行用户态卸载脚本也不会移除 `/Applications/LarkBridge.app` 或安装收据。
 
-## 5. 未签名内测分发与 Gatekeeper
+## 5. 未签名内部交付与 Gatekeeper
 
-当前发布物没有 Developer ID Installer 签名，也没有 Apple 公证或 staple。`pkgutil --check-signature` 应显示 `Status: no signature`。同名 `.pkg.sha256` 只能证明下载内容与发布附件一致，不能证明发布者拥有 Apple 开发者身份。
+当前本机生成的 PKG 没有 Developer ID Installer 签名，也没有 Apple 公证或 staple。`pkgutil --check-signature` 应显示 `Status: no signature`。同名 `.pkg.sha256` 只能证明本地文件内容与 sidecar 一致，不能证明发布者拥有 Apple 开发者身份。
 
-建议由 GitHub Release 附带并在校验后打开系统 Installer 的辅助脚本分发。辅助脚本、PKG 与 sidecar 由同一 workflow 发布。用户应确认下载来源为企业指定的 GitHub Release 地址。不要通过删除 `com.apple.quarantine`、关闭 Gatekeeper 或运行 `spctl --master-disable` 绕过系统保护。若 macOS 拒绝未签名安装包，应按系统提示在“隐私与安全性”中由用户明确确认，或由 IT 通过受管渠道部署。
+`0.1.3` 尚无真实 Release 或下载资产。`scripts/download-pkg.sh` 仅保留为历史或未来真实发布时的可选下载通道，沿用原版本约定并拒绝 Intel；当前 README 不提供未发布包的下载 URL、过期脚本摘要或旧式一键命令。不要通过删除 `com.apple.quarantine`、关闭 Gatekeeper 或运行 `spctl --master-disable` 绕过系统保护。
 
-## 6. GitHub Actions 接口
+## 6. 本机构建边界
 
-`.github/workflows/release-macos-pkg.yml` 按架构矩阵执行以下顺序：
+- 只在 `Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge` 本机、Apple Silicon 原生 macOS 执行构建与校验。
+- 旧 GitHub Actions workflow 已移除；不要恢复或触发 Actions，不使用托管 runner，也不等待远端发布任务。
+- Git 只用于代码同步。不要提交缓存、`artifacts/`、安装包、sidecar 或本地配置，也不要默认提交、推送、打 tag 或创建 Release。
+- 默认构建不发布、不安装、不打开 `/Applications/LarkBridge.app`、不调用 `install-mac.sh`、不操作 LaunchAgent，也不重启现有服务。
+- 用户已在该 Mac 本机时直接运行 `npm run build:mac-local`；仅接手已有“更新 lark_bridge”会话时需要协调者取得用户授权后直派，普通构建无须等待或经由其他会话。
 
-1. 在真实 macOS runner 生成匹配架构的离线 ZIP。
-2. 在相同架构 runner 执行 `bash scripts/build-pkg.sh "$ARCH"`。
-3. 检查 `artifacts/pkg/LarkBridge-${VERSION}-macos-${ARCH}.pkg`。
-4. 检查未签名状态、展开后的包结构、唯一 `Applications/LarkBridge.app`、载荷根目录 `Contents/Resources/LarkBridge`、PKG 内没有任何系统安装脚本、Mach-O 架构和内部 `SHA256SUMS`。
-5. 上传 PKG、`.pkg.sha256`、元数据和辅助下载脚本，发布为 GitHub prerelease，不标记 latest。
+## 7. 校验清单
 
-生成器已经写入 `.pkg.sha256`，workflow 可能还会在后续步骤重新生成并校验同名 sidecar。两者格式保持一致。若后续 workflow 调整，必须保持 `scripts/build-pkg.sh <arm64|x64>` 的单参数接口、`artifacts/pkg/` 输出目录、`LarkBridge-<version>-macos-<arch>.pkg` 文件名、`Contents/Resources/LarkBridge` 载荷根目录和无 root 安装脚本的约束。
+### 7.1 构建与只读 smoke
 
-## 7. 验证清单
-
-非 macOS 上的自动测试使用假 `ditto`、`plutil`、`lipo`、`pkgbuild`、`pkgutil`、`productbuild` 命令验证生成器逻辑。以下项目仍必须在真实 macOS 构建机和安装机执行。
-
-### 7.1 构建机
+在仓库根目录执行：
 
 ```bash
-node --test test/build-pkg.test.js
-bash -n scripts/build-pkg.sh
-bash scripts/build-pkg.sh arm64
-# 在 Intel runner 或支持 x64 交叉构建的 macOS 构建机：
-bash scripts/build-pkg.sh x64
+npm run build:mac-local
 ```
 
-任务完成标准如下：
+入口会在临时工作目录自动完成并校验：sidecar 单行格式与 SHA-256、`pkgutil --expand-full` 后唯一 `Applications/LarkBridge.app`、必需运行时文件与执行权限、manifest/包内版本、`runtime/bin/node` 仅含 `arm64` 且版本为 `26.15.1`、载荷根 `Contents/Resources/LarkBridge` 含 `src/config.js` 与核心入口。随后它用隔离的临时 `HOME`、`TMPDIR`、XDG 目录和 `COPILOT_HOME`，以随包 Node 导入 `src/index.js` 并确认导出 `main`；该 smoke 不读写当前用户配置，也不启动服务。
 
-- 两个架构的 PKG 和 `.pkg.sha256` 名称、版本、哈希正确。
-- `pkgutil --check-signature` 明确显示 `Status: no signature`。
-- `pkgutil --expand-full` 后没有 Scripts 目录或任何系统安装脚本。
-- 系统载荷只出现在 `/Applications/LarkBridge.app`，没有 `Users/`、LaunchAgent 或配置文件。
-- 载荷根为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`，且包含运行时 `src/config.js`。
-- `runtime/bin/node` 的 `lipo -archs` 匹配 `arm64` 或 `x86_64`，载荷中不存在 `runtime/bin/copilot`。
-- 在载荷根运行 `shasum -a 256 -c SHA256SUMS` 全部通过。
+入口成功后会打印实际输出目录。需要独立复核签名状态和 sidecar 时，使用该目录（首次为 `artifacts/macos-arm64/0.1.3/`）：
 
-### 7.2 目标 Mac
+```bash
+cd artifacts/macos-arm64/0.1.3
+shasum -a 256 -c LarkBridge-0.1.3-macos-arm64.pkg.sha256
+pkgutil --check-signature LarkBridge-0.1.3-macos-arm64.pkg
+```
 
-至少各在一台 arm64 和 x64 Mac 上验证以下状态。
+任务完成标准：
+
+- 本次输出目录只含当前版本的 `arm64` PKG 和 `.pkg.sha256`，`shasum -a 256 -c` 通过。
+- `pkgutil --check-signature` 明确显示 `Status: no signature`；不得描述为已签名、已公证或可公开下载。
+- 入口全部校验通过，且没有运行 `install-mac.sh`、打开 `/Applications/LarkBridge.app`、修改 LaunchAgent 或影响现有服务。
+- 不运行会连带构建或测试 Intel 的命令；历史双架构结果不作为当前 `0.1.3` arm64 交付证明。
+
+### 7.2 安装或升级验收（仅用户明确授权后）
+
+默认构建不进入以下步骤。只有用户明确要求安装或升级时，才先在仓库外 `0700` 私有目录备份配置目录、LaunchAgent、现有 app 或上一版已验收 PKG，以及用户要求保留的工作区。
 
 1. 校验 `.pkg.sha256` 后打开 PKG，按系统 Installer 流程确认安装。
 2. 核对 `/Applications/LarkBridge.app` 属于 `root:wheel`，bundle 中没有 `config.json`、密钥、Copilot 登录文件或用户工作区。
 3. 核对安装收据 `pkgutil --pkg-info com.larkbridge.mac.pkg` 的标识和版本。
 4. 已有配置用户安装 PKG 后，确认系统安装阶段没有修改现有 `config.json`、用户状态或 LaunchAgent，也没有执行系统安装脚本。
 5. 在同一个普通用户会话执行 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade`，确认配置不重复输入，升级后只运行一个新版服务，记忆、状态、工作区和附件仍在原路径。
-6. 已有配置用户直接打开 `/Applications/LarkBridge.app`，确认终端窗口打开后自动关闭，没有重新询问 Copilot 登录或飞书凭据，配置保留且 LaunchAgent 被更新并重启。
-7. 新用户安装 PKG 后直接打开 `/Applications/LarkBridge.app`，确认以普通用户身份初始化，完成 Copilot 登录检查和隐藏凭据输入。
-8. 未配置用户仅安装 PKG 时，确认系统安装阶段不创建 `config.json`、用户 LaunchAgent 或其他用户状态。
-9. 按第 4.5 节验证用户态卸载保留工作区，再验证系统 app 与收据移除。
-10. 在浏览器下载场景确认未签名包的 Gatekeeper 行为，并确认分发流程没有移除隔离属性或关闭 Gatekeeper。
+6. 已有配置用户直接打开 `/Applications/LarkBridge.app`，确认不会重新询问 Copilot 登录或飞书凭据，配置保留且 LaunchAgent 被更新并重启；该路径与显式升级二选一。
+7. 新用户安装 PKG 后按规定初始化。未配置用户仅安装 PKG 时，确认系统安装阶段不创建 `config.json`、LaunchAgent 或其他用户状态。
+8. 安装后读取应用版本并运行 `scripts/status-mac.sh`；只汇报脱敏健康状态和退出码，不输出配置、完整用户/群 ID 或日志原文。
+9. 按第 4.5 节验证时不得使用 `--purge` 或删除用户数据；PKG 安装验证不得绕过 Gatekeeper 或企业设备策略。
 
-### 7.3 GitHub 托管 Intel 实测、个人 Mac 首次测试与当前决策
+### 7.3 当前实测边界
 
-- GitHub 托管 Intel macOS 15 第 2 次构建的旧候选已完成 PKG 构建和系统安装，随包 Node 可用，但包内 `runtime/bin/copilot --version` 报 `dyld: ... unsupported thread-local, larger than 4GB`，退出码 `134`。该失败属于 GitHub 托管 Intel 构建。
-- 个人 Mac 是 arm64，系统 Copilot 可用。首次测试为 `351/367`，其中 14 项来自临时目录路径别名，2 项来自真实 Copilot 干扰；两类问题已在 `92e738d` 修复。后续 Mac 实测 `377/377` 通过，源码更新到 `602a508`，与发行源 `2a8afdd` 的运行时源码一致；运行文件、服务状态和中文指令解析已核验，但尚未在飞书客户端真实点击菜单。
-- 内置 Copilot 失败与个人 Mac 测试分开记录。当前 ZIP 与 PKG 完全移除 Copilot CLI，只携带 Node、SDK 和生产依赖。已有可用系统 CLI 直接复用；缺少时由用户在已有 npm 的环境执行 `npm install -g @github/copilot`，登录另按提示完成。
-- GitHub Actions #6 已在 `2a8afdd` 上重新构建并发布双架构 PKG，Release 为未签名、未公证的 prerelease，不是 Latest。源码核验不替代目标机真实安装升级或飞书菜单点击验收；不承诺所有 Intel 版本兼容。
+- 本机已实测 Node 26 和 Apple Silicon 原生 macOS 构建、运行前提；仓库随包 Node 固定为 `26.15.1`。
+- 已有 `0.1.3` 只在 Mac 本地服务验证健康，尚未发布 Release，也没有可下载 assets。该结果不替代真实 PKG 安装升级验收。
+- 历史 `v0.1.2` 双架构和 GitHub Actions 记录仅作历史背景；当前不再构建、测试或发布 Intel，也不使用托管 runner。

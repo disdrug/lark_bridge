@@ -1,46 +1,44 @@
-# LarkBridge 离线安装与分发方案
+# LarkBridge 离线安装与打包背景
 
-- 基线：`lark_bridge_mac@ee2dc61`，分发版本 `0.1.2`
-- 调研/实施日期：2026-12-23
-- 范围：macOS arm64 与 x64；ZIP 与 PKG 按架构生成，DMG 仍仅做方案调研。
-- 已确认决策：ZIP 与 PKG 携带 Node、SDK 和已安装的项目生产依赖，完全不携带 Copilot CLI；源码仓库只提交生成器、测试、脚本入口和文档，不提交大包。
-- 获取方式：从 [v0.1.2 预发布页](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 获取当前列出的资产；若尚未列出，使用源码安装。修复 `src/config.js` 打包白名单前生成的 ZIP/PKG 缺少运行时必需文件，不可用于安装、升级或分发。
-- “离线”的边界：安装包载荷安装时不依赖 npm 或网络下载 Node/依赖。目标 Mac 必须已有可用的系统 Copilot CLI，缺少时由用户在已有 npm 的环境执行唯一安装命令 `npm install -g @github/copilot`；首次登录、飞书长连接和模型调用仍需联网。
+- 当前版本：`0.1.3`；`51d75d7` 是已推送的 `0.1.3` 功能基线
+- 现行交付：仅 Apple Silicon M 系列原生 `arm64` 的 `LarkBridge-0.1.3-macos-arm64.pkg` 与同名 `.pkg.sha256`；当前没有 Release 或下载资产
+- 执行位置与入口：以 [仓库执行约定](../AGENTS.md) 为准；在 `Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge` 直接运行 `npm run build:mac-local`（等价 `bash scripts/build-mac-local.sh`），不接受构建参数
+- 已确认决策：ZIP 与 PKG 携带 Node、SDK 和项目生产依赖，不携带 Copilot CLI；仓库不提交大包、缓存或本地配置。构建默认不发布、不安装、不影响现有服务
+- 现行边界：不再构建、测试或发布 Intel `x64`；不使用 GitHub Actions 或托管 runner。`scripts/download-pkg.sh` 仅保留为历史或未来真实发布时的可选下载通道，沿用原版本约定并拒绝 Intel
+- “离线”的边界：安装包载荷安装时不依赖 npm 或网络下载 Node/依赖。目标 Mac 必须已有可用的系统 Copilot CLI，缺少时由用户在已有 npm 的环境执行唯一安装命令 `npm install -g @github/copilot`；首次登录、飞书长连接和模型调用仍需联网
+
+本文件保留打包结构、白名单和历史设计背景；当前操作顺序、校验门禁与备份要求以 [AGENTS.md](../AGENTS.md)、[README](../README.md) 和 [PKG 构建与验收](pkg.md) 为准。
 
 ## 1. 打包实现与当前状态
 
-`scripts/build-offline.js` 在开发机生成两个架构的 ZIP：
+本机统一入口为：
 
-- `artifacts/offline/lark-bridge-mac-0.1.2-macos-arm64.zip`
-- `artifacts/offline/lark-bridge-mac-0.1.2-macos-x64.zip`
-- 每个 ZIP 同级生成 `<zip-name>.sha256`。
+```bash
+npm run build:mac-local
+# 等价入口
+bash scripts/build-mac-local.sh
+```
+
+脚本只接受 `--help`，不接受构建参数；它要求 Apple Silicon 原生 arm64 Terminal，并在临时工作目录中自动执行 `node scripts/build-offline.js --arch arm64` 与 `bash scripts/build-pkg.sh arm64`。默认流程不会在 `artifacts/offline/` 或 `artifacts/pkg/` 保留中间物，只使用 `.cache/offline-build/` 作为下载与 npm 缓存。
+
+首次交付目录与内容为：
+
+```text
+artifacts/macos-arm64/0.1.3/
+  LarkBridge-0.1.3-macos-arm64.pkg
+  LarkBridge-0.1.3-macos-arm64.pkg.sha256
+```
+
+重复构建会创建 `artifacts/macos-arm64/0.1.3-2/`、`0.1.3-3/` 等独立目录，不覆盖旧输出。入口会先完成单应用载荷、必需文件、版本、`arm64` 架构、sidecar 和隔离模块导入校验，再原子写入最终目录。
 
 打包器固定以下官方运行时来源：
 
 | 组件 | 固定版本 | 来源与校验 |
 | --- | --- | --- |
-| Node.js | `26.15.1` | Node 官方 `v26.15.1` 的 Darwin arm64/x64 `.tar.gz`，构建时核对归档 SHA-256、Mach-O 架构和二进制 SHA-256。 |
-| npm 生产依赖 | `package-lock.json` | 使用 `npm ci --omit=dev --ignore-scripts --os=darwin --cpu=<arch>` 预装；构建后验证 SDK/Koffi 目标平台包及所有 native 文件的 Mach-O 架构。 |
+| Node.js | `26.15.1` | Node 官方 `v26.15.1` 的 Darwin arm64 归档，构建时核对归档 SHA-256、Mach-O 架构和二进制 SHA-256。 |
+| npm 生产依赖 | `package-lock.json` | 使用 `npm ci --omit=dev --ignore-scripts --os=darwin --cpu=arm64` 预装；构建后验证目标平台包及所有 native 文件的 Mach-O 架构。 |
 
-输入缓存位于 `.cache/offline-build/`，输出位于 `artifacts/offline/`，二者均被 `.gitignore` 排除，禁止提交。
-
-运行入口：
-
-```bash
-# 生成两个架构
-npm run build:offline -- --arch all
-
-# 只生成一个架构
-npm run build:offline -- --arch arm64
-npm run build:offline -- --arch x64
-
-# 离线 fixture 测试，不访问网络，不依赖当前平台执行 npm ci
-npm run test:offline-build
-```
-
-fixture 覆盖两个架构产物、确定性重复构建、ZIP 条目和 CRC/权限、根目录白名单、`安装.command` 内容、`status-mac.sh`/`uninstall-mac.sh`、许可证/notices、manifest、`SHA256SUMS`、禁止本机配置进入包和错误 Mach-O 架构拒绝。此前校验未要求运行时 `src/config.js`，因此漏包没有被发现；修复后必须把 `src/config.js` 和核心运行时入口列为必需项，并在缺少时直接失败。
-
-GitHub Actions [#6](https://github.com/disdrug/lark_bridge/actions/runs/51440225533) 已在 `2a8afdd` 上重新构建并验证 arm64 与 x64 产物，修复 `src/config.js` 漏项后发布 `v0.1.2` prerelease。此前缺少 `src/config.js` 的结构实建产物不可使用。
+缓存和输出均被 `.gitignore` 排除，禁止提交。本机已实测 Node 26 与原生 macOS 前提；`0.1.3` 目前仅有 Mac 本地服务健康结果，尚无 Release。历史上的 `v0.1.2` GitHub Actions 双架构发布仅是背景记录；旧 workflow 已移除，当前不再运行托管 runner，也不再测试或发布 Intel。此前缺少 `src/config.js` 的旧候选仍不得使用。
 
 ## 2. ZIP 目录与安装器契约
 
@@ -102,12 +100,12 @@ exec "$SCRIPT_DIR/scripts/install-mac.sh" "$@"
 ```json
 {
   "schemaVersion": 1,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "arch": "arm64",
   "platform": "darwin",
   "rootDirectory": "LarkBridge",
   "artifact": {
-    "name": "lark-bridge-mac-0.1.2-macos-arm64.zip",
+    "name": "lark-bridge-mac-0.1.3-macos-arm64.zip",
     "format": "zip"
   },
   "node": {
@@ -123,9 +121,7 @@ exec "$SCRIPT_DIR/scripts/install-mac.sh" "$@"
   "dependencies": {
     "path": "node_modules",
     "lockfileSha256": "<package-lock-sha256>",
-    "packageCount": 0,
-    "platformPackage": "@microsoft/copilot-sdk-darwin-arm64",
-    "prunedForeignArchitecturePaths": []
+    "packageCount": 0
   },
   "source": {
     "commit": "<git-head-or-null>",
@@ -146,48 +142,34 @@ exec "$SCRIPT_DIR/scripts/install-mac.sh" "$@"
 
 说明：
 
-- `version`、ZIP 文件名和 manifest 均动态读取 `package.json` 的 `0.1.2`；构建前还会确认 `package.json`、`package-lock.json` 顶层和根包版本一致。
+- `version`、ZIP 文件名和 manifest 均动态读取 `package.json` 的 `0.1.3`；构建前还会确认 `package.json`、`package-lock.json` 顶层和根包版本一致。
 - `node.version` 为不带前缀 `v` 的版本字符串；`path` 始终是相对 `LarkBridge/` 的 POSIX 路径。manifest 不包含 Copilot CLI 字段。
 - `files` 列出除 `offline-manifest.json` 和 `SHA256SUMS` 自身外的全部载荷文件；`mode` 是该条目权限的十进制数，`modeOctal` 用于人工核对。
 - `SHA256SUMS` 采用 macOS `shasum` 兼容格式 `<64位哈希><两个空格><相对路径>`，并包含 `offline-manifest.json`，不包含 `SHA256SUMS` 自身。
 
-## 3. 校验、解包与安装命令
+## 3. 本地校验与安装边界
 
-在开发机/内网分发前校验 ZIP 同级哈希：
-
-```bash
-cd artifacts/offline
-shasum -a 256 -c lark-bridge-mac-0.1.2-macos-arm64.zip.sha256
-```
-
-在目标 Mac 上推荐用 `ditto` 解包，以保留符号/权限和扩展属性：
+交付的 PKG 和 sidecar 位于入口打印的 `artifacts/macos-arm64/0.1.3/`（重复构建为 `0.1.3-N/`）。独立复核时在该目录执行：
 
 ```bash
-ditto -x -k lark-bridge-mac-0.1.2-macos-arm64.zip .
-cd LarkBridge
-shasum -a 256 -c SHA256SUMS
-./安装.command
-# 或在 Finder 中双击“安装.command”
+shasum -a 256 -c LarkBridge-0.1.3-macos-arm64.pkg.sha256
 ```
 
-只查看 ZIP 结构而不解包：
+sidecar 必须只有一行，格式为 `<64 位小写 SHA-256><两个空格><PKG 文件名>`。统一入口还会自动展开 PKG 并在隔离临时目录完成入口模块 smoke；不需要也不应手工解包到服务目录。当前没有已发布下载资产，不提供历史下载命令或未发布 URL。
 
-```bash
-unzip -l lark-bridge-mac-0.1.2-macos-arm64.zip
-```
-
-注意：从浏览器、聊天软件或邮件下载的未签名 ZIP 可能触发 Gatekeeper 隔离；这是签名/公证问题，不是 `SHA256SUMS` 能消除的权限限制。
+主动安装或升级不属于默认构建，只有用户明确授权并先在仓库外 `0700` 私有目录完成备份后才进入安装步骤。不要把缓存、旧目录、旧版本或旧 `x64` 产物混入交付。
 
 ## 4. 当前仓库事实与基线
 
-基线 `ee2dc61` 没有原始 `pack/dist` 工作流。既有安装流程依赖目标机全局 Node、npm、Copilot CLI，并在安装阶段执行在线 `npm ci`；本次没有编辑既有 installer/launch 文件，离线安装器接入由另一项工作完成。
+基线 `ee2dc61` 没有原始 `pack/dist` 工作流；现有离线生成器、PKG 生成器和安装器已经完成多轮修复。当前仓库只保存源码、生成器、测试与文档，不保存 Node、SDK、`node_modules` 或安装包。
 
-本报告涉及的关键事实：
+关键事实：
 
-- 仓库 Git 历史很小（`.git` 约 1.1 MB、跟踪文件约 0.86 MB），适合只存源码与生成器，不应提交大包。
-- `package-lock.json` 为 lockfileVersion 3，共 84 个依赖条目、28 个平台限定条目；直接依赖固定为 `@larksuiteoapi/node-sdk@1.78.0` 和 `@microsoft/copilot-sdk@2.0.16`。
-- `@microsoft/copilot-sdk@2.0.16` 的 npm 平台包 `darwin-arm64`/`darwin-x64` 解包约 259/286 MB。当前 ZIP 与 PKG 不再放入独立 Copilot CLI，目标机使用已有可用系统 CLI。
+- `package.json` 版本为 `0.1.3`，固定 Node `26.15.1`，直接依赖为 `@larksuiteoapi/node-sdk@1.78.0` 和 `@microsoft/copilot-sdk@2.0.16`。
+- 当前 ZIP 与 PKG 不放入 Copilot CLI，目标机使用已有可用系统 CLI。`src/config.js` 是必需运行时文件，旧候选缺少该文件时不得使用。
+- 本机已实测 Node 26 和原生 macOS 前提；已有 `0.1.3` 只在 Mac 本地服务健康，没有 Release 或下载资产。
 - 当前 `local-agent-mode` 自动批准绝大多数本机工具权限且没有操作系统级沙箱；包装格式不改变这一属性。
+- Mac 本机构建目标为 `Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge`。Git 只同步代码，默认构建不发布、不安装、不重启服务。
 
 ## 5. 外部 Copilot CLI 与打包边界
 
@@ -196,7 +178,7 @@ LarkBridge 运行时继续通过外部 Copilot CLI 进程工作。ZIP 与 PKG �
 - 用户已有且 `copilot --version` 可用的正式 CLI 直接复用。
 - 显式外部 `copilotPath` 严格生效；未显式配置时探测本机系统 `copilot`。
 - 选中的路径写入用户配置与 LaunchAgent，并在停止旧服务前完成可用性、协议和登录检查；失败不得停止现有服务。
-- 缺少 CLI 且本机已有 npm 时，唯一安装命令为 `npm install -g @github/copilot`。登录在安装后单独提示和完成。该命令未对所有 Intel 版本完成实测，不承诺版本兼容范围。
+- 缺少 CLI 且本机已有 npm 时，唯一安装命令为 `npm install -g @github/copilot`。登录在安装后单独提示和完成。当前仅支持 Apple Silicon arm64，不再构建、测试或发布 Intel 包。
 - 安装包不能绕过系统 CLI、协议或登录检查，也不得恢复此前“包内 Copilot”假设。
 
 ## 6. 内部 Git、ZIP、PKG、DMG 权衡
@@ -205,18 +187,18 @@ LarkBridge 运行时继续通过外部 Copilot CLI 进程工作。ZIP 与 PKG �
 | --- | --- | --- | --- | --- | --- |
 | 内网 Git | 低 | 需要 clone，目标机仍需准备运行时 | Git commit/tag 不是 Apple 代码签名 | 适合源码审计、构建触发 | **只存源码、生成器和小文档；不存 Node/SDK依赖/node_modules/ZIP** |
 | ZIP（当前实施） | 低 | 解压、校验、双击 `安装.command` | 容器本身不能被 Apple 签名；签内容后可检查，不能直接 staple | 依赖安装脚本完成复制、权限、LaunchAgent | **内部试用最小方案；大包均由生成器按需产生并忽略** |
-| PKG（后续） | 中 | Installer 标准流程 | Developer ID Installer 签名、公证、可直接 staple | 可设置固定安装位置、运行安装脚本、保留 receipts，适合 MDM | **IT 统一分发时的长期候选** |
+| PKG（当前内部交付） | 中 | Installer 标准流程 | 当前内部包未签名、未公证；未来可用 Developer ID Installer 签名、公证、staple | 可设置固定安装位置、运行安装脚本、保留 receipts，适合 MDM | **本机 arm64 交付；更大范围分发需另行签名验收** |
 | DMG（后续） | 中高 | 挂载后拖拽/运行 | 可整体签名、公证、staple | 只是磁盘映像，不自动复制到用户目录或注册 LaunchAgent | 当前无 `.app` 外壳，收益低于 PKG；只保留调研 |
 
 Apple 官方明确说明：ZIP 容器本身不能签名，未被代码签名覆盖的文件可能被篡改；可在 ZIP 内容上签名。PKG 适合多组件、指定位置和自定义安装逻辑；DMG 适合单个 app/bundle。Apple 同时推荐用 `ditto -c -k --keepParent` 创建 ZIP。
 
-## 7. 双架构策略
+## 7. 现行单架构策略
 
-- 分别产出 `arm64` 和 `x64`，不做单包双架构。Node 官方归档与 SDK/Koffi 原生包都按平台/架构拆分。
-- 生成器不运行目标架构二进制，而是读取 Mach-O header 验证架构：`runtime/bin/node`、`node_modules` 中 `.node`/`.dylib` 和目标 SDK 平台包内全部 Mach-O 都必须包含目标架构；出现另一平台 SDK/Koffi 包会拒绝打包。ZIP 与 PKG 不得出现 `runtime/bin/copilot`。
-- 实测官方 `@microsoft/copilot-sdk-darwin-x64@2.0.16` 包同时放了 arm64 的 `ripgrep/bin/darwin-arm64/rg` 和 `tgrep/bin/darwin-arm64/tgrep`。生成器只删除位于非目标 `/bin/darwin-*` 下的辅助目录，并把删除路径写入 manifest 的 `prunedForeignArchitecturePaths`；目标架构的 `ripgrep/bin/darwin-x64/rg`、`tgrep/bin/darwin-x64/tgrep` 保留并验证为 x64 Mach-O，arm64 同理。删除后剩余任一 Mach-O 架构不符仍会拒绝打包。
-- 研发机可以是 Windows、WSL 或 macOS；依赖用 npm 官方 `--os=darwin --cpu=arm64|x64` 交叉暂存。最终仍须在真实 arm64 与 x64 Mac 上安装/运行验证。
-- Apple Silicon 优先使用原生 arm64。Apple 已说明 Rosetta 对通用 Intel 应用的兼容支持只保留到 macOS 27，macOS 28 起仅保留有限用途，不能把 x64 ZIP + Rosetta 作为长期方案。
+- 现行交付只生成 Apple Silicon 原生 `arm64`，不做单包双架构，也不构建、测试或发布 `x64`。历史双架构代码或记录不是当前操作入口。
+- 生成器读取 Mach-O header 校验 `runtime/bin/node` 及 `node_modules` 中 native 文件的架构；目标 `arm64` 载荷不得含不匹配架构。ZIP 与 PKG 均不得出现 `runtime/bin/copilot`。
+- 构建必须在 Apple Silicon 原生 macOS 本机执行，不依赖 Rosetta 或 Intel 构建机。
+- 历史官方 SDK 包中跨架构辅助目录的处理逻辑仍可能存在于生成器；它只用于保证 `arm64` 包干净，不得据此恢复 `x64` 构建入口。删除后剩余任一不匹配架构仍会拒绝打包。
+- 仅交付 `LarkBridge-0.1.3-macos-arm64.pkg` 和 `.pkg.sha256`；中间 ZIP 与旧目录内容不是交付物。
 
 ## 8. 许可、来源和 notices
 
@@ -234,10 +216,11 @@ Apple 官方明确说明：ZIP 容器本身不能签名，未被代码签名覆�
 
 ## 10. 仍需决定或后续安排
 
-1. **法律/合规确认**：补 LarkBridge 自身 LICENSE，并确认随包的 Node、SDK 与 npm 依赖 notices。
-2. **真实双架构验收**：至少在各一台 arm64/x64 Mac 上执行 `ditto` 解包、`shasum -c`、双击 `安装.command`、断网安装、联网登录、状态与卸载验证。
-3. **签名和公证**：若 ZIP 从浏览器/聊天/邮件下载并面向更多员工，转入 Developer ID 签名、Hardened Runtime、notarytool 与 PKG/DMG 路线；先确认第三方二进制签名许可边界。
-4. **版本/缓存更新策略**：Node 与 npm 锁文件升级时，先更新固定 URL/SHA-256 与 fixture，再在双架构真机通过系统 Copilot CLI、协议 4 和完整功能 smoke。
+1. **法律/合规确认**：补 LarkBridge 自身 LICENSE，并确认随包的 Node、SDK 与 npm 依赖 notices；对外分发前完成确认。
+2. **统一构建入口**：`npm run build:mac-local` 与 `bash scripts/build-mac-local.sh` 已落地；用户在本机时直接执行，无需额外确认或转交其他会话。
+3. **真实 arm64 包验收**：只在用户明确授权、完成备份后进行 PKG 安装升级与必要 smoke；不要把本机服务健康写成发布或安装验收。
+4. **签名和公证**：当前内部 PKG 未签名、未公证；若未来面向更多员工分发，再评估 Developer ID、Hardened Runtime、notarytool 与发布渠道，并重新确认第三方二进制许可边界。
+5. **版本/缓存更新策略**：Node 与 npm 锁文件升级时，先更新固定 URL/SHA-256 与测试，再在 Apple Silicon 真机验证；不恢复 Intel 构建、测试或发布。
 
 ## 11. 官方资料
 

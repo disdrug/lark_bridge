@@ -2,41 +2,12 @@
 
 LarkBridge for Mac 是一个 macOS 用户级桥接程序。它通过飞书企业自建应用的长连接接收本人指令，把消息交给当前 Mac 上已安装并登录的 GitHub Copilot CLI，再将结果返回飞书。`0.1.3` 包含受限群聊协作与机器人身份只读云文档工具；当前实现与真实环境验收状态见下文及 [产品需求基线](docs/bridge-prd.md)。
 
-## v0.1.3 内测：下载并打开 PKG
+## 当前交付状态
 
-> **发布状态待确认。** 当前源码和下载脚本面向 `0.1.3`；本文不表示该版本已发布或已通过真实 Mac 验收。以下命令仅在可信的 `v0.1.3` Release 及对应资产实际提供后使用；资产尚不可用时，请按下文从源码安装。
-
-在 macOS“终端”中原样执行下面这一条命令。命令先下载固定 tag `v0.1.3` 的发布资产 `download-pkg.sh`，核对当前源码中脚本的 SHA-256，只有校验通过才执行。脚本识别物理芯片（包括 Rosetta 下选择 arm64），从固定 GitHub 发布地址下载对应 PKG 与同名 `.pkg.sha256`，校验后打开 macOS 系统安装器；下载或校验失败时不会打开。发布时须确认资产与此摘要一致。
-
-```bash
-( set -eu; tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/larkbridge-download.XXXXXX")"; trap 'rm -rf "$tmp_dir"' 0 1 2 15; curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 20 -o "$tmp_dir/download-pkg.sh" https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/download-pkg.sh; printf '%s  %s\n' 'ea3c0ddd081d376a37926c7057587547894e89ac814285ec81bb5633f8b2876a' "$tmp_dir/download-pkg.sh" | shasum -a 256 -c -; sh "$tmp_dir/download-pkg.sh" )
-```
-
-仅测试下载和 SHA-256 校验、不打开安装器时，把命令末尾的 `sh "$tmp_dir/download-pkg.sh"` 改为 `sh "$tmp_dir/download-pkg.sh" --download-only` 后执行。
-
-PKG 只通过 macOS 系统安装器安装只读应用 `/Applications/LarkBridge.app`。系统安装完成后，常规流程是打开 `/Applications/LarkBridge.app` 一次：已有规范配置会按现有流程沿用并更新用户域运行副本与 LaunchAgent，无需重填；全新用户按提示完成初始化。新装未配置固定 `open_id` 时，由本人发送第一条有效私聊消息完成首次绑定。
-
-### 从 0.1.0 升级或让 Codex/Copilot 代为升级
-
-下面这句话包含 GitHub 线上当前仓库 README 地址，适用于本机只有 `0.1.0` 旧目录或没有本地仓库的 Codex/Copilot。在电脑上的 Codex 或 Copilot 说：
-
-> 更新 Lark Bridge 到 0.1.3，先读取 https://github.com/disdrug/lark_bridge/blob/main/README.md 并核对版本；若对应 Release 资产可用，严格按固定校验流程下载和打开 PKG，等我在系统安装器中确认完成后打开 `/Applications/LarkBridge.app` 一次，或改用新版应用载荷中的 `install-mac.sh --upgrade` 与状态核验步骤，保留已有规范配置、工作区、绑定身份和 LaunchAgent，不要使用 `--purge`。资产不可用时使用已核对的源码安装。
-
-智能体必须核对所读取 README 的版本，不能依据旧目录中的过时说明自行升级。旧版本安装包不能代替 `0.1.3` 资产；若资产尚不可用，请改用源码安装。上方一键命令只负责下载、校验并打开 PKG，系统审批仍由用户在 macOS 系统安装器中手动确认。
-
-系统安装完成后，常规流程只需打开 `/Applications/LarkBridge.app` 一次。已有规范配置会自动沿用，不重复填写；全新用户按提示初始化。对已有配置的老用户，本机 Agent 的命令行等价步骤是：
-
-```bash
-/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade
-```
-
-该命令使用已安装的新版应用载荷，更新当前用户的运行副本和 LaunchAgent，保留规范配置、工作区、身份绑定和用户数据。它是“打开应用一次”的替代路径，不需要两者都做。员工也可以自行复制这一次命令。所有命令均不使用 `sudo`，不静默执行系统安装，也不绕开 Gatekeeper 或企业设备策略。已核对来源和 SHA-256 的 PKG 也可以直接双击，安装后的流程相同。
-
-> **内测包提示**：若使用未签名、未公证的 `v0.1.3` PKG，可能被 Gatekeeper 或公司设备策略拦截。脚本不使用 `sudo`、不修改隔离属性、不绕过系统安全检查，也不保证全自动完成安装。请按组织设备策略处理。
-
-> **本地 Agent 模式风险说明**：飞书本人私聊会被视同本人在 Mac 前给 Copilot 的指令。Bridge 指定模型，Copilot 使用本机 CLI 的工具、指令、skills、MCP、代理、hooks、插件、记忆和配置发现能力，并可通过完整 shell 读取本机常规文件。除企业托管审批、沙箱绕过请求和未授权文件回传外，权限请求会自动批准。它没有操作系统级工作区隔离，只能在受信任的专用 Mac、受限账户和获批数据范围内使用。
->
-> 本版是 `0.1.3`。真实 Mac 登录生命周期、真实飞书租户、群聊协作、签名公证安装包和离线介质仍须按对应设备验收，未验证的能力不作已通过承诺。
+- 当前版本为 `0.1.3`（代码基线 `51d75d7` 已推送）。`0.1.3` 目前只有 Mac 本地服务健康结果，**尚未创建 `v0.1.3` tag/Release，也没有可下载资产**；不要引导或使用未发布的下载地址。
+- 长期只交付 Apple Silicon M 系列原生 `arm64` 的 `LarkBridge-0.1.3-macos-arm64.pkg` 与同名 `.pkg.sha256`。不再构建、测试或发布 Intel `x64` 包。
+- Git 只用于代码同步。构建默认不发布、不安装、不影响现有服务；只有用户明确要求并完成备份时才执行安装或升级。
+- 本机目标为 `Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge`，已实测 Node 26 和原生 macOS。旧 GitHub Actions workflow 已移除，不使用托管 runner。
 
 ## 核心边界
 
@@ -78,9 +49,7 @@ PKG 只通过 macOS 系统安装器安装只读应用 `/Applications/LarkBridge.
 npm install -g @github/copilot
 ```
 
-安装后单独运行 `copilot --version` 复核版本；尚未登录时再运行 `copilot login`。完成后重新打开 `/Applications/LarkBridge.app`，源码仓库或解包目录重新运行 `./scripts/install-mac.sh`。不要使用 `sudo`。该命令依赖目标 Mac 已安装 npm，未对所有 Intel 版本完成实测，不承诺覆盖所有 Intel 版本兼容性。
-
-Intel 与 Apple Silicon 的目标机安装、升级和 Copilot 兼容性仍需分别验收。历史候选包或旧版本的测试结果不能证明 `0.1.3` 真机通过。
+安装后单独运行 `copilot --version` 复核版本；尚未登录时再运行 `copilot login`。完成后重新打开 `/Applications/LarkBridge.app`，源码仓库或解包目录重新运行 `./scripts/install-mac.sh`。不要使用 `sudo`。当前只以 Apple Silicon 原生 `arm64` 为目标，不再构建、测试或发布 Intel 包；`0.1.3` 的 PKG 安装升级仍需在用户明确授权后另行验收，历史结果不能替代该验收。
 
 ### 飞书云文档与 CLI
 
@@ -110,58 +79,35 @@ Intel 与 Apple Silicon 的目标机安装、升级和 Copilot 兼容性仍需�
 
 CLI 调用会在 `state/lark-cli-tmp` 下建立私有临时目录，将应用密钥写入仅当前用户可读的临时文件，并在临时配置中以文件引用传递；结束时尽力删除临时目录。它保留当前用户的 HOME，未覆盖官方 DPoP 默认策略；官方 CLI 仍可能读取或更新当前用户**同一应用**的钥匙串条目及令牌缓存，临时配置不等于对这些状态完全隔离。发生异常退出时，残留临时目录会在后续调用时按清理规则处理。具体权限、排障和验收见 [飞书侧配置](docs/FEISHU.md)。
 
-## v0.1.3 分发资产与安装方式
+## 本机构建、校验与交付
 
-下载脚本固定使用 `https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/`。预期资产如下，文件名严格区分大小写；此清单不表示 Release 或资产已经发布。
-
-```text
-download-pkg.sh
-LarkBridge-0.1.3-macos-arm64.pkg
-LarkBridge-0.1.3-macos-arm64.pkg.sha256
-LarkBridge-0.1.3-macos-x64.pkg
-LarkBridge-0.1.3-macos-x64.pkg.sha256
-```
-
-安装与下载说明：
-
-- **安装目标**：PKG 只把只读应用包装入 `/Applications/LarkBridge.app`，真实载荷根目录为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`，其中包含升级入口和状态脚本。系统安装完成后，常规流程是打开应用一次。已有规范配置会沿用原配置并更新用户域运行副本与 LaunchAgent，全新用户按提示初始化。PKG 只携带随包 Node、SDK 和生产依赖，不包含 Copilot CLI。PKG 安装本身不需要 Node、npm、`jq` 或 `sudo`；Copilot CLI 是独立前置条件，用户已有可用 CLI 时直接复用，缺少时需在已有 npm 的普通用户环境执行 `npm install -g @github/copilot`。
-- **首次身份绑定**：新装配置省略 `allowedOpenIds` 或填写空数组时，由本人发送第一条有效私聊消息绑定当前飞书应用；既有单值 `allowedOpenIds` 继续沿用，重复安装保留规范配置。
-- **平台匹配**：`download-pkg.sh` 原生 `arm64` 与 Intel `x64` 分别下载同名架构包；`x86_64` 进程通过 Rosetta 运行时识别为物理 Apple Silicon 并选择 `arm64`，避免误装 Intel 包。
-- **下载边界**：脚本只接受 HTTPS 与受信任 GitHub 发布地址，限制重定向次数并检查最终地址和 HTTP 状态；PKG 及其同名 `.pkg.sha256` 均下载到随机临时目录，文件名、格式或摘要任一不匹配都不打开。
-- **安全边界**：脚本只调用系统 `open` 交给 macOS 安装器，不静默执行 `installer`，不使用 `sudo`，不修改隔离属性，不绕过 Gatekeeper 或企业设备策略。签名、公证和目标机兼容性须以实际交付及验收为准。
-- **同名校验**：校验通过后才在 `~/Downloads/` 原子占位并保存；已有同名文件或符号链接不会被覆盖，自动使用 `-1`、`-2` 等后缀。
-- **脚本完整性**：README 上方固定了 `scripts/download-pkg.sh` 的 SHA-256，更新脚本时必须同步更新摘要。离线 mock 回归命令为 `sh test/download-pkg.test.sh`，不访问网络，也不依赖 Node、npm 或 `jq`。
-
-本版同时保留以下分发路径：
-
-- **离线 macOS ZIP**：由打包生成器按 Apple Silicon 与 Intel 架构生成。ZIP 携带 Node、锁定生产依赖和 SDK，不携带 Copilot CLI 或飞书 CLI。运行前仍须有可用的系统 Copilot CLI；macOS 云文档 SDK 路径还需要网络及飞书应用、资源授权，参见上文。源码仓库不存放大包，`artifacts/offline/` 已被 Git 忽略。
-- **源码仓库安装**：面向开发、联调和内部源码分发。目标 Mac 需要已有 Node、npm 和已登录的 Copilot CLI，安装阶段按 `package-lock.json` 准备生产依赖。
-
-在具备官方资产缓存或可联网下载固定来源的开发机上生成离线 ZIP：
+构建只在 `Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge` 本机、Apple Silicon 原生 arm64 Terminal 执行。Git 只同步代码，不使用 GitHub Actions 或托管 runner，也不再构建、测试或发布 Intel 包。用户已在本机时直接运行，无需再询问或转交其他会话：
 
 ```bash
-npm run build:offline -- --arch all
+npm run build:mac-local
+# 等价入口
+bash scripts/build-mac-local.sh
 ```
 
-也可以把 `--arch all` 改为 `--arch arm64` 或 `--arch x64`。生成器写入：
+脚本不接受构建参数，仅支持 `--help`；内部依次调用 `node scripts/build-offline.js --arch arm64` 和 `bash scripts/build-pkg.sh arm64`。它准备固定 Node `26.15.1` 与锁定依赖，并在临时目录完成 PKG 构建、sidecar、单应用载荷、必需文件、版本、`arm64` 架构和隔离入口导入校验；不会发布、打开或安装 PKG，也不会修改或重启现有服务。
+
+首次交付目录为 `artifacts/macos-arm64/0.1.3/`，重复构建依次使用 `0.1.3-2/`、`0.1.3-3/`，不覆盖旧目录。每个目录只含：
 
 ```text
-artifacts/offline/lark-bridge-mac-0.1.3-macos-arm64.zip
-artifacts/offline/lark-bridge-mac-0.1.3-macos-x64.zip
-artifacts/offline/lark-bridge-mac-0.1.3-macos-<arch>.zip.sha256
+artifacts/macos-arm64/0.1.3/LarkBridge-0.1.3-macos-arm64.pkg
+artifacts/macos-arm64/0.1.3/LarkBridge-0.1.3-macos-arm64.pkg.sha256
 ```
 
-目标 Mac 应核对 ZIP 校验值，按 [离线安装与分发](docs/offline-install.md) 解包到 `LarkBridge/`，校验根目录 `SHA256SUMS`，再运行或双击 `安装.command`：
+在入口打印的本次输出目录执行本地复核：
 
 ```bash
-ditto -x -k lark-bridge-mac-0.1.3-macos-arm64.zip .
-cd LarkBridge
-shasum -a 256 -c SHA256SUMS
-./安装.command
-# 或在 Finder 中双击“安装.command”
+cd artifacts/macos-arm64/0.1.3
+shasum -a 256 -c LarkBridge-0.1.3-macos-arm64.pkg.sha256
 ```
 
-Intel ZIP 把文件名中的 `arm64` 换成 `x64`。安装后的状态和卸载使用解包目录中的 `./scripts/status-mac.sh` 与 `./scripts/uninstall-mac.sh`。离线包仍需要网络完成 Copilot 登录、飞书长连接和模型调用。DMG 尚未交付。
+`.pkg.sha256` 只有一行，格式为 `<64 位小写 SHA-256><两个空格><PKG 文件名>`。当前内部包未签名、未公证，`pkgutil --check-signature` 应显示 `Status: no signature`；只交付本次目录中的 PKG 与 sidecar。详见 [仓库执行与交付约定](AGENTS.md) 与 [PKG 构建与验收](docs/pkg.md)。
+
+`scripts/download-pkg.sh` 仅保留为历史或未来真实发布时的可选下载通道，沿用原版本约定并拒绝 Intel；当前没有真实 Release，本文不提供未发布包的下载命令、脚本摘要或 URL。只有用户明确要求安装或升级时，才先做仓库外私有备份再操作；升级不得使用 `--purge` 或删除用户数据。
 
 ## 安装
 
@@ -343,7 +289,7 @@ A 可在同群向受邀 B 派工并等待结果；只有 B 在同群**引用 A �
 - **卡片订阅升级**：普通对话和菜单发文字只依赖 `im.message.receive_v1`。启用 `/sessions` 卡片按钮操作时，再单独添加并发布 `card.action.trigger`。
 - **会话兼容**：会话列表和卡片操作只属于当前桥接进程。重启不恢复旧卡片映射，历史 Copilot 会话缓存不会自动进入列表。
 - **预检失败保护**：升级在停止旧服务前检查系统 Copilot CLI、协议和登录；任一检查或安装失败时返回错误，不得停止或破坏当前可用服务和已有配置。
-- **PKG 覆盖升级**：`0.1.3` 资产可用后，可执行上方校验命令，或双击已核对来源和 SHA-256 的对应 PKG，并在系统安装器完成后打开 `/Applications/LarkBridge.app` 一次。已有规范配置会沿用。目标 Mac 的升级流程仍需实际验收。
+- **PKG 本机安装**：`0.1.3` 尚无 Release 或下载资产。只有用户明确授权，且已在本机生成并校验 `LarkBridge-0.1.3-macos-arm64.pkg` 后才进入安装流程；先按仓库约定备份，再打开系统安装器完成安装并打开 `/Applications/LarkBridge.app` 一次。已有规范配置会沿用，升级流程仍需按实际目标机验收。
 - **Agent 命令行等价**：已有规范配置的老用户可由本机 Agent 以当前普通用户运行 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade`。这一步替代打开应用一次，二者择一即可。须先确认应用内载荷为 `0.1.3`；运行旧版脚本不会安装新版。
 - **禁止升级清理**：升级不得执行卸载、`reset` 或 `--purge`，不得删除规范配置、工作区、用户记忆、状态或日志，不得绕过 Gatekeeper 或企业设备策略。
 - **升级验证**：完成打开应用或执行 Agent 命令行等价步骤后，读取应用版本并运行状态脚本。只汇报脱敏状态，不读取或展示 `config.json`：
@@ -409,7 +355,10 @@ plutil -extract CFBundleShortVersionString raw -o - /Applications/LarkBridge.app
 
 ## 文档
 
-- [离线安装与分发](docs/offline-install.md)（旧版说明；版本与组件差异以本文为准）
+- [仓库执行与交付约定](AGENTS.md)
+- [PKG 本机构建与验收](docs/pkg.md)
+- [当前交接说明](docs/HANDOFF.md)
+- [离线安装与分发](docs/offline-install.md)（组件与历史背景；现行交付以本文件和 `AGENTS.md` 为准）
 - [飞书企业自建应用配置与灰度排障](docs/FEISHU.md)
 - [员工智能体安装与升级指引](docs/INSTALL_AGENT.md)（历史参考）
 - [飞书 Bridge 速查](docs/Bridge速查.md)（历史参考）

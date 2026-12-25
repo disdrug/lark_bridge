@@ -1,18 +1,22 @@
-# LarkBridge for Mac 交接
+# LarkBridge for Mac 0.1.3 交接
 
 ## 新对话接续，先读
 
-- 请在包含 `.git` 的 `lark_bridge_mac/` 仓库根打开新对话，先运行 `git status --short`，同时核对 staged 与 unstaged 变化，并阅读当前工作树中的本文件。不要直接采用索引或 HEAD 中的旧版 `HANDOFF.md`，也不要清理、重置或覆盖现有修改。
-- 当前本地 `main`、`origin/main` 与 tag `v0.1.2` 均为 `2a8afdd315b0cffb5eaeb4bc1afd38eceac21108`。GitHub Actions [#6](https://github.com/disdrug/lark_bridge/actions/runs/51440225533) 已成功完成并发布 `v0.1.2`；后续接续无需再次发布。
-- 接续状态以当前工作树为准。保留全部已有修改，不清理、不重置、不覆盖，也不手动改动真实 Git 索引。
+- 请在包含 `.git` 的仓库根打开新对话，先阅读 [仓库执行约定](../AGENTS.md)、运行 `git status --short` 并查看当前工作树。保留已有修改，不清理、不重置、不覆盖，也不手动改动 Git 索引。
+- 当前 `package.json` 为 `0.1.3`；已推送的 `0.1.3` 功能基线是 `51d75d7`，当前分支在其上还包含后续小修。尚无 `v0.1.3` tag、GitHub Release 或可下载资产，不得把 `download-pkg.sh` 或历史发布 URL 写成当前可用入口。
+- `0.1.3` 目前只有 Mac 本地服务健康结果；本机已实测 Node 26 和原生 macOS 前提。该结果不代表真实 PKG 安装升级、签名公证或公开下载已经验收。
+- 长期只交付 Apple Silicon M 系列原生 `arm64` PKG 及同名 `.pkg.sha256`：`LarkBridge-0.1.3-macos-arm64.pkg` 与 `LarkBridge-0.1.3-macos-arm64.pkg.sha256`。不再构建、测试或发布 Intel `x64` 包。
+- Git 仅用于代码同步。默认本地构建不发布、不安装、不影响现有服务；只有用户明确要求并先备份时才安装或升级。不使用 GitHub Actions 或托管 runner；旧 workflow 已移除。
+- 本机构建目标为 `Mac.51vr.local` 的 `/Users/disdrug/code/lark/lark_bridge`。已有“更新 lark_bridge”会话须经用户授权由协调者直派，子 Agent 不得自行创建、调用或转派其他会话。
+- 本机入口已落地为 `npm run build:mac-local`（等价 `bash scripts/build-mac-local.sh`）；用户已在 Mac 本机时直接执行，无需再次确认或转交会话。脚本不接受构建参数，仅支持 `--help`，内部依次调用 `node scripts/build-offline.js --arch arm64` 和 `bash scripts/build-pkg.sh arm64`；首次输出到 `artifacts/macos-arm64/0.1.3/`，重复构建使用 `0.1.3-2/` 等新目录。
 
 ## 当前状态
 
-- **发布已完成。** [v0.1.2](https://github.com/disdrug/lark_bridge/releases/tag/v0.1.2) 已由 Actions #6 从 `2a8afdd` 发布为 GitHub prerelease，包含 arm64/x64 PKG、两份对应 `.pkg.sha256` 和 `download-pkg.sh` 共 5 项资产。PKG 未签名、未公证，预发布不是 Latest。发布已完成，不得修改 tag/Release 或再次运行发布流程。
-- **版本与包边界。** `c125c5c` 是已推送的 `0.1.1` 核心，关联 issue [#2](https://github.com/disdrug/lark_bridge/issues/2) 已关闭。当前 `0.1.2` 发布包来自 `2a8afdd`；`0.1.0`/`0.1.1` 包和修复 `src/config.js` 白名单前生成的缺文件候选均不能替代该发布包。
-- **Copilot CLI 与模型策略。** ZIP 与 PKG 只携带 Node、SDK 和生产依赖，不携带 Copilot CLI，也不携带 SDK 平台可选运行时。用户已有且 `copilot --version` 可用的系统 CLI 直接复用，缺少时唯一安装命令为 `npm install -g @github/copilot`，需要目标机已有 npm，登录另行提示。未对所有 Intel 版本完成实测，不承诺所有 Intel 版本兼容。系统 CLI 探测、协议和登录预检均在停止旧服务前完成，检查或升级失败不得停止旧服务。Bridge 不传 `--model`，也不在会话配置写入 `model` 或 `reasoningEffort`；新建会话沿用系统 CLI、账号与配置解析出的默认模型（可能为 `auto` 或具体型号），恢复已有会话沿用会话保存的模型选择。模型入口在本机 Copilot CLI，不在 LarkBridge `config.json`。
-- **打包与工作流修复已交付。** `2a8afdd` 修正 `src/config.js` 漏项、中文 ZIP 清单在 BSD `awk` 下的多字节校验，以及必需运行时文件和工作流校验。GitHub Actions #6 已在该提交上成功生成并发布双架构 PKG；修复前缺少 `src/config.js` 的候选包不得使用。
-- **Mac 核验边界。** Mac 已从 `0.1.0` 升级到 `0.1.2`，源码更新到 `602a508`。`602a508` 与发行源 `2a8afdd` 的运行时源码一致，`2a8afdd` 额外完成打包与发布校验修复。运行文件、服务单实例、飞书在线、Copilot 登录、原配置与绑定保留和中文指令解析已核验；**尚未在飞书客户端真实点击菜单**。源码核验不替代目标机真实 PKG 安装升级或飞书菜单点击验收。
+- **本地运行。** 已有 `0.1.3` 只在 Mac 本机服务通过健康检查；没有真实 Release，不承诺下载可用，也不将此结论扩展为任何目标机的安装升级验收。
+- **分发范围。** `scripts/build-offline.js` 仍保留历史双架构能力、`scripts/build-pkg.sh` 仍可识别 `x64`，但新规范明确禁止调用 Intel 路径。旧 `.github/workflows` 已移除；`scripts/download-pkg.sh` 仅为历史或未来真实发布时的可选通道，沿用原版本约定并拒绝 Intel。
+- **包边界。** ZIP 与 PKG 携带固定 Node `26.15.1`、SDK 和生产依赖，不携带 Copilot CLI，也不携带 SDK 平台可选运行时。目标机复用已有且 `copilot --version` 可用的系统 CLI；缺少时由用户在已有 npm 的普通用户环境执行 `npm install -g @github/copilot`，登录另行完成。
+- **当前工具约束。** 构建必须在 Apple Silicon 原生 macOS 本机进行，使用 Node/npm 与 Apple 命令行打包工具，并准备联网或 `.cache/offline-build/` 校验缓存。默认构建只产出被 Git 忽略的 `artifacts/` 文件，不提交安装包、缓存或本地配置。
+- **升级保护。** 预检或安装失败不得破坏现有服务与配置。只有用户明确要求安装或升级时，才先在仓库外 `0700` 私有目录备份配置目录、LaunchAgent、现有 app 或上一版 PKG，以及需要保留的工作区；安装器内部事务回滚不是持久备份，不能替代这一步。
 
 ## 正式环境隔离原则
 
@@ -20,7 +24,7 @@
 - 原生安装与升级验证只能使用专用测试 Mac、可回滚 VM 或获批隔离快照，并使用独立测试飞书应用、独立配置和独立凭据；同一 `appId` 不得同时运行两个后台实例。
 - PKG 会写入全局 `/Applications/LarkBridge.app`，源码目录或模拟测试不能代替隔离安装验证。测试记录只保留脱敏结论。
 
-## 已交付的 `0.1.1` 核心
+## 当前能力与继承的 `0.1.1` 核心
 
 - 首次本人私聊自动绑定，旧配置单一本人 ID 兼容。绑定按 `appId` 哈希独立存放。暂无专用无损解绑，`/new` 和普通 reset 都不等于重新绑定。
 - `/new` 建立新会话，并在后台总结旧会话到按用户隔离的记忆，最多 50 条、64 KiB。只保存偏好、身份、习惯，失败保留旧成功版本。
@@ -32,21 +36,24 @@
 
 ## 升级与 PKG 行为
 
-- 老用户仅一人，接受适当人工步骤。已取消 `postinstall` 等过度兼容要求，PKG 只安装 `/Applications/LarkBridge.app`，最终程序路径为 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge`。
-- **普通用户路径。** 安装 PKG 后打开 `/Applications/LarkBridge.app` 一次。已有有效规范配置时自动沿用，不要求重新输入身份或重新绑定。新用户按提示初始化。
-- **本机 Agent 等价路径。** 以当前普通用户运行 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade`，然后运行同目录 `scripts/status-mac.sh` 核验。它替代普通用户打开应用这一步，二者择一，不要叠加执行。
-- 升级复用现有配置，先检查系统 Copilot CLI 的可用性、协议和登录，再停止旧后台、切换新版本、启动并验证。预检或安装失败时保留旧服务和旧配置继续运行，不得先停服务。成功后保留身份配置、绑定、工作区、入站文件和记忆，避免半升级或双实例。
-- 升级不是飞书命令，不通过 `/new`、reset 或卡片触发。若 `/Applications/LarkBridge.app` 仍是 `0.1.0` 或未包含显式 `--upgrade` 的 `0.1.1`，不能靠旧版脚本完成升级，需先安装 `0.1.2` PKG。
-- `Info.plist` 保持 `NSHighResolutionCapable=true`，版本、PKG、README 与固定下载脚本摘要由定向测试共同校验。
+- 不提供未发布 Release 的下载说明或旧式命令。`download-pkg.sh` 只在未来确有真实 Release 时作为可选下载通道，并继续拒绝 Intel。
+- 入口只在 `artifacts/macos-arm64/<version>/`（重复构建为 `<version>-N`）生成未签名的内部 `LarkBridge-0.1.3-macos-arm64.pkg` 及同名 `.pkg.sha256`。脚本内部使用临时目录，不调用签名、公证或发布，不会打开、安装或重启现有服务。
+- 本地交付前在入口本次打印的 `artifacts/macos-arm64/0.1.3/`（或后续 `-N` 目录）执行 `shasum -a 256 -c LarkBridge-0.1.3-macos-arm64.pkg.sha256`，并核对 sidecar 为 64 位小写哈希、两个空格和精确文件名；旧版本或旧 `x64` 文件不得混入交付。
+- 入口已自动校验 sidecar、SHA-256、唯一 `Applications/LarkBridge.app`、必需运行时文件与执行权限、manifest/版本、`runtime/bin/node` 仅 `arm64` 与 `26.15.1`，并在隔离 `HOME`/`COPILOT_HOME` 下导入 `src/index.js` 确认入口可用；无需重复运行会触碰服务的 smoke。
+- 只有用户明确授权安装或升级时才先备份。已有配置用户由本机 Agent 或普通用户显式执行 `/Applications/LarkBridge.app/Contents/Resources/LarkBridge/scripts/install-mac.sh --upgrade`，或打开 `/Applications/LarkBridge.app` 一次，二者择一。
+- 升级复用现有配置，先检查系统 Copilot CLI 的可用性、协议和登录，再停止旧后台、切换新版本、启动并验证。预检或安装失败时保留旧服务和旧配置继续运行，不得先停服务；不得用卸载、`--purge`、`reset` 或删除用户数据回退。
+- 安装或升级后的状态核验只读执行 `scripts/status-mac.sh`，仅汇报脱敏健康状态和退出码；不在未授权时发送真实飞书消息或触发额外服务操作。
 
 ## 接续事项
 
-- 发布已完成，不重新创建 tag/Release，不重跑 `publish=true`，不修改 Actions #6 或 `v0.1.2` 资产。
-- 如继续真机验收，只补做飞书客户端真实点击“新建会话”“切换会话”及必要的目标机 PKG 安装升级验证；这些补验不触发重新发布。
-- `602a508` 的 Mac 源码升级与发行运行代码一致，但尚未完成真实飞书菜单点击；不得把源码核验写成该验收已通过。
+- 统一入口 `scripts/build-mac-local.sh` 与 `npm run build:mac-local` 已落地；用户在本机时直接运行，不要求额外确认，也不要求经由其他会话。
+- 如有构建任务，仅在本机按该入口生成和校验 arm64 交付物；不发布、不安装、不重启服务，不运行 GitHub Actions，不测试或发布 Intel。
+- 如需安装升级验收，只在用户明确授权并完成备份后进行，只验证实际产物与脱敏状态；不得把 `0.1.3` 写成已有 Release 或可下载。
+- 保留当前本地服务工作状态，除非用户明确要求变更。
 
 ## 文档索引
 
+- [仓库执行与交付约定](../AGENTS.md)
 - [项目 README](../README.md)
 - [PKG 方案](pkg.md)
 - [新版需求基线](bridge-prd.md)

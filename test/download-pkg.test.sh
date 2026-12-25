@@ -7,7 +7,6 @@ umask 077
 TEST_DIR=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -P "${TEST_DIR}/.." && pwd)
 DOWNLOAD_SCRIPT="${REPO_ROOT}/scripts/download-pkg.sh"
-README_FILE="${REPO_ROOT}/README.md"
 
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/download-pkg-test.XXXXXXXX")
 MOCK_BIN="${TEST_ROOT}/mock bin"
@@ -132,11 +131,6 @@ fi
 
 base_url="https://github.com/disdrug/lark_bridge/releases/download/v0.1.3"
 case "$url" in
-  "${base_url}/download-pkg.sh")
-    kind="bootstrap"
-    package_arch=""
-    expected_name="download-pkg.sh"
-    ;;
   "${base_url}/LarkBridge-0.1.3-macos-arm64.pkg")
     kind="package"
     package_arch="arm64"
@@ -147,16 +141,6 @@ case "$url" in
     package_arch="arm64"
     expected_name="LarkBridge-0.1.3-macos-arm64.pkg"
     ;;
-  "${base_url}/LarkBridge-0.1.3-macos-x64.pkg")
-    kind="package"
-    package_arch="x64"
-    expected_name="LarkBridge-0.1.3-macos-x64.pkg"
-    ;;
-  "${base_url}/LarkBridge-0.1.3-macos-x64.pkg.sha256")
-    kind="checksum"
-    package_arch="x64"
-    expected_name="LarkBridge-0.1.3-macos-x64.pkg"
-    ;;
   *)
     printf 'unexpected curl URL: %s\n' "$url" >&2
     exit 90
@@ -166,25 +150,6 @@ esac
 if [ -z "$output_path" ]; then
   printf 'missing --output path\n' >&2
   exit 91
-fi
-
-if [ "$kind" = "bootstrap" ]; then
-  case "${MOCK_BOOTSTRAP_MODE:-ok}" in
-    ok)
-      cp "$MOCK_DOWNLOAD_SCRIPT" "$output_path"
-      ;;
-    tamper)
-      printf '%s\n' 'exit 0' >"$output_path"
-      ;;
-    fail)
-      exit 22
-      ;;
-    *)
-      printf 'unexpected bootstrap mode\n' >&2
-      exit 93
-      ;;
-  esac
-  exit 0
 fi
 
 case "${MOCK_CURL_FAIL_KIND:-}" in
@@ -269,7 +234,6 @@ begin_case() {
   curl_metadata="ok"
   bad_sidecar=""
   open_exit="0"
-  bootstrap_mode="ok"
 }
 
 run_test_command() {
@@ -285,17 +249,11 @@ run_test_command() {
   MOCK_CURL_METADATA="$curl_metadata" \
   MOCK_BAD_SIDECAR="$bad_sidecar" \
   MOCK_OPEN_EXIT="$open_exit" \
-  MOCK_DOWNLOAD_SCRIPT="$DOWNLOAD_SCRIPT" \
-  MOCK_BOOTSTRAP_MODE="$bootstrap_mode" \
   "$@"
 }
 
 run_download() {
   run_test_command sh "$DOWNLOAD_SCRIPT" "$@"
-}
-
-run_bootstrap() {
-  run_test_command sh -c "$bootstrap_command"
 }
 
 expect_success() {
@@ -352,31 +310,22 @@ assert_no_saved_package() {
   done
 }
 
-# 1. Contract checks: README pins the exact script hash and command shape.
+# 1. Contract checks: fixed version, Apple Silicon-only downloader, and syntax.
 begin_case
 if ! sh -n "$DOWNLOAD_SCRIPT"; then
   fail "download-pkg.sh has invalid shell syntax"
 fi
-script_hash_output=$(shasum -a 256 "$DOWNLOAD_SCRIPT")
-script_hash=${script_hash_output%% *}
-assert_file_contains "$script_hash" "$README_FILE"
-assert_file_contains "https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/download-pkg.sh" "$README_FILE"
-assert_file_contains "shasum -a 256 -c -" "$README_FILE"
+assert_file_contains 'RELEASE_TAG="v0.1.3"' "$DOWNLOAD_SCRIPT"
+assert_file_contains 'RELEASE_VERSION="0.1.3"' "$DOWNLOAD_SCRIPT"
+assert_file_contains 'package_arch="arm64"' "$DOWNLOAD_SCRIPT"
+assert_file_not_contains "macos-x64" "$DOWNLOAD_SCRIPT"
+assert_file_not_contains 'package_arch="x64"' "$DOWNLOAD_SCRIPT"
 if grep -E '^[[:space:]]*(sudo|xattr|spctl|installer)([[:space:]]|$)' "$DOWNLOAD_SCRIPT" >/dev/null 2>&1; then
   fail "download-pkg.sh must not invoke sudo, xattr, spctl, or installer"
 fi
 assert_file_contains 'open "$reserved_path"' "$DOWNLOAD_SCRIPT"
-bootstrap_command=$(awk '
-  /^## v0\.1\.3 内测：下载并打开 PKG$/ { in_section=1; next }
-  in_section && /^```bash$/ { in_code=1; next }
-  in_code && /^```$/ { exit }
-  in_code { print }
-' "$README_FILE")
-if [ -z "$bootstrap_command" ]; then
-  fail "README one-line bootstrap command was not found"
-fi
 PASSED=$((PASSED + 1))
-printf 'ok %s - README pin, script contract, and syntax\n' "$TEST_NUMBER"
+printf 'ok %s - fixed version, Apple Silicon contract, and syntax\n' "$TEST_NUMBER"
 
 # 2. Native Apple Silicon download, verification, save, and default open.
 begin_case
@@ -395,20 +344,22 @@ assert_temp_clean
 PASSED=$((PASSED + 1))
 printf 'ok %s - native arm64 default download and open\n' "$TEST_NUMBER"
 
-# 3. Intel x64 with --download-only must not call open.
+# 3. Intel Macs are clearly rejected before any network request.
 begin_case
 uname_m="x86_64"
 proc_translated="0"
 arm64_hardware="0"
-expect_success "Intel x64" --download-only
-package_path="${downloads_dir}/LarkBridge-0.1.3-macos-x64.pkg"
-assert_package_content "$package_path" "x64"
+expect_failure "Intel Mac"
 assert_not_opened
-assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/LarkBridge-0.1.3-macos-x64.pkg" "$curl_log"
-assert_file_not_contains "macos-arm64" "$curl_log"
+assert_no_saved_package
+if [ -s "$curl_log" ]; then
+  fail "Intel Mac must fail before curl"
+fi
+assert_file_contains "仅支持 Apple Silicon M 系列" "$output_file"
+assert_file_contains "不支持 Intel Mac" "$output_file"
 assert_temp_clean
 PASSED=$((PASSED + 1))
-printf 'ok %s - Intel x64 with --download-only\n' "$TEST_NUMBER"
+printf 'ok %s - Intel Mac rejected before network\n' "$TEST_NUMBER"
 
 # 4. Rosetta reports x86_64 but must select physical Apple Silicon arm64.
 begin_case
@@ -454,6 +405,8 @@ expect_failure "package download failure"
 assert_not_opened
 assert_no_saved_package
 assert_temp_clean
+assert_file_contains "当前版本 v0.1.3 可能尚未发布" "$output_file"
+assert_file_contains "优先使用本地 Mac 构建的 PKG" "$output_file"
 PASSED=$((PASSED + 1))
 printf 'ok %s - package download failure does not open\n' "$TEST_NUMBER"
 
@@ -583,50 +536,5 @@ fi
 assert_not_opened
 PASSED=$((PASSED + 1))
 printf 'ok %s - unknown option rejected\n' "$TEST_NUMBER"
-
-# 18. Execute the exact README one-line command with offline mocks.
-begin_case
-uname_m="arm64"
-if ! run_bootstrap >"$output_file" 2>&1; then
-  fail "README bootstrap success: command failed"
-fi
-package_path="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
-assert_package_content "$package_path" "arm64"
-assert_opened "$package_path"
-assert_file_contains "download-pkg.sh" "$curl_log"
-assert_file_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
-assert_temp_clean
-PASSED=$((PASSED + 1))
-printf 'ok %s - README one-line command succeeds end to end\n' "$TEST_NUMBER"
-
-# 19. Bootstrap download failure must stop before execution.
-begin_case
-bootstrap_mode="fail"
-if run_bootstrap >"$output_file" 2>&1; then
-  fail "README bootstrap download failure: command unexpectedly succeeded"
-fi
-assert_not_opened
-assert_no_saved_package
-assert_temp_clean
-assert_file_contains "download-pkg.sh" "$curl_log"
-assert_file_not_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
-assert_file_not_contains "已检测到" "$output_file"
-PASSED=$((PASSED + 1))
-printf 'ok %s - README bootstrap download failure does not execute\n' "$TEST_NUMBER"
-
-# 20. A tampered bootstrap script fails the pinned SHA256 check and is not run.
-begin_case
-bootstrap_mode="tamper"
-if run_bootstrap >"$output_file" 2>&1; then
-  fail "README bootstrap checksum failure: tampered script was accepted"
-fi
-assert_not_opened
-assert_no_saved_package
-assert_temp_clean
-assert_file_contains "download-pkg.sh" "$curl_log"
-assert_file_not_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
-assert_file_contains "FAILED" "$output_file"
-PASSED=$((PASSED + 1))
-printf 'ok %s - README bootstrap checksum rejects tampered script\n' "$TEST_NUMBER"
 
 printf '\n全部通过：%s 个离线 mock 测试。\n' "$PASSED"
