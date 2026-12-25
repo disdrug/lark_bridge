@@ -99,7 +99,7 @@ test('prompt template validation rejects missing, unknown, and invalid values', 
   );
 });
 
-test('policy uses the local model defaults and exposes only the fixed delivery tool', () => {
+test('policy uses the local model defaults and exposes delivery and document tools', () => {
   const workspace = path.resolve('synthetic-workspace');
   const factory = createSessionConfigFactory(workspace, {
     defineTool: defineFakeTool,
@@ -108,13 +108,13 @@ test('policy uses the local model defaults and exposes only the fixed delivery t
   const config = factory();
   const prompt = config.systemMessage.content;
 
-  assert.equal(Object.hasOwn(config, 'model'), false);
-  assert.equal(Object.hasOwn(config, 'inference'), false);
+  assert.equal(config.model, 'claude-sonnet-5.5');
+  assert.equal(config.inference, undefined);
   assert.equal(config.enableConfigDiscovery, true);
   assert.equal(config.permissions.mode, 'manual');
   assert.deepEqual(
     config.tools.definitions.map((tool) => tool.name),
-    ['send_file_to_chat'],
+    ['send_file_to_chat', 'read_lark_document'],
   );
   assert.equal(config.tools.availableTools, undefined);
   assert.equal(config.tools.excludedTools, undefined);

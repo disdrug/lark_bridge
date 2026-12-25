@@ -5,8 +5,8 @@ LC_ALL=C
 umask 077
 
 REPOSITORY="disdrug/lark_bridge"
-RELEASE_TAG="v0.1.2"
-RELEASE_VERSION="0.1.2"
+RELEASE_TAG="v0.1.3"
+RELEASE_VERSION="0.1.3"
 RELEASE_BASE_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}"
 GITHUB_RELEASE_ASSET_PREFIX="https://release-assets.githubusercontent.com/"
 
@@ -42,7 +42,7 @@ usage() {
   cat <<'EOF'
 用法：download-pkg.sh [--download-only]
 
-下载并校验 LarkBridge for Mac v0.1.2 内测 PKG，然后打开 macOS 系统安装器。
+下载并校验 LarkBridge for Mac v0.1.3 内测 PKG，然后打开 macOS 系统安装器。
 
 选项：
   --download-only  仅下载并校验 PKG，不打开系统安装器

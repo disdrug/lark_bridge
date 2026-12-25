@@ -1,6 +1,9 @@
 import { constants as fsConstants, promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
+import { createLarkDocumentTool } from './lark-document.js';
+
+import { DEFAULT_COPILOT_MODEL } from './config.js';
 
 const PERMISSION_REJECTION = 'This operation is not allowed by LarkBridge.';
 const DELIVERY_TOOL = 'send_file_to_chat';
@@ -111,15 +114,67 @@ export function renderBridgeInstructions({ workspacePath, userMemory } = {}) {
 
 const BRIDGE_PROMPT_TEMPLATE = readPromptTemplate(PROMPT_PATH);
 
-// Existing copilot-core.js imports these names. The local Copilot CLI owns model
-// selection, so the policy accepts any model reported by that runtime instead
-// of requiring a bridge-specific model identifier.
+// Runtime model catalog responses are advisory. Current-model responses are
+// checked structurally and, when a valid ID is present, against the configured
+// selection returned by the runtime.
 export function isRequiredCopilotModel(model) {
   return Boolean(model && typeof model === 'object' && !Array.isArray(model));
 }
 
 export function isRequiredCurrentModel(model) {
   return Boolean(model && typeof model === 'object' && !Array.isArray(model));
+}
+
+function isUsableModelId(value) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 4096 &&
+    value.trim() === value &&
+    !/\s/u.test(value) &&
+    !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value)
+  );
+}
+
+function splitModelSelectionId(value) {
+  const separator = value.indexOf('/');
+  if (separator <= 0 || separator === value.length - 1) {
+    return { providerId: null, modelId: value };
+  }
+  return {
+    providerId: value.slice(0, separator),
+    modelId: value.slice(separator + 1),
+  };
+}
+
+export function classifyCopilotModelSelection(configuredModel, currentModel) {
+  if (!isUsableModelId(configuredModel)) return 'unknown';
+  const currentModelId = currentModel?.modelId;
+  if (!isUsableModelId(currentModelId)) return 'unknown';
+
+  const requested = splitModelSelectionId(configuredModel);
+  const actual = splitModelSelectionId(currentModelId);
+  const actualProviderId = isUsableModelId(currentModel.providerId)
+    ? currentModel.providerId
+    : null;
+
+  // `auto` is a virtual SDK selection. An explicitly configured Auto session may
+  // report either `auto` or the concrete model chosen for the request.
+  if (requested.providerId === null && requested.modelId === 'auto') return 'match';
+  if (actual.providerId === null && actual.modelId === 'auto') return 'mismatch';
+
+  if (requested.providerId !== null) {
+    if (actualProviderId !== null && actualProviderId !== requested.providerId) {
+      return 'mismatch';
+    }
+    if (actual.providerId !== null && actual.providerId !== requested.providerId) {
+      return 'mismatch';
+    }
+    return actual.modelId === requested.modelId ? 'match' : 'mismatch';
+  }
+
+  // A bare configured ID may be reported as `id` or `provider/id`.
+  return actual.modelId === requested.modelId ? 'match' : 'mismatch';
 }
 
 // 创建和恢复会话始终使用同一组限制。工具定义可以复用，授权必须在调用时
@@ -129,6 +184,10 @@ export function createSessionConfigFactory(canonicalWorkspace, deps, currentTurn
     workspacePath: canonicalWorkspace,
     userMemory: typeof deps.userMemory === 'string' ? deps.userMemory : undefined,
   });
+  const model =
+    typeof deps.model === 'string' && deps.model.length > 0
+      ? deps.model
+      : DEFAULT_COPILOT_MODEL;
   const tools = [deps.defineTool(DELIVERY_TOOL, {
     description: 'Send one selected file readable by the local Copilot CLI to the current Feishu private chat. Accepts a workspace-relative or absolute path and has no recipient parameter.',
     parameters: {
@@ -201,6 +260,16 @@ export function createSessionConfigFactory(canonicalWorkspace, deps, currentTurn
     },
   })];
 
+  tools.push(createLarkDocumentTool({
+    ...deps.larkDocument,
+    defineTool: deps.defineTool,
+    currentTurn,
+  }));
+
+  if (Array.isArray(deps.extraTools)) {
+    tools.push(...deps.extraTools);
+  }
+
   // 本地定制：不限制工具集合，并尊重 Copilot 运行时给出的审批策略字段。
   // 无人工交互时，只在运行时允许自动批准的情况下返回 approve-once。
   const onPermissionRequest = (request, invocation) => {
@@ -254,9 +323,10 @@ export function createSessionConfigFactory(canonicalWorkspace, deps, currentTurn
     return { kind: 'user-not-available' };
   };
 
-  // 未列出的选项沿用 CLI 默认值，使模型、推理参数、指令、skills、MCP、
+  // 其余未列出的选项沿用 CLI 默认值，使推理参数、指令、skills、MCP、
   // 子代理、hooks、插件与记忆的加载方式与本机直接运行 Copilot 一致。
   return () => ({
+    model,
     systemMessage: { mode: 'append', content: prompt },
     workingDirectory: canonicalWorkspace,
     tools: {

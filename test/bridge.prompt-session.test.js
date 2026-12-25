@@ -211,7 +211,7 @@ async function createDirectCopilotHarness(t, {
     rpc: {
       model: {
         async getCurrent() {
-          return { modelId: 'local-model' };
+          return { modelId: 'claude-sonnet-5.5' };
         },
       },
     },
@@ -360,7 +360,7 @@ test('direct Copilot /new prewarms the client and persists the new session', asy
 
   assert.equal(result.text, DIRECT_NEW_SESSION_TEXT);
   assert.equal(harness.calls.starts, 1);
-  assert.equal(harness.calls.listModels, 1);
+  assert.equal(harness.calls.listModels, 0);
   assert.equal(harness.calls.creates, 1);
   assert.equal(harness.calls.saves.length, 1);
   assert.equal(harness.calls.saves[0].sessionId, 'session-fresh');

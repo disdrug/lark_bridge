@@ -341,8 +341,11 @@ async function createHarness(t, options = {}) {
     t,
     'lark-bridge-owner-binding-',
   );
+  const configPath = path.join(bindingState, 'config.json');
+  await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
   const ownerBinding = options.ownerBinding ?? createOwnerBinding({
     config,
+    configPath,
     stateDirectory: bindingState,
   });
   if (!options.ownerBinding) await ownerBinding.load();
@@ -403,7 +406,6 @@ test('rejected events explain the failed check without logging IDs or forwarding
 
   const rejected = harness.logs.filter((entry) => entry.reason === 'unauthorized');
   assert.deepEqual(rejected.map((entry) => entry.stage).sort(), [
-    'not_private_chat',
     'not_user',
     'open_id_mismatch',
     'open_id_mismatch',
@@ -429,7 +431,9 @@ test('first valid private message binds through owner-binding and flush waits fo
     workspace,
     copilotPath: '/opt/copilot-canary',
   };
-  const persisted = createOwnerBinding({ config, stateDirectory: bindingState });
+  const configPath = path.join(bindingState, 'config.json');
+  await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
+  const persisted = createOwnerBinding({ config, configPath, stateDirectory: bindingState });
   await persisted.load();
   const started = deferred();
   const release = deferred();
@@ -442,6 +446,12 @@ test('first valid private message binds through owner-binding and flush waits fo
     },
   };
   const harness = await createHarness(t, { workspace, ownerBinding });
+
+  harness.bridge.onEvent(rawEvent({ chatType: 'group', openId: OTHER_OPEN_ID }));
+  harness.bridge.onEvent(rawEvent({ chatType: 'group', senderType: 'bot' }));
+  await harness.bridge.flush();
+  assert.equal(persisted.getOwnerOpenId(), null);
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).allowedOpenIds, []);
 
   harness.bridge.onEvent(rawEvent({ messageId: 'om_first_bind' }));
   await started.promise;
@@ -1890,7 +1900,9 @@ test('corrupt persisted state fails closed with a fixed error', async (t) => {
     copilotPath: '/opt/copilot-canary',
   };
   const bindingState = await createTempDirectory(t, 'lark-owner-corrupt-');
-  const ownerBinding = createOwnerBinding({ config, stateDirectory: bindingState });
+  const configPath = path.join(bindingState, 'config.json');
+  await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
+  const ownerBinding = createOwnerBinding({ config, configPath, stateDirectory: bindingState });
   await ownerBinding.load();
   await assert.rejects(
     createBridge({

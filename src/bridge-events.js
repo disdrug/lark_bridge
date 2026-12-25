@@ -79,6 +79,49 @@ export function classifyMessage(input, owner, maxContentChars) {
   return { id: messageId, task: { kind, chatId, messageId, messageType, content } };
 }
 
+// 群消息不会经过首次私聊绑定；这里只提取和校验事件，不作授权决定。
+export function inspectGroupMessage(input, selfOpenId, maxContentChars) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.hasOwn(input, 'operator') || Object.hasOwn(input, 'action') ||
+      Object.hasOwn(input, 'event_key')) return { reason: 'invalid' };
+
+  const { sender, message } = input;
+  if (!sender || typeof sender !== 'object' || Array.isArray(sender) ||
+      !message || typeof message !== 'object' || Array.isArray(message) ||
+      message.chat_type !== 'group' ||
+      !['user', 'bot'].includes(sender.sender_type)) return { reason: 'invalid' };
+
+  const senderOpenId = sender.sender_id?.open_id;
+  const { message_id: messageId, chat_id: chatId, message_type: messageType, content } = message;
+  if (!isValidOwnerOpenId(senderOpenId) || !matches(messageId, SAFE_IDENTIFIER) ||
+      !matches(chatId, SAFE_IDENTIFIER) || typeof content !== 'string' ||
+      typeof messageType !== 'string') return { reason: 'invalid' };
+  const tooLarge = content.length > maxContentChars;
+  if (message.mentions !== undefined && !Array.isArray(message.mentions)) {
+    return { reason: 'invalid' };
+  }
+  const mentions = message.mentions ?? [];
+  const mentionsSelf = isValidOwnerOpenId(selfOpenId) && mentions.some((mention) =>
+    mention && typeof mention === 'object' && mention.key !== '@_all' &&
+    mention.mentioned_type !== 'user' && mention.id?.open_id === selfOpenId,
+  );
+  return {
+    id: messageId,
+    chatId,
+    senderType: sender.sender_type,
+    senderOpenId,
+    senderName: typeof sender.name === 'string' ? sender.name : '',
+    messageType,
+    content: tooLarge ? '' : content,
+    tooLarge,
+    mentions,
+    mentionsSelf,
+    hasMentions: mentions.length > 0,
+    parentId: typeof message.parent_id === 'string' ? message.parent_id : null,
+    threadId: typeof message.thread_id === 'string' ? message.thread_id : null,
+  };
+}
+
 export function classifyMenu(event, owner) {
   const task = taskForMenuKey(event.event_key);
   if (!task) return { reason: 'unsupported_key' };

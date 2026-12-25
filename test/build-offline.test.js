@@ -52,7 +52,7 @@ async function extractZip(zipPath, destination) {
   return path.join(destination, "LarkBridge");
 }
 
-async function createFixture({ version = "0.1.2" } = {}) {
+async function createFixture({ version = "0.1.3" } = {}) {
   const workspace = await fsp.mkdtemp(path.join(os.tmpdir(), "lark offline 中文 "));
   const sourceRoot = path.join(workspace, "source");
   const inputsRoot = path.join(workspace, "inputs");
@@ -156,6 +156,8 @@ async function createFixture({ version = "0.1.2" } = {}) {
         name: "@microsoft/copilot-sdk",
         version: "2.0.16",
         license: "MIT",
+        type: "module",
+        main: "dist/index.js",
         dependencies: {
           koffi: "3.3.8",
           "lossless-json": "4.3.3",
@@ -167,7 +169,7 @@ async function createFixture({ version = "0.1.2" } = {}) {
           "@microsoft/copilot-sdk-darwin-x64": "2.0.16",
         },
       },
-      { LICENSE: "MIT Copilot SDK license\n", "dist/index.js": "export {};\n" },
+      { LICENSE: "MIT Copilot SDK license\n", "dist/index.js": "export function defineTool(name, options) { return { name, ...options }; }\n" },
     );
     await createPackage(
       path.join(root, "@microsoft/copilot-sdk/node_modules"),
@@ -196,7 +198,7 @@ async function createFixture({ version = "0.1.2" } = {}) {
 }
 
 async function createRepositoryFixture() {
-  const fixture = await createFixture({ version: "0.1.2" });
+  const fixture = await createFixture({ version: "0.1.3" });
   await fsp.rm(fixture.sourceRoot, { recursive: true, force: true });
   await fsp.mkdir(fixture.sourceRoot, { recursive: true });
   for (const relative of ["package.json", "package-lock.json", "prompt.md"]) {
@@ -218,11 +220,11 @@ async function createRepositoryFixture() {
   return fixture;
 }
 
-test("package, lockfile, README, and downloader share the 0.1.2 release version", async () => {
+test("package, lockfile, README, and downloader share the 0.1.3 release version", async () => {
   const packageJson = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package.json"), "utf8"));
   const lock = JSON.parse(await fsp.readFile(path.join(REPO_ROOT_FROM_TEST, "package-lock.json"), "utf8"));
   const version = packageJson.version;
-  assert.equal(version, "0.1.2");
+  assert.equal(version, "0.1.3");
   assert.equal(lock.version, version);
   assert.equal(lock.packages[""].version, version);
 
@@ -252,7 +254,7 @@ test("package, lockfile, README, and downloader share the 0.1.2 release version"
 });
 
 test("offline builder creates deterministic arm64 and x64 archives with strict whitelist and manifest", async () => {
-  const fixture = await createFixture({ version: "0.1.2" });
+  const fixture = await createFixture({ version: "0.1.3" });
   try {
     const result = await buildOfflineArtifacts({
       sourceRoot: fixture.sourceRoot,
@@ -263,12 +265,12 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
       stageDependencies: fixture.stageDependencies,
     });
 
-    assert.equal(result.version, "0.1.2");
+    assert.equal(result.version, "0.1.3");
     assert.equal(result.artifacts.length, 2);
     assert.deepEqual(result.artifacts.map((artifact) => artifact.arch), ["arm64", "x64"]);
 
     for (const artifact of result.artifacts) {
-      const expectedName = `lark-bridge-mac-0.1.2-macos-${artifact.arch}.zip`;
+      const expectedName = `lark-bridge-mac-0.1.3-macos-${artifact.arch}.zip`;
       assert.equal(path.basename(artifact.zipPath), expectedName);
       assert.deepEqual(await inspectZip(artifact.zipPath), await inspectZip(artifact.zipPath));
 
@@ -339,7 +341,7 @@ test("offline builder creates deterministic arm64 and x64 archives with strict w
         (await readZipEntry(artifact.zipPath, entries, "LarkBridge/offline-manifest.json")).toString("utf8"),
       );
       assert.equal(manifest.schemaVersion, 1);
-      assert.equal(manifest.version, "0.1.2");
+      assert.equal(manifest.version, "0.1.3");
       assert.equal(manifest.arch, artifact.arch);
       assert.equal(manifest.platform, "darwin");
       assert.equal(manifest.rootDirectory, "LarkBridge");
@@ -436,7 +438,7 @@ test("offline ZIP runs its packaged installer and loads the Chinese-menu runtime
 
           const root = process.argv[1];
           const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-          assert.equal(pkg.version, "0.1.2");
+          assert.equal(pkg.version, "0.1.3");
           const load = (relative) => import(pathToFileURL(path.join(root, relative)).href);
           const configModule = await load("src/config.js");
           const bridgeModule = await load("src/bridge.js");

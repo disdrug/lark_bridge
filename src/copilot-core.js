@@ -3,9 +3,11 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { DEFAULT_COPILOT_MODEL } from './config.js';
+import { restrictBotSessionConfig } from './group-session.js';
 import {
+  classifyCopilotModelSelection,
   createSessionConfigFactory,
-  isRequiredCopilotModel,
   isRequiredCurrentModel,
 } from './copilot-policy.js';
 import { MAX_INCOMING_FILE_BYTES, isSendPath } from './files.js';
@@ -166,6 +168,20 @@ function modelUnavailableError() {
   return bridgeError(
     'COPILOT_MODEL_UNAVAILABLE',
     'Required Copilot model configuration is unavailable.',
+  );
+}
+
+function modelMismatchError(expectedModel, current) {
+  const providerId = isSafeNonEmptyString(current?.providerId) &&
+    !/\s/u.test(current.providerId)
+    ? current.providerId
+    : null;
+  const reported = providerId && !current.modelId.startsWith(`${providerId}/`)
+    ? `${providerId}/${current.modelId}`
+    : current.modelId;
+  return bridgeError(
+    'COPILOT_MODEL_UNAVAILABLE',
+    `Copilot model mismatch: configured "${expectedModel}", runtime reported "${reported}".`,
   );
 }
 
@@ -442,11 +458,21 @@ function validateAdapterConfig(config) {
   ) {
     throw bridgeError('COPILOT_CONFIG_INVALID', 'Copilot configuration is invalid.');
   }
+  if (
+    config.model !== undefined &&
+    (!isSafeNonEmptyString(config.model) ||
+      config.model.trim() !== config.model ||
+      /\s/u.test(config.model))
+  ) {
+    throw bridgeError('COPILOT_CONFIG_INVALID', 'Copilot configuration is invalid.');
+  }
   const workspace = path.resolve(config.workspace);
+  const model = config.model === undefined ? DEFAULT_COPILOT_MODEL : config.model;
 
   return {
     appIdHash: hashAppId(config.appId),
     workspace,
+    model,
     workingDirectory:
       config.workingDirectory === undefined
         ? workspace
@@ -799,6 +825,7 @@ export async function createCopilotAdapter(config, deps) {
     workspace: fileWorkspace,
     workingDirectory,
     copilotPath,
+    model,
   } = validateAdapterConfig(config);
   const hasSeparateWorkingDirectory = config.workingDirectory !== undefined;
 
@@ -899,7 +926,6 @@ export async function createCopilotAdapter(config, deps) {
   let activeSession = null;
   let activeSessionFresh = false;
   let sessionCleanupPromise = null;
-  let modelValidationPromise = null;
   let queueTail = Promise.resolve();
   let stopped = false;
   let stopPromise = null;
@@ -911,7 +937,12 @@ export async function createCopilotAdapter(config, deps) {
   let pendingAskCount = 0;
   const createBaseSessionConfig = createSessionConfigFactory(
     canonicalFileWorkspace,
-    { ...deps, userMemory: DYNAMIC_MEMORY_HINT },
+    {
+      ...deps,
+      userMemory: DYNAMIC_MEMORY_HINT,
+      model,
+      larkDocument: { config, stateDirectory, env: runtimeEnv, documentApi: deps.documentApi },
+    },
     () => stopped ? null : activeAttempt,
   );
   const makeSessionConfig = ({ backgroundSummary = false } = {}) => {
@@ -920,7 +951,7 @@ export async function createCopilotAdapter(config, deps) {
       workingDirectory: canonicalWorkspace,
     };
     if (!backgroundSummary) {
-      return config;
+      return deps.groupBotRestricted === true ? restrictBotSessionConfig(config) : config;
     }
     return {
       ...config,
@@ -1236,7 +1267,6 @@ export async function createCopilotAdapter(config, deps) {
         }
         if (!summarySession) {
           await ensureClientStarted();
-          await ensureModelAvailable();
           summarySession = await openSession(record, { backgroundSummary: true });
           if (summarySession?.sessionId !== sessionId) {
             await disconnectBestEffort(summarySession);
@@ -1385,39 +1415,6 @@ export async function createCopilotAdapter(config, deps) {
     }
   }
 
-  function ensureModelAvailable() {
-    if (stopped) {
-      return Promise.reject(stoppedError());
-    }
-    if (!modelValidationPromise) {
-      modelValidationPromise = (async () => {
-        let models;
-        try {
-          models = await withTimeout(
-            Promise.resolve().then(() => client.listModels()),
-            sessionTimeoutMs,
-            modelUnavailableError(),
-          );
-        } catch {
-          if (stopped) {
-            throw stoppedError();
-          }
-          throw modelUnavailableError();
-        }
-        if (stopped) {
-          throw stoppedError();
-        }
-        if (
-          !Array.isArray(models) ||
-          !models.some((model) => isRequiredCopilotModel(model))
-        ) {
-          throw modelUnavailableError();
-        }
-      })();
-    }
-    return modelValidationPromise;
-  }
-
   async function verifyCurrentModel(session) {
     let current;
     try {
@@ -1437,6 +1434,9 @@ export async function createCopilotAdapter(config, deps) {
     }
     if (!isRequiredCurrentModel(current)) {
       throw modelUnavailableError();
+    }
+    if (classifyCopilotModelSelection(model, current) === 'mismatch') {
+      throw modelMismatchError(model, current);
     }
   }
 
@@ -1598,7 +1598,6 @@ export async function createCopilotAdapter(config, deps) {
     }
 
     await ensureClientStarted();
-    await ensureModelAvailable();
     if (stopped) {
       throw stoppedError();
     }
@@ -1651,7 +1650,6 @@ export async function createCopilotAdapter(config, deps) {
       : storedRecord;
 
     await ensureClientStarted();
-    await ensureModelAvailable();
     if (stopped) {
       throw stoppedError();
     }
@@ -2151,7 +2149,6 @@ export async function createCopilotAdapter(config, deps) {
       if (signal?.aborted) {
         throw abortedError();
       }
-      await ensureModelAvailable();
       if (signal?.aborted) {
         throw abortedError();
       }

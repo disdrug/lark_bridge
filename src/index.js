@@ -168,6 +168,8 @@ export async function main({
       { createUsageTracker },
       { createSessionBrowser },
       { createSessionIntegration },
+      { createGroupCollaboration },
+      { createGroupSessionFactory },
     ] = await Promise.all([
       import('./config.js'),
       import('./files.js'),
@@ -179,6 +181,8 @@ export async function main({
       import('./usage.js'),
       import('./session-browser.js'),
       import('./session-integration.js'),
+      import('./group-collaboration.js'),
+      import('./group-session.js'),
     ]);
 
     let config;
@@ -193,7 +197,7 @@ export async function main({
     try {
       const stateDirectory = path.join(path.dirname(configPath), 'state');
       await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
-      const ownerBinding = createOwnerBinding({ config, stateDirectory });
+      const ownerBinding = createOwnerBinding({ config, configPath, stateDirectory });
       await ownerBinding.load();
 
       const createdSessionIds = new Set();
@@ -211,8 +215,17 @@ export async function main({
 
       const usageTracker = createUsageTracker();
       feishu = createFeishu(config, { logger });
+      const groupCollaboration = createGroupCollaboration({ feishu, timeoutMs: 60_000 });
+      const createGroupCopilot = createGroupSessionFactory({
+        createCopilot,
+        config,
+        stateDirectory,
+        collaboration: groupCollaboration,
+        documentApi: feishu,
+      });
       copilot = await createCopilot(config, {
         stateDirectory,
+        documentApi: feishu,
         getMemoryStore,
         usageTracker,
         onSessionCreated(info) {
@@ -236,6 +249,8 @@ export async function main({
         copilot,
         files,
         ownerBinding,
+        groupCollaboration,
+        createGroupCopilot,
         sessionIntegration: sessionFacade,
         createdSessionIds,
         statePath: path.join(stateDirectory, 'bridge-state.json'),

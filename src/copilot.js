@@ -116,6 +116,10 @@ export async function createCopilot(config, options = {}) {
     'getMemoryStore',
     'usageTracker',
     'onSessionCreated',
+    'sessionStore',
+    'extraTools',
+    'groupBotRestricted',
+    'documentApi',
   ]) {
     if (Object.hasOwn(options, key)) {
       adapterDeps[key] = options[key];

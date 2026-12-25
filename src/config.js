@@ -4,6 +4,8 @@ import path from "node:path";
 
 import { readSmallFile } from "./private-files.js";
 
+export const DEFAULT_COPILOT_MODEL = "claude-sonnet-5.5";
+
 const CONFIG_KEYS = new Set([
   "appId",
   "appSecret",
@@ -11,6 +13,7 @@ const CONFIG_KEYS = new Set([
   "workspaceEnabled",
   "workspace",
   "copilotPath",
+  "model",
 ]);
 
 // 本地定制：文件工具根目录即整个工作区（上游默认为 "lark_file" 子目录）。
@@ -184,6 +187,9 @@ export function validateConfig(raw, options = {}) {
   const pathImpl = options.pathImpl ?? path.posix;
   const appId = assertSecretString("appId", raw.appId);
   const appSecret = assertSecretString("appSecret", raw.appSecret);
+  const model = Object.prototype.hasOwnProperty.call(raw, "model")
+    ? assertSecretString("model", raw.model)
+    : DEFAULT_COPILOT_MODEL;
   const rawAllowedOpenIds =
     Object.prototype.hasOwnProperty.call(raw, "allowedOpenIds")
       ? raw.allowedOpenIds
@@ -255,6 +261,7 @@ export function validateConfig(raw, options = {}) {
     appId,
     appSecret,
     allowedOpenIds: normalizedOpenIds,
+    model,
     workspaceEnabled,
     workingDirectory,
     workspace,

@@ -260,7 +260,7 @@ printf '/// synthetic unsigned product archive for tests %s\\n' "$(wc -c < "$DIS
   }
 }
 async function createFixture(options = {}) {
-  const version = options.version ?? "0.1.2";
+  const version = options.version ?? "0.1.3";
   const arch = options.arch ?? "arm64";
   const manifestVersion = options.manifestVersion ?? version;
   const manifestArch = options.manifestArch ?? arch;
@@ -641,7 +641,7 @@ test("arm64 build verifies inputs, installs only the app bundle, disables reloca
     const pkgBytes = await fsp.readFile(outputPkg);
     assert.equal(await fsp.readFile(outputSha, "utf8"), `${sha256(pkgBytes)}  ${fixture.outputName}\n`);
     assert.equal(await readCapture(fixture, "identifier.txt"), "com.larkbridge.mac.pkg");
-    assert.equal(await readCapture(fixture, "version.txt"), "0.1.2");
+    assert.equal(await readCapture(fixture, "version.txt"), "0.1.3");
     assert.equal(await readCapture(fixture, "install-location.txt"), "/");
     assert.equal(await readCapture(fixture, "ownership.txt"), "recommended");
     assert.doesNotMatch(await readCapture(fixture, "pkgbuild-args.txt"), /^--scripts$/m);
@@ -660,14 +660,14 @@ test("arm64 build verifies inputs, installs only the app bundle, disables reloca
 
     const distribution = await readCapture(fixture, "Distribution.xml");
     assert.match(distribution, /hostArchitectures="arm64"/);
-    assert.match(distribution, /version="0\.1\.2"/);
+    assert.match(distribution, /version="0\.1\.3"/);
     assert.match(distribution, /require-scripts="false"/);
     assert.match(distribution, /enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/);
 
     const info = await readCapture(fixture, "Info.plist");
     assert.match(info, /<string>com\.larkbridge\.mac<\/string>/);
     assert.match(info, /<string>LarkBridge<\/string>/);
-    assert.match(info, /<string>0\.1\.2<\/string>/);
+    assert.match(info, /<string>0\.1\.3<\/string>/);
     assert.match(info, /<key>LSMinimumSystemVersion<\/key>\s*<string>13\.5<\/string>/);
     assert.match(info, /<key>NSHighResolutionCapable<\/key>\s*<true\/>/);
     assert.match(info, /<key>NSAppleEventsUsageDescription<\/key>\s*<string>[^<]+<\/string>/);

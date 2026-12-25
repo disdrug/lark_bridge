@@ -649,9 +649,9 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.equal(clientOptions.workingDirectory, undefined);
 
   const sessionConfig = harness.state.sessionConfigs[0];
-  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.listModelsCalls, 0);
   assert.equal(harness.state.currentModelCalls, 1);
-  assert.equal(sessionConfig.model, undefined);
+  assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
   assert.equal(sessionConfig.systemMessage.mode, 'append');
   assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
   assert.match(sessionConfig.systemMessage.content, /attachments/);
@@ -671,7 +671,7 @@ test('createCopilotAdapter uses CLI login reuse, stripped environment, isolated 
   assert.equal(sessionConfig.tools.excludedTools, undefined);
   assert.deepEqual(
     sessionConfig.tools.definitions.map((tool) => tool.name),
-    ['send_file_to_chat'],
+    ['send_file_to_chat', 'read_lark_document'],
   );
   assert.ok(
     sessionConfig.tools.definitions.every(
@@ -890,7 +890,7 @@ test('adapter continues one session and serializes concurrent asks without delta
   assert.deepEqual(seenFirst, ['one']);
   assert.equal(harness.state.createSessionCalls, 1);
   assert.equal(harness.state.resumeCalls.length, 0);
-  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.listModelsCalls, 0);
   assert.equal(harness.state.currentModelCalls, 1);
   for (const type of [
     'assistant.message_delta',
@@ -968,7 +968,7 @@ test('reset and /new eagerly create fresh sessions without sending /new to the m
   assert.equal(harness.state.createSessionCalls, 3);
   assert.equal(await adapter.getCurrentSessionId(), 'session-3');
   assert.equal(harness.state.sessions[2].sendCalls.length, 1);
-  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.listModelsCalls, 0);
   assert.equal(harness.state.currentModelCalls, 3);
   assert.deepEqual(created, [
     { sessionId: 'session-1', workspace: await realpath(workspace) },
@@ -976,7 +976,7 @@ test('reset and /new eagerly create fresh sessions without sending /new to the m
     { sessionId: 'session-3', workspace: await realpath(workspace) },
   ]);
   for (const sessionConfig of harness.state.sessionConfigs) {
-    assert.equal(sessionConfig.model, undefined);
+    assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
     assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
     assert.equal(sessionConfig.inference, undefined);
   }
@@ -1022,10 +1022,10 @@ test('ask timeout aborts and disconnects, ignores late events, and resumes witho
   assert.deepEqual(resumedSeen, ['resumed']);
   assert.deepEqual(harness.state.resumeCalls, ['session-1']);
   assert.equal(harness.state.createSessionCalls, 1);
-  assert.equal(harness.state.listModelsCalls, 1);
+  assert.equal(harness.state.listModelsCalls, 0);
   assert.equal(harness.state.currentModelCalls, 2);
   for (const sessionConfig of harness.state.sessionConfigs) {
-    assert.equal(sessionConfig.model, undefined);
+    assert.equal(sessionConfig.model, 'claude-sonnet-5.5');
     assert.match(sessionConfig.systemMessage.content, /send_file_to_chat/);
     assert.equal(sessionConfig.inference, undefined);
   }
@@ -1178,7 +1178,7 @@ test('idle timeout reports only the latest useful assistant text to the bridge',
   );
 });
 
-test('local runtime model catalog is accepted without overriding the CLI selection', async (t) => {
+test('default model falling back to auto returns an explicit diagnostic and disconnects', async (t) => {
   const { root, workspace, runtime } = await createTestDirs(t);
   const harness = createHarness({
     stateDirectory: runtime,
@@ -1188,22 +1188,55 @@ test('local runtime model catalog is accepted without overriding the CLI selecti
       contextTier: 'long_context',
     },
   });
-  harness.state.modelCatalog = [
-    { id: 'auto', capabilities: { supports: { toolCalls: true } } },
-  ];
   const adapter = await createCopilotAdapter(
     baseConfig(workspace, path.join(root, 'bin', 'copilot')),
     harness.deps,
   );
 
-  assert.equal((await adapter.ask('local model')).text, 'Hello final');
-  assert.equal(harness.state.sessionConfigs[0].model, undefined);
-  assert.equal(harness.state.listModelsCalls, 1);
+  await assert.rejects(adapter.ask('local model'), (error) => {
+    assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
+    assert.equal(
+      error.message,
+      'Copilot model mismatch: configured "claude-sonnet-5.5", runtime reported "auto".',
+    );
+    return true;
+  });
+  assert.equal(harness.state.sessionConfigs[0].model, 'claude-sonnet-5.5');
+  assert.equal(harness.state.listModelsCalls, 0);
   assert.equal(harness.state.currentModelCalls, 1);
+  assert.equal(harness.state.createSessionCalls, 1);
+  assert.equal(harness.state.sessions[0].sendCalls.length, 0);
+  assert.equal(harness.state.sessions[0].disconnectCalls, 1);
+  assert.equal(harness.sessionStore.peek(), null);
   await adapter.stop();
 });
 
-test('model catalog failure is sanitized and preserves a persisted session', async (t) => {
+test('configured model is passed to both created and resumed sessions', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    currentModel: { modelId: 'custom-model' },
+  });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(root, 'bin', 'copilot'), {
+      model: 'custom-model',
+    }),
+    harness.deps,
+  );
+
+  await adapter.ask('created');
+  await adapter.resumeSession('session-resumed');
+
+  assert.deepEqual(
+    harness.state.sessionConfigs.map((sessionConfig) => sessionConfig.model),
+    ['custom-model', 'custom-model'],
+  );
+  assert.equal(harness.state.createSessionCalls, 1);
+  assert.deepEqual(harness.state.resumeCalls, ['session-resumed']);
+  await adapter.stop();
+});
+
+test('unavailable model catalog does not block resume when the active model matches', async (t) => {
   const { workspace, runtime } = await createTestDirs(t);
   const canonicalWorkspace = await realpath(workspace);
   const record = {
@@ -1224,12 +1257,10 @@ test('model catalog failure is sanitized and preserves a persisted session', asy
     harness.deps,
   );
 
-  await assert.rejects(adapter.ask('resume please'), (error) => {
-    assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
-    assert.equal(error.message.includes('raw catalog failure secret'), false);
-    return true;
-  });
-  assert.equal(harness.state.resumeCalls.length, 0);
+  const result = await adapter.ask('resume please');
+  assert.equal(result.text, 'Hello final');
+  assert.equal(harness.state.listModelsCalls, 0);
+  assert.deepEqual(harness.state.resumeCalls, ['session-persisted']);
   assert.equal(harness.state.createSessionCalls, 0);
   assert.deepEqual(store.peek(), record);
   await adapter.stop();
@@ -1252,6 +1283,41 @@ test('invalid current model result disconnects the candidate and never saves it'
   assert.equal(harness.state.sessions[0].sendCalls.length, 0);
   assert.equal(harness.state.sessions[0].disconnectCalls, 1);
   assert.equal(harness.sessionStore.peek(), null);
+  await adapter.stop();
+});
+
+test('resumed session model mismatch reports a diagnostic and preserves the stored session', async (t) => {
+  const { workspace, runtime } = await createTestDirs(t);
+  const canonicalWorkspace = await realpath(workspace);
+  const record = {
+    version: 1,
+    sessionId: 'session-persisted',
+    workspace: canonicalWorkspace,
+  };
+  const store = createMemoryStore(record);
+  const harness = createHarness({
+    stateDirectory: runtime,
+    sessionStore: store,
+    currentModel: { modelId: 'auto' },
+  });
+  const adapter = await createCopilotAdapter(
+    baseConfig(workspace, path.join(runtime, 'copilot')),
+    harness.deps,
+  );
+
+  await assert.rejects(adapter.ask('resume please'), (error) => {
+    assert.equal(error.code, 'COPILOT_MODEL_UNAVAILABLE');
+    assert.equal(
+      error.message,
+      'Copilot model mismatch: configured "claude-sonnet-5.5", runtime reported "auto".',
+    );
+    return true;
+  });
+  assert.deepEqual(harness.state.resumeCalls, ['session-persisted']);
+  assert.equal(harness.state.createSessionCalls, 0);
+  assert.equal(harness.state.sessions[0].sendCalls.length, 0);
+  assert.equal(harness.state.sessions[0].disconnectCalls, 1);
+  assert.deepEqual(store.peek(), record);
   await adapter.stop();
 });
 
@@ -1460,4 +1526,31 @@ test('session operations refuse a redirected state directory without touching it
   });
   await assert.rejects(store.clear(), { code: 'COPILOT_SESSION_STATE_CLEAR_FAILED' });
   assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), record);
+});
+
+test('active Copilot document tool uses the injected Bridge document API', async (t) => {
+  const { root, workspace, runtime } = await createTestDirs(t);
+  const { state, deps } = createHarness({ stateDirectory: runtime });
+  const calls = [];
+  deps.documentApi = {
+    async getWikiNode(token) {
+      calls.push(['wiki', token]);
+      return { node: { obj_type: 'docx', obj_token: 'docToken' } };
+    },
+    async getDocumentRawContent(token) {
+      calls.push(['docx', token]);
+      return { content: 'synthetic authorized text' };
+    },
+  };
+  const adapter = await createCopilotAdapter(baseConfig(workspace, path.join(root, 'copilot')), deps);
+  t.after(() => adapter.stop());
+  let result;
+  state.onTurn = async (session) => {
+    const tool = state.sessionConfigs[0].tools.definitions.find((item) => item.name === 'read_lark_document');
+    result = await tool.handler({ document: 'https://tenant.feishu.cn/wiki/wikiNode' }, { sessionId: session.sessionId });
+    return { data: { content: 'done' } };
+  };
+  await adapter.ask('read a document');
+  assert.equal(result.data.document.content, 'synthetic authorized text');
+  assert.deepEqual(calls, [['wiki', 'wikiNode'], ['docx', 'docToken']]);
 });

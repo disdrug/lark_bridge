@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  classifyCopilotModelSelection,
   createSessionConfigFactory,
   isRequiredCopilotModel,
   isRequiredCurrentModel,
@@ -23,7 +24,7 @@ async function createWorkspace(t) {
   return { root, workspace };
 }
 
-test('bridge policy preserves local model defaults and appends the current prompt', () => {
+test('bridge policy defaults to claude-sonnet-5.5 and appends the current prompt', () => {
   const workspace = path.resolve('synthetic-workspace');
   const factory = createSessionConfigFactory(workspace, {
     defineTool: defineFakeTool,
@@ -33,14 +34,14 @@ test('bridge policy preserves local model defaults and appends the current promp
   const prompt = config.systemMessage.content;
 
   assert.equal(config.systemMessage.mode, 'append');
-  assert.equal(Object.hasOwn(config, 'model'), false);
-  assert.equal(Object.hasOwn(config, 'inference'), false);
+  assert.equal(config.model, 'claude-sonnet-5.5');
+  assert.equal(config.inference, undefined);
   assert.equal(config.enableConfigDiscovery, true);
   assert.equal(config.tools.availableTools, undefined);
   assert.equal(config.tools.excludedTools, undefined);
   assert.deepEqual(
     config.tools.definitions.map((tool) => tool.name),
-    ['send_file_to_chat'],
+    ['send_file_to_chat', 'read_lark_document'],
   );
   const deliveryTool = config.tools.definitions[0];
   assert.deepEqual(deliveryTool.parameters.required, ['relativePath']);
@@ -80,6 +81,66 @@ test('bridge policy preserves local model defaults and appends the current promp
   assert.match(prompt, /以下内容是本地校验后的用户长期记忆/u);
   assert.doesNotMatch(prompt, /\/send\b/iu);
   assert.doesNotMatch(prompt, /每轮最多回传一个|20 MiB|飞书菜单只提供/u);
+});
+
+test('bridge policy preserves an explicit custom model', () => {
+  const config = createSessionConfigFactory(path.resolve('synthetic-workspace'), {
+    defineTool: defineFakeTool,
+    model: 'custom-model',
+  }, () => null)();
+  assert.equal(config.model, 'custom-model');
+  assert.equal(config.inference, undefined);
+});
+
+test('model selection comparison follows SDK ID and virtual-auto conventions', () => {
+  assert.equal(
+    classifyCopilotModelSelection('claude-sonnet-5.5', { modelId: 'claude-sonnet-5.5' }),
+    'match',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('claude-sonnet-5.5', {
+      modelId: 'claude-sonnet-5.5',
+      providerId: 'github',
+    }),
+    'match',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('github/claude-sonnet-5.5', {
+      modelId: 'claude-sonnet-5.5',
+      providerId: 'github',
+    }),
+    'match',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('claude-sonnet-5.5', {
+      modelId: 'github/claude-sonnet-5.5',
+    }),
+    'match',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('auto', { modelId: 'claude-sonnet-5.5' }),
+    'match',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('claude-sonnet-5.5', { modelId: 'auto' }),
+    'mismatch',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('github/claude-sonnet-5.5', {
+      modelId: 'claude-sonnet-5.5',
+      providerId: 'other',
+    }),
+    'mismatch',
+  );
+  assert.equal(
+    classifyCopilotModelSelection('claude-sonnet-5.5', { modelId: 'gpt-5.4' }),
+    'mismatch',
+  );
+  assert.equal(classifyCopilotModelSelection('claude-sonnet-5.5', {}), 'unknown');
+  assert.equal(
+    classifyCopilotModelSelection('claude-sonnet-5.5', { modelId: 'invalid model' }),
+    'unknown',
+  );
 });
 
 test('delivery stays valid for multiple files in one turn and invalidates outside that turn', async (t) => {

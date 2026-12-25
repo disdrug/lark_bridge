@@ -15,6 +15,7 @@ import {
 } from "../scripts/lib/installer.js";
 import { collectStatus } from "../scripts/lib/status.js";
 import { detectOfflinePackage } from "../scripts/lib/offline.js";
+import { LARK_CLI_MARKER, LARK_CLI_MARKER_CONTENT } from "../scripts/lib/lark-cli.js";
 
 const SECRET = "OFFLINE_SENTINEL_SECRET_7f31";
 const AUTH_ERROR = "AUTH_ERROR_SENTINEL_2c8d";
@@ -32,6 +33,10 @@ const RUNTIME_COMPAT_MODULES = [
   "feishu-post.js",
   "feishu.js",
   "files.js",
+  "lark-document.js",
+  "group-collaboration.js",
+  "group-session.js",
+  "group-session-security.js",
   "memory.js",
   "owner-binding.js",
   "private-files.js",
@@ -298,6 +303,7 @@ async function enableOfflineBundle(
       "common.js",
       "copilot-preflight.js",
       "installer.js",
+      "lark-cli.js",
       "offline.js",
       "plist.js",
       "select-node.sh",
@@ -1230,6 +1236,9 @@ test("uninstall keeps user data by default; purge removes bridge-owned files but
   await writePrivateStateFiles(fixture.layout.stateDir, preservedState);
   await fsp.mkdir(fixture.layout.runtimeDir, { recursive: true });
   await fsp.writeFile(path.join(fixture.layout.runtimeDir, "lock"), "1");
+  const managedCli = path.join(fixture.layout.appSupportDir, "lark-cli");
+  await fsp.mkdir(managedCli, { mode: 0o700 });
+  await fsp.writeFile(path.join(managedCli, LARK_CLI_MARKER), LARK_CLI_MARKER_CONTENT);
   const userFile = path.join(fixture.workspace, "user-data.txt");
   await fsp.writeFile(userFile, "keep this");
 
@@ -1241,6 +1250,7 @@ test("uninstall keeps user data by default; purge removes bridge-owned files but
   assert.equal((await fsp.stat(fixture.layout.configPath)).isFile(), true);
   assert.equal((await fsp.stat(fixture.layout.stateDir)).isDirectory(), true);
   assert.equal((await fsp.stat(fixture.layout.runtimeDir)).isDirectory(), true);
+  assert.equal((await fsp.stat(managedCli)).isDirectory(), true);
   assert.equal((await fsp.stat(fixture.layout.logsDir)).isDirectory(), true);
   assert.equal(await fsp.readFile(userFile, "utf8"), "keep this");
   for (const [filePath, contents] of preservedState) {
@@ -1256,6 +1266,7 @@ test("uninstall keeps user data by default; purge removes bridge-owned files but
   await assert.rejects(fsp.lstat(fixture.layout.configPath));
   await assert.rejects(fsp.lstat(fixture.layout.stateDir));
   await assert.rejects(fsp.lstat(fixture.layout.runtimeDir));
+  await assert.rejects(fsp.lstat(managedCli));
   await assert.rejects(fsp.lstat(fixture.layout.logsDir));
   assert.equal(await fsp.readFile(userFile, "utf8"), "keep this");
   await assert.rejects(fsp.lstat(fixture.layout.appSupportDir));
@@ -1593,4 +1604,22 @@ test("copilot login preflight failure stops before npm ci and creates no install
   await assert.rejects(fsp.lstat(fixture.layout.configPath));
   await assert.rejects(fsp.lstat(fixture.layout.plistPath));
   assert.equal(launchctl.state.calls.length, 0);
+});
+
+test("installer rewrite preserves a configured model and bound owner", async (t) => {
+  const fixture = await makeFixture(t);
+  const launchctl = fakeLaunchctl();
+  const raw = { ...fixture.rawConfig, model: "custom-model" };
+  await install(fixture.installOptions(launchctl, { configMode: { type: "object", raw } }));
+  const replacement = path.join(fixture.base, "replacement-copilot");
+  await fsp.writeFile(replacement, "fixture replacement\n", { mode: 0o700 });
+  await fsp.chmod(replacement, 0o700);
+  fixture.fakeCopilot = replacement;
+  await install(fixture.installOptions(launchctl, {
+    configMode: { type: "preserve" }, copilotPath: replacement,
+  }));
+  const saved = JSON.parse(await fsp.readFile(fixture.layout.configPath, "utf8"));
+  assert.equal(saved.model, "custom-model");
+  assert.deepEqual(saved.allowedOpenIds, ["ou_owner"]);
+  assert.equal(saved.copilotPath, replacement);
 });

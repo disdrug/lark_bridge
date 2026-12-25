@@ -130,32 +130,32 @@ if [ -n "${MOCK_CURL_LOG:-}" ]; then
   } >>"$MOCK_CURL_LOG"
 fi
 
-base_url="https://github.com/disdrug/lark_bridge/releases/download/v0.1.2"
+base_url="https://github.com/disdrug/lark_bridge/releases/download/v0.1.3"
 case "$url" in
   "${base_url}/download-pkg.sh")
     kind="bootstrap"
     package_arch=""
     expected_name="download-pkg.sh"
     ;;
-  "${base_url}/LarkBridge-0.1.2-macos-arm64.pkg")
+  "${base_url}/LarkBridge-0.1.3-macos-arm64.pkg")
     kind="package"
     package_arch="arm64"
-    expected_name="LarkBridge-0.1.2-macos-arm64.pkg"
+    expected_name="LarkBridge-0.1.3-macos-arm64.pkg"
     ;;
-  "${base_url}/LarkBridge-0.1.2-macos-arm64.pkg.sha256")
+  "${base_url}/LarkBridge-0.1.3-macos-arm64.pkg.sha256")
     kind="checksum"
     package_arch="arm64"
-    expected_name="LarkBridge-0.1.2-macos-arm64.pkg"
+    expected_name="LarkBridge-0.1.3-macos-arm64.pkg"
     ;;
-  "${base_url}/LarkBridge-0.1.2-macos-x64.pkg")
+  "${base_url}/LarkBridge-0.1.3-macos-x64.pkg")
     kind="package"
     package_arch="x64"
-    expected_name="LarkBridge-0.1.2-macos-x64.pkg"
+    expected_name="LarkBridge-0.1.3-macos-x64.pkg"
     ;;
-  "${base_url}/LarkBridge-0.1.2-macos-x64.pkg.sha256")
+  "${base_url}/LarkBridge-0.1.3-macos-x64.pkg.sha256")
     kind="checksum"
     package_arch="x64"
-    expected_name="LarkBridge-0.1.2-macos-x64.pkg"
+    expected_name="LarkBridge-0.1.3-macos-x64.pkg"
     ;;
   *)
     printf 'unexpected curl URL: %s\n' "$url" >&2
@@ -208,7 +208,7 @@ else
       line="0000000000000000000000000000000000000000000000000000000000000000  ${sidecar_name}"
       ;;
     bad-name)
-      line="${expected_hash}  larkBridge-0.1.2-macos-${package_arch}.pkg"
+      line="${expected_hash}  larkBridge-0.1.3-macos-${package_arch}.pkg"
       ;;
     multiple-lines)
       line="${line}
@@ -345,7 +345,7 @@ assert_package_content() {
 }
 
 assert_no_saved_package() {
-  for candidate in "${downloads_dir}"/LarkBridge-0.1.2-macos-*.pkg; do
+  for candidate in "${downloads_dir}"/LarkBridge-0.1.3-macos-*.pkg; do
     if [ -e "$candidate" ] || [ -L "$candidate" ]; then
       fail "unexpected saved package after failure: $candidate"
     fi
@@ -360,14 +360,14 @@ fi
 script_hash_output=$(shasum -a 256 "$DOWNLOAD_SCRIPT")
 script_hash=${script_hash_output%% *}
 assert_file_contains "$script_hash" "$README_FILE"
-assert_file_contains "https://github.com/disdrug/lark_bridge/releases/download/v0.1.2/download-pkg.sh" "$README_FILE"
+assert_file_contains "https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/download-pkg.sh" "$README_FILE"
 assert_file_contains "shasum -a 256 -c -" "$README_FILE"
 if grep -E '^[[:space:]]*(sudo|xattr|spctl|installer)([[:space:]]|$)' "$DOWNLOAD_SCRIPT" >/dev/null 2>&1; then
   fail "download-pkg.sh must not invoke sudo, xattr, spctl, or installer"
 fi
 assert_file_contains 'open "$reserved_path"' "$DOWNLOAD_SCRIPT"
 bootstrap_command=$(awk '
-  /^## v0\.1\.2 内测：下载并打开 PKG$/ { in_section=1; next }
+  /^## v0\.1\.3 内测：下载并打开 PKG$/ { in_section=1; next }
   in_section && /^```bash$/ { in_code=1; next }
   in_code && /^```$/ { exit }
   in_code { print }
@@ -382,11 +382,11 @@ printf 'ok %s - README pin, script contract, and syntax\n' "$TEST_NUMBER"
 begin_case
 uname_m="arm64"
 expect_success "native arm64"
-package_path="${downloads_dir}/LarkBridge-0.1.2-macos-arm64.pkg"
+package_path="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
 assert_package_content "$package_path" "arm64"
 assert_opened "$package_path"
-assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.2/LarkBridge-0.1.2-macos-arm64.pkg" "$curl_log"
-assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.2/LarkBridge-0.1.2-macos-arm64.pkg.sha256" "$curl_log"
+assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
+assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/LarkBridge-0.1.3-macos-arm64.pkg.sha256" "$curl_log"
 assert_file_not_contains "macos-x64" "$curl_log"
 assert_file_contains "--proto-redir" "$curl_log"
 assert_file_contains "=https" "$curl_log"
@@ -401,10 +401,10 @@ uname_m="x86_64"
 proc_translated="0"
 arm64_hardware="0"
 expect_success "Intel x64" --download-only
-package_path="${downloads_dir}/LarkBridge-0.1.2-macos-x64.pkg"
+package_path="${downloads_dir}/LarkBridge-0.1.3-macos-x64.pkg"
 assert_package_content "$package_path" "x64"
 assert_not_opened
-assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.2/LarkBridge-0.1.2-macos-x64.pkg" "$curl_log"
+assert_file_contains "URL:https://github.com/disdrug/lark_bridge/releases/download/v0.1.3/LarkBridge-0.1.3-macos-x64.pkg" "$curl_log"
 assert_file_not_contains "macos-arm64" "$curl_log"
 assert_temp_clean
 PASSED=$((PASSED + 1))
@@ -415,10 +415,10 @@ begin_case
 uname_m="x86_64"
 proc_translated="1"
 expect_success "Rosetta arm64" --download-only
-package_path="${downloads_dir}/LarkBridge-0.1.2-macos-arm64.pkg"
+package_path="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
 assert_package_content "$package_path" "arm64"
 assert_not_opened
-assert_file_contains "LarkBridge-0.1.2-macos-arm64.pkg" "$curl_log"
+assert_file_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
 assert_file_not_contains "macos-x64" "$curl_log"
 assert_temp_clean
 PASSED=$((PASSED + 1))
@@ -430,7 +430,7 @@ uname_m="x86_64"
 proc_translated="__MISSING__"
 arm64_hardware="1"
 expect_success "arm64 hardware fallback" --download-only
-package_path="${downloads_dir}/LarkBridge-0.1.2-macos-arm64.pkg"
+package_path="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
 assert_package_content "$package_path" "arm64"
 assert_temp_clean
 PASSED=$((PASSED + 1))
@@ -533,14 +533,14 @@ printf 'ok %s - redirect loop failure does not open\n' "$TEST_NUMBER"
 begin_case
 uname_m="arm64"
 mkdir -p "$downloads_dir"
-existing_package="${downloads_dir}/LarkBridge-0.1.2-macos-arm64.pkg"
-existing_suffix_package="${downloads_dir}/LarkBridge-0.1.2-macos-arm64-1.pkg"
+existing_package="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
+existing_suffix_package="${downloads_dir}/LarkBridge-0.1.3-macos-arm64-1.pkg"
 symlink_target="${case_dir}/existing symlink target"
 printf 'keep exact\n' >"$existing_package"
 printf 'keep symlink target\n' >"$symlink_target"
 ln -s "$symlink_target" "$existing_suffix_package"
 expect_success "same-name preservation" --download-only
-new_package="${downloads_dir}/LarkBridge-0.1.2-macos-arm64-2.pkg"
+new_package="${downloads_dir}/LarkBridge-0.1.3-macos-arm64-2.pkg"
 assert_package_content "$new_package" "arm64"
 assert_text "existing exact file preserved" "keep exact" "$(cat "$existing_package")"
 assert_text "symlink target preserved" "keep symlink target" "$(cat "$symlink_target")"
@@ -556,7 +556,7 @@ printf 'ok %s - spaced paths and same-name files preserved\n' "$TEST_NUMBER"
 begin_case
 open_exit="1"
 expect_failure "open failure"
-package_path="${downloads_dir}/LarkBridge-0.1.2-macos-arm64.pkg"
+package_path="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
 assert_package_content "$package_path" "arm64"
 assert_opened "$package_path"
 assert_temp_clean
@@ -590,11 +590,11 @@ uname_m="arm64"
 if ! run_bootstrap >"$output_file" 2>&1; then
   fail "README bootstrap success: command failed"
 fi
-package_path="${downloads_dir}/LarkBridge-0.1.2-macos-arm64.pkg"
+package_path="${downloads_dir}/LarkBridge-0.1.3-macos-arm64.pkg"
 assert_package_content "$package_path" "arm64"
 assert_opened "$package_path"
 assert_file_contains "download-pkg.sh" "$curl_log"
-assert_file_contains "LarkBridge-0.1.2-macos-arm64.pkg" "$curl_log"
+assert_file_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
 assert_temp_clean
 PASSED=$((PASSED + 1))
 printf 'ok %s - README one-line command succeeds end to end\n' "$TEST_NUMBER"
@@ -609,7 +609,7 @@ assert_not_opened
 assert_no_saved_package
 assert_temp_clean
 assert_file_contains "download-pkg.sh" "$curl_log"
-assert_file_not_contains "LarkBridge-0.1.2-macos-arm64.pkg" "$curl_log"
+assert_file_not_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
 assert_file_not_contains "已检测到" "$output_file"
 PASSED=$((PASSED + 1))
 printf 'ok %s - README bootstrap download failure does not execute\n' "$TEST_NUMBER"
@@ -624,7 +624,7 @@ assert_not_opened
 assert_no_saved_package
 assert_temp_clean
 assert_file_contains "download-pkg.sh" "$curl_log"
-assert_file_not_contains "LarkBridge-0.1.2-macos-arm64.pkg" "$curl_log"
+assert_file_not_contains "LarkBridge-0.1.3-macos-arm64.pkg" "$curl_log"
 assert_file_contains "FAILED" "$output_file"
 PASSED=$((PASSED + 1))
 printf 'ok %s - README bootstrap checksum rejects tampered script\n' "$TEST_NUMBER"

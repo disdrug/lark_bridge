@@ -2,7 +2,7 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import { createDedupeStore, createRuntimeStatusStore } from './bridge-state.js';
-import { classifyMenu, classifyMessage } from './bridge-events.js';
+import { classifyMenu, classifyMessage, inspectGroupMessage } from './bridge-events.js';
 import { MENU_HELP_TEXT } from './bridge-menu.js';
 import {
   ATTACHMENT_RECEIVED_TEXT,
@@ -39,6 +39,7 @@ const MESSAGES = Object.freeze({
 const MAX_ATTACHMENTS = 5;
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,256}$/;
 const SAFE_COPILOT_ERROR_CODE = /^COPILOT_[A-Z0-9_]{1,80}$/;
+const BOT_REPLY_PREFIX = '【机器人任务回执】';
 
 function emit(logger, level, event, fields = {}) {
   try {
@@ -213,6 +214,8 @@ export async function createBridge(options) {
     copilot,
     files,
     ownerBinding,
+    groupCollaboration = null,
+    createGroupCopilot = null,
     sessionIntegration = null,
     createdSessionIds = null,
     statePath = null,
@@ -255,6 +258,12 @@ export async function createBridge(options) {
       requireMethod(sessionIntegration, method, 'invalid_session_integration');
     }
   }
+  if (groupCollaboration !== null && typeof groupCollaboration.acceptReply !== 'function') {
+    throw fixedError('invalid_group_collaboration');
+  }
+  if (createGroupCopilot !== null && typeof createGroupCopilot !== 'function') {
+    throw fixedError('invalid_group_copilot_factory');
+  }
 
   const warn = (event) => emit(logger, 'warn', event);
   const dedupe = createDedupeStore({
@@ -284,6 +293,8 @@ export async function createBridge(options) {
   let stopPromise = null;
   const authorizations = new Set();
   const activeChatsByOwner = new Map();
+  const consumedBotReplies = new Set();
+  let activeGroupController = null;
   const processCreatedSessionIds =
     createdSessionIds instanceof Set ? createdSessionIds : new Set();
   const stopFeishuOnce = stopOnce(feishu, 'feishu_stop_failed');
@@ -1325,6 +1336,195 @@ export async function createBridge(options) {
     };
   }
 
+  function parseGroupInput(event) {
+    const parsed = parseJsonObject(event.content);
+    let text = '';
+    let hasAttachments = false;
+    if (event.messageType === 'text') {
+      if (typeof parsed.text !== 'string') throw fixedError('invalid_content');
+      text = parsed.text;
+      for (const mention of event.mentions) {
+        if (!mention || typeof mention.key !== 'string' || !mention.key) continue;
+        const name = typeof mention.name === 'string' ? mention.name : '';
+        const replacement = mention.id?.open_id === event.selfOpenId ? '' : (name ? `@${name}` : '');
+        text = text.split(mention.key).join(replacement);
+      }
+    } else if (event.messageType === 'post') {
+      const post = parsed.post ?? parsed;
+      if (!post || typeof post !== 'object' || Array.isArray(post)) throw fixedError('invalid_post');
+      const body = [post, post.zh_cn, post.en_us, post.ja_jp]
+        .find((entry) => Array.isArray(entry?.content) || Array.isArray(entry?.content_v2)) ?? post;
+      const lines = [];
+      if (typeof body.title === 'string' && body.title) {
+        lines.push(body.title);
+      }
+      hasAttachments = [parsed.files, post.files, body.files].some((files) => Array.isArray(files) && files.length > 0);
+      if (body.content != null && !Array.isArray(body.content)) throw fixedError('invalid_post_content');
+      const rows = body.content?.length ? body.content : body.content_v2 ?? [];
+      if (!Array.isArray(rows)) throw fixedError('invalid_post_content');
+      for (const row of rows) {
+        if (!Array.isArray(row)) throw fixedError('invalid_post_row');
+        let line = '';
+        for (const element of row) {
+          if (['text', 'md', 'code_block'].includes(element?.tag) && typeof element.text === 'string') {
+            line += element.text;
+          } else if (element?.tag === 'a') {
+            if (typeof element.text === 'string') line += element.text;
+            if (typeof element.href === 'string') line += ` ${element.href}`;
+          } else if (element?.tag === 'at') {
+            const target = event.mentions.find((mention) => mention?.id?.open_id === element.user_id);
+            if (target && target.id?.open_id !== event.selfOpenId && typeof target.name === 'string') {
+              line += `@${target.name}`;
+            }
+          } else if (['img', 'image', 'file', 'media'].includes(element?.tag)) {
+            hasAttachments = true;
+          }
+        }
+        lines.push(line);
+      }
+      text = lines.join('\n');
+    } else if (event.messageType === 'image' || event.messageType === 'file') {
+      hasAttachments = true;
+    } else {
+      throw fixedError('unsupported_message');
+    }
+    return {
+      text: text.trim(),
+      hasAttachments,
+      originalOwnerMessage: event.senderType === 'user' && ['text', 'post'].includes(event.messageType)
+        ? { source: 'feishu-owner-raw-v1', messageType: event.messageType, rawContent: event.content }
+        : undefined,
+    };
+  }
+
+  function isGroupManagementCommand(text) {
+    const clean = text.trim();
+    return clean.startsWith('/') || ['新建会话', '切换会话', '帮助'].includes(clean);
+  }
+
+  async function sendGroupReply(task, text) {
+    if (task.senderType !== 'bot') return sendPlainText(task.chatId, text, 'group');
+    if (typeof feishu.replyBotMention !== 'function') return false;
+    const owner = currentOwnerOpenId();
+    if (!owner || owner !== task.ownerOpenId || !await singleBoundOwner(task.chatId, owner)) return false;
+    if (forceStopping || currentOwnerOpenId() !== owner) return false;
+    const name = task.senderName || '机器人';
+    try {
+      await feishu.replyBotMention(task.id, task.senderOpenId, name, `${BOT_REPLY_PREFIX}\n${text}`);
+      return true;
+    } catch {
+      emit(logger, 'warn', 'group_reply_failed');
+      return false;
+    }
+  }
+
+  async function handleGroupMessage(task) {
+    const owner = currentOwnerOpenId();
+    if (!owner || owner !== task.ownerOpenId) return;
+    let delegationBots = task.bots;
+    if (task.senderType === 'bot') {
+      if (!await singleBoundOwner(task.chatId, owner)) return;
+    } else if (!task.mentionsSelf) {
+      try {
+        const info = await feishu.getGroupInfo(task.chatId);
+        if (groupCount(info?.userCount) !== 1 || ![1, 2].includes(groupCount(info?.botCount))) return;
+      } catch {
+        return;
+      }
+    } else if (delegationBots.length && !await singleBoundOwner(task.chatId, owner)) {
+      delegationBots = [];
+    }
+    if (forceStopping || currentOwnerOpenId() !== owner) return;
+    let input;
+    try {
+      input = parseGroupInput(task);
+    } catch {
+      if (task.senderType === 'user') await sendGroupReply(task, '群聊消息无法识别，请发送文字；附件请改用私聊。');
+      return;
+    }
+    const attachmentNotice = input.hasAttachments ? '群聊暂不处理附件，请改用私聊发送。' : '';
+    if (isGroupManagementCommand(input.text)) {
+      if (task.senderType === 'user') {
+        const text = '群聊暂不支持会话或本地管理命令。';
+        await sendGroupReply(task, attachmentNotice ? `${text}\n\n${attachmentNotice}` : text);
+      }
+      return;
+    }
+    if (!input.text && input.hasAttachments) {
+      await sendGroupReply(task, attachmentNotice);
+      return;
+    }
+    if (!input.text) {
+      if (task.senderType === 'user') await sendGroupReply(task, '有什么可以帮你？');
+      else await sendGroupReply(task, '请说明需要处理的任务。');
+      return;
+    }
+    if (!createGroupCopilot) {
+      const text = '群聊任务暂时不可用，请稍后重试。';
+      await sendGroupReply(task, attachmentNotice ? `${text}\n\n${attachmentNotice}` : text);
+      return;
+    }
+
+    if (forceStopping) return;
+    const controller = new AbortController();
+    activeGroupController = controller;
+    let groupCopilot;
+    try {
+      groupCopilot = await createGroupCopilot({
+        chatId: task.chatId,
+        senderType: task.senderType,
+        bots: delegationBots,
+        // 只传已验证的本人原始消息，由群会话按消息正文校验文档权限。
+        originalOwnerMessage: input.originalOwnerMessage,
+        signal: controller.signal,
+        canDelegate: async () => {
+          if (forceStopping || controller.signal.aborted || currentOwnerOpenId() !== owner) return false;
+          const verified = await singleBoundOwner(task.chatId, owner);
+          return verified && !forceStopping && !controller.signal.aborted && currentOwnerOpenId() === owner;
+        },
+      });
+      if (!groupCopilot || typeof groupCopilot.ask !== 'function' || typeof groupCopilot.stop !== 'function') {
+        throw fixedError('invalid_group_copilot');
+      }
+      if (forceStopping || controller.signal.aborted) return;
+      const prompt = JSON.stringify({
+        message_type: task.messageType,
+        text: input.text,
+        attachments: [],
+        channel: 'group',
+        sender_type: task.senderType,
+        ...(task.senderType === 'user' && task.mentionsSelf && task.mentions.some((mention) =>
+          mention?.mentioned_type === 'bot' && mention.id?.open_id !== task.selfOpenId)
+          ? {
+              coordination: {
+                self_name: task.mentions.find((mention) => mention?.id?.open_id === task.selfOpenId)?.name ?? '',
+                instruction: '本消息共同点名了多个机器人。根据用户原文区分本机与其他机器人的职责；明确交给其他机器人的部分不要重复执行。若全部工作已交给对方，简短确认即可。',
+              },
+            }
+          : {}),
+      });
+      const result = normalizeCopilotResult(await groupCopilot.ask(prompt, { signal: controller.signal }));
+      if (!forceStopping && !controller.signal.aborted && currentOwnerOpenId() === owner) {
+        const text = combineFinalText(result.text, result.usage) || MESSAGES.copilotEmpty;
+        await sendGroupReply(task, attachmentNotice ? `${text}\n\n${attachmentNotice}` : text);
+      }
+    } catch {
+      if (!forceStopping && !controller.signal.aborted && currentOwnerOpenId() === owner) {
+        emit(logger, 'warn', 'group_copilot_failed');
+        const text = '群聊任务处理失败，请稍后重试。';
+        await sendGroupReply(task, attachmentNotice ? `${text}\n\n${attachmentNotice}` : text);
+      }
+    } finally {
+      controller.abort();
+      if (groupCopilot && typeof groupCopilot.stop === 'function') {
+        try { await groupCopilot.stop(); } catch { emit(logger, 'warn', 'group_copilot_stop_failed'); }
+      }
+      if (activeGroupController === controller) {
+        activeGroupController = null;
+      }
+    }
+  }
+
   async function processTask(task) {
     if (forceStopping) {
       return;
@@ -1334,6 +1534,10 @@ export async function createBridge(options) {
     if (forceStopping) return;
     if (!persisted) {
       markTaskFailure('state_persist_failed');
+      if (task.kind === 'group_message') {
+        await sendGroupReply(task, MESSAGES.statePersistFailed);
+        return;
+      }
       const isMenuTask =
         task.kind === 'menu_reset' || task.kind === 'menu_help';
       await sendTargetText(
@@ -1355,6 +1559,14 @@ export async function createBridge(options) {
       return;
     }
     switch (task.kind) {
+      case 'group_reject':
+        if (currentOwnerOpenId() === task.ownerOpenId) {
+          await sendPlainText(task.chatId, MESSAGES.tooLarge, 'group');
+        }
+        break;
+      case 'group_message':
+        await handleGroupMessage(task);
+        break;
       case 'text':
         await handleText(task);
         break;
@@ -1556,6 +1768,111 @@ export async function createBridge(options) {
     }
   }
 
+  function groupCount(value) {
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+    if (typeof value === 'string' && /^\d{1,9}$/.test(value)) return Number(value);
+    return null;
+  }
+
+  async function singleBoundOwner(chatId, owner, info) {
+    if (typeof feishu.getGroupInfo !== 'function' || typeof feishu.getGroupUserOpenIds !== 'function') return false;
+    try {
+      const group = info ?? await feishu.getGroupInfo(chatId);
+      if (groupCount(group?.userCount) !== 1) return false;
+      const users = await feishu.getGroupUserOpenIds(chatId);
+      return Array.isArray(users) && users.length === 1 && users[0] === owner && currentOwnerOpenId() === owner;
+    } catch {
+      return false;
+    }
+  }
+
+  async function routeGroupEvent(raw, repliesOnly = false) {
+    const owner = currentOwnerOpenId();
+    if (!owner || forceStopping) return;
+    let selfOpenId = null;
+    try {
+      if (typeof feishu.getBotOpenId === 'function') selfOpenId = await feishu.getBotOpenId();
+    } catch {
+      // 无法识别 @ 时不猜测；无 @ 规则仍可独立判断。
+    }
+    if (forceStopping) return;
+    const event = inspectGroupMessage(raw, selfOpenId, maxContentChars);
+    if (event.reason || event.senderOpenId === selfOpenId) return;
+    event.selfOpenId = selfOpenId;
+    if (event.tooLarge) {
+      if (!repliesOnly && event.senderType === 'user' && event.senderOpenId === owner && event.mentionsSelf) {
+        enqueueClassifiedEvent({
+          id: event.id, ownerOpenId: owner,
+          task: { kind: 'group_reject', chatId: event.chatId },
+        }, 'event_ignored', true);
+      }
+      return;
+    }
+
+    if (event.senderType === 'bot') {
+      if (consumedBotReplies.has(event.id)) return;
+      let text;
+      try { ({ text } = parseGroupInput(event)); } catch { return; }
+      if (groupCollaboration) {
+        let consumed;
+        try {
+          consumed = groupCollaboration.acceptReply({
+            chatId: event.chatId,
+            senderOpenId: event.senderOpenId,
+            messageId: event.id,
+            parentId: event.parentId,
+            mentionsSelf: event.mentionsSelf,
+            text,
+          });
+        } catch {
+          emit(logger, 'warn', 'group_reply_match_failed');
+          return;
+        }
+        if (consumed === true) {
+          consumedBotReplies.add(event.id);
+          if (consumedBotReplies.size > 10_000) consumedBotReplies.delete(consumedBotReplies.values().next().value);
+          try { dedupe.checkAndMark(event.id); } catch { emit(logger, 'warn', 'group_reply_dedupe_failed'); }
+          return;
+        }
+      }
+      // 无法关联的引用消息也不能当作新任务，避免重启后的迟到回执触发循环。
+      if (repliesOnly || !event.mentionsSelf || event.parentId || text.startsWith(BOT_REPLY_PREFIX) ||
+          isGroupManagementCommand(text)) return;
+      if (!await singleBoundOwner(event.chatId, owner)) return;
+    } else {
+      if (repliesOnly || event.senderOpenId !== owner) return;
+      if (!event.mentionsSelf) {
+        if (event.hasMentions || typeof feishu.getGroupInfo !== 'function') return;
+        let group;
+        try { group = await feishu.getGroupInfo(event.chatId); } catch { return; }
+        if (groupCount(group?.userCount) !== 1 || ![1, 2].includes(groupCount(group?.botCount))) return;
+      }
+    }
+
+    if (forceStopping || currentOwnerOpenId() !== owner) return;
+    let bots = [];
+    if (event.senderType === 'user' && event.mentionsSelf) {
+      const seen = new Set();
+      bots = event.mentions.flatMap((mention) => {
+        const openId = mention?.id?.open_id;
+        const name = typeof mention?.name === 'string' ? mention.name.trim() : '';
+        if (mention?.key === '@_all' || mention?.mentioned_type !== 'bot' ||
+            typeof openId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/.test(openId) ||
+            !name || name.length > 256 || /[\u0000-\u001f\u007f]/u.test(name) ||
+            openId === owner || openId === selfOpenId || seen.has(openId)) return [];
+        seen.add(openId);
+        return [{ openId, name, description: '' }];
+      });
+      if (bots.length && !await singleBoundOwner(event.chatId, owner)) bots = [];
+    }
+    if (forceStopping || currentOwnerOpenId() !== owner) return;
+    enqueueClassifiedEvent({
+      id: event.id,
+      ownerOpenId: owner,
+      task: { ...event, kind: 'group_message', messageId: event.id, bots },
+    }, 'event_ignored', true);
+  }
+
   function onMenuEvent(event) {
     if (!accepting || !event || typeof event !== 'object') return;
     const ownerOpenId = currentOwnerOpenId();
@@ -1574,7 +1891,13 @@ export async function createBridge(options) {
   }
 
   function onEvent(event) {
-    if (!accepting || !event || typeof event !== 'object') return;
+    if (!event || typeof event !== 'object' || forceStopping) return;
+    if (event.message?.chat_type === 'group') {
+      if (!accepting && event.sender?.sender_type !== 'bot') return;
+      trackAuthorization(() => routeGroupEvent(event, !accepting));
+      return;
+    }
+    if (!accepting) return;
     trackAuthorization(async () => {
       const result = await ownerBinding.authorizeMessage(event, {
         maxContentChars,
@@ -1612,6 +1935,7 @@ export async function createBridge(options) {
     if (!drain) {
       forceStopping = true;
       attachmentContext.abortAll();
+      activeGroupController?.abort();
       for (const task of queue.splice(0)) {
         if (task.kind === 'session_resume') {
           task.reject(brokerError('COPILOT_STOPPED', 'Bridge is stopping.'));
@@ -1629,8 +1953,13 @@ export async function createBridge(options) {
         } else {
           do {
             await waitForAuthorizations();
-            await stopFeishuOnce();
+            // 群派工工具可能正在等待入站回执，先保留连接直到群任务结束。
+            if (!activeGroupController && activeQueueTask?.kind !== 'group_message' &&
+                !queue.some((task) => task.kind === 'group_message')) {
+              await stopFeishuOnce();
+            }
             await waitForDrain();
+            await stopFeishuOnce();
             if (sessionIntegration && typeof sessionIntegration.flush === 'function') {
               await sessionIntegration.flush();
             }

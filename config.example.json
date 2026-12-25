@@ -3,5 +3,6 @@
   "appSecret": "<REPLACE_WITH_FEISHU_APP_SECRET>",
   "workspaceEnabled": true,
   "workspace": "/Users/<your-user>/LarkBridgeWorkspace",
-  "copilotPath": "/Users/<your-user>/.local/bin/copilot"
+  "copilotPath": "/Users/<your-user>/.local/bin/copilot",
+  "model": "claude-sonnet-5.5"
 }

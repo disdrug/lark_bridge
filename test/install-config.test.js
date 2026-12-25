@@ -39,6 +39,7 @@ test("validateConfig accepts the flat config and returns a detached flat object"
     appId: "cli_unit_valid",
     appSecret: "unit_secret_valid",
     allowedOpenIds: ["ou_owner"],
+    model: "claude-sonnet-5.5",
     workspaceEnabled: true,
     workingDirectory: "/Users/alice/LarkBridgeWorkspace",
     workspace: "/Users/alice/LarkBridgeWorkspace",
@@ -66,6 +67,9 @@ test("validateConfig rejects missing, malformed, placeholder and unknown fields 
     [{ ...validConfig(), allowedOpenIds: ["ou_REPLACE_ME"] }, "CONFIG_ALLOWED_ID_INVALID"],
     [{ ...validConfig(), copilotPath: "bin/copilot" }, "CONFIG_PATH_RELATIVE"],
     [{ ...validConfig(), copilotPath: "/Users/<user>/copilot" }, "CONFIG_PATH_INVALID"],
+    [{ ...validConfig(), model: "" }, "CONFIG_FIELD_INVALID"],
+    [{ ...validConfig(), model: "bad model" }, "CONFIG_FIELD_INVALID"],
+    [{ ...validConfig(), model: "<REPLACE_ME>" }, "CONFIG_PLACEHOLDER"],
   ];
   for (const [raw, code] of cases) {
     assert.throws(() => validateConfig(raw, OPTIONS), throwsCode(code));
@@ -160,12 +164,21 @@ test("workspaceEnabled false derives a private managed directory without a works
     appId: "cli_managed_workspace",
     appSecret: "unit_secret_valid",
     allowedOpenIds: ["ou_owner"],
+    model: "claude-sonnet-5.5",
     workspaceEnabled: false,
     workingDirectory:
       "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
     workspace:
       "/Users/alice/Library/Application Support/LarkBridgeMac/workspace",
   });
+});
+
+test("model defaults to claude-sonnet-5.5 and preserves an explicit custom value", () => {
+  assert.equal(validateConfig(validConfig(), OPTIONS).model, "claude-sonnet-5.5");
+  assert.equal(
+    validateConfig(validConfig({ model: "custom-model" }), OPTIONS).model,
+    "custom-model",
+  );
 });
 
 test("omitted or empty allowedOpenIds enables first-chat binding while explicit owner stays compatible", () => {
@@ -249,6 +262,7 @@ test("config.example.json contains placeholders only and is rejected until repla
   assert.match(example.appId, /^<.*>$/u);
   assert.match(example.appSecret, /^<.*>$/u);
   assert.equal(Object.hasOwn(example, "allowedOpenIds"), false);
+  assert.equal(example.model, "claude-sonnet-5.5");
   assert.throws(
     () => validateConfig(example, OPTIONS),
     throwsCode("CONFIG_PLACEHOLDER"),
@@ -260,6 +274,7 @@ test("config.example.json contains placeholders only and is rejected until repla
     workspace: "/Users/alice/LarkBridgeWorkspace",
     copilotPath: "/opt/homebrew/bin/copilot",
   };
+  assert.equal(validateConfig(replaced, OPTIONS).model, "claude-sonnet-5.5");
   assert.deepEqual(validateConfig(replaced, OPTIONS).allowedOpenIds, []);
 });
 

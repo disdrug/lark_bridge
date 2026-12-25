@@ -83,7 +83,7 @@ function createHarness(overrides = {}) {
         model: {
           getCurrent: async () => {
             state.currentModelCalls += 1;
-            return { modelId: 'auto' };
+            return { modelId: 'claude-sonnet-5.5' };
           },
         },
       };
@@ -177,7 +177,7 @@ function createHarness(overrides = {}) {
 
     async listModels() {
       state.listModelsCalls += 1;
-      return [{ id: 'auto' }];
+      return [{ id: 'claude-sonnet-5.5' }];
     }
 
     async stop() {

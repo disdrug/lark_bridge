@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   stat,
@@ -19,10 +20,7 @@ import {
 } from '../src/copilot-core.js';
 import * as files from '../src/files.js';
 import { createMemoryStore } from '../src/memory.js';
-import {
-  createOwnerBinding,
-  getOwnerBindingPath,
-} from '../src/owner-binding.js';
+import { createOwnerBinding } from '../src/owner-binding.js';
 import { createSessionActionController } from '../src/session-cards.js';
 import { createSessionBrowser } from '../src/session-browser.js';
 import { createSessionIntegration } from '../src/session-integration.js';
@@ -293,7 +291,7 @@ function createFakeCopilotSdk() {
       this.disconnectCalls = 0;
       this.rpc = {
         model: {
-          getCurrent: async () => ({ modelId: 'synthetic-default-model' }),
+          getCurrent: async () => ({ modelId: 'claude-sonnet-5.5' }),
         },
         usage: {
           getMetrics: async () => ({
@@ -430,7 +428,8 @@ async function createAcceptanceHarness(t, options = {}) {
     workspace,
     copilotPath: path.join(root, 'synthetic-copilot'),
   };
-  const ownerBinding = createOwnerBinding({ config, stateDirectory });
+  await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
+  const ownerBinding = createOwnerBinding({ config, configPath, stateDirectory });
   await ownerBinding.load();
 
   const createdSessionIds = new Set();
@@ -635,17 +634,17 @@ test('首条有效私聊绑定唯一 owner，附件有提示且真实工具可�
   assert.equal(h.calls.texts.length, 0);
   const persisted = createOwnerBinding({
     config: h.config,
+    configPath: h.configPath,
     stateDirectory: h.stateDirectory,
   });
   assert.equal(await persisted.load(), OWNER_OPEN_ID);
+  assert.deepEqual(
+    JSON.parse(await readFile(h.configPath, 'utf8')).allowedOpenIds,
+    [OWNER_OPEN_ID],
+  );
   if (process.platform !== 'win32') {
-    const bindingPath = getOwnerBindingPath({
-      stateDirectory: h.stateDirectory,
-      appId: h.config.appId,
-    });
     assert.equal((await stat(h.stateDirectory)).mode & 0o777, 0o700);
-    assert.equal((await stat(path.dirname(bindingPath))).mode & 0o777, 0o700);
-    assert.equal((await stat(bindingPath)).mode & 0o777, 0o600);
+    assert.equal((await stat(h.configPath)).mode & 0o777, 0o600);
   }
 
   h.bridge.onEvent(fileMessage(

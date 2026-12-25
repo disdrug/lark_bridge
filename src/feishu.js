@@ -389,6 +389,21 @@ function requireId(value) {
   return value;
 }
 
+function isOpenId(value) {
+  return typeof value === 'string' && /^ou_[A-Za-z0-9_-]+$/u.test(value);
+}
+
+function parseGroupCount(value) {
+  if (typeof value !== 'string' || !/^\d+$/u.test(value)) {
+    throw new FeishuAdapterError('feishu_transport_error');
+  }
+  const count = Number(value);
+  if (!Number.isSafeInteger(count)) {
+    throw new FeishuAdapterError('feishu_transport_error');
+  }
+  return count;
+}
+
 function sdkNamespace(module) {
   if (module?.Client || module?.WSClient) return module;
   return module?.default || module;
@@ -471,6 +486,8 @@ export function createFeishu(config, dependencies = {}) {
   let sdk = dependencies.sdk ? sdkNamespace(dependencies.sdk) : null;
   let client = dependencies.client || null;
   let connection = null;
+  let botOpenId = null;
+  let botOpenIdRequest = null;
 
   async function ensureSdk() {
     if (sdk) return sdk;
@@ -571,6 +588,160 @@ export function createFeishu(config, dependencies = {}) {
         throw normalized;
       }
     }
+  }
+
+  async function getGroupInfo(chatId) {
+    requireId(chatId);
+    const activeClient = await ensureClient();
+    const response = await withTimeout(
+      () => activeClient.im.v1.chat.get({ path: { chat_id: chatId } }),
+      requestTimeoutMs,
+    );
+    const data = extractData(response);
+    return {
+      userCount: parseGroupCount(data?.user_count),
+      botCount: parseGroupCount(data?.bot_count),
+    };
+  }
+
+  async function getGroupUserOpenIds(chatId) {
+    requireId(chatId);
+    const activeClient = await ensureClient();
+    const openIds = new Set();
+    const pageTokens = new Set();
+    let pageToken;
+
+    while (true) {
+      const params = { member_id_type: 'open_id', page_size: 100 };
+      if (pageToken !== undefined) params.page_token = pageToken;
+      const response = await withTimeout(
+        () => activeClient.im.v1.chatMembers.get({
+          path: { chat_id: chatId },
+          params,
+        }),
+        requestTimeoutMs,
+      );
+      const data = extractData(response);
+      if (!Array.isArray(data?.items) || typeof data.has_more !== 'boolean') {
+        throw new FeishuAdapterError('feishu_transport_error');
+      }
+      for (const member of data.items) {
+        if (member?.member_id_type !== 'open_id' || !isOpenId(member.member_id)) {
+          throw new FeishuAdapterError('feishu_transport_error');
+        }
+        openIds.add(member.member_id);
+      }
+      if (!data.has_more) return [...openIds];
+      if (
+        typeof data.page_token !== 'string' ||
+        data.page_token.trim() === '' ||
+        pageTokens.has(data.page_token)
+      ) {
+        throw new FeishuAdapterError('feishu_transport_error');
+      }
+      pageToken = data.page_token;
+      pageTokens.add(pageToken);
+    }
+  }
+
+  async function getBotOpenId() {
+    if (botOpenId !== null) return botOpenId;
+    if (botOpenIdRequest === null) {
+      botOpenIdRequest = (async () => {
+        const activeClient = await ensureClient();
+        const response = await withTimeout(
+          () => activeClient.request({ url: '/open-apis/bot/v3/info', method: 'GET' }),
+          requestTimeoutMs,
+        );
+        assertApiResponse(response);
+        const openId = response?.bot?.open_id;
+        if (!isOpenId(openId)) {
+          throw new FeishuAdapterError('feishu_transport_error');
+        }
+        botOpenId = openId;
+        return openId;
+      })();
+    }
+    const pending = botOpenIdRequest;
+    try {
+      return await pending;
+    } finally {
+      if (botOpenIdRequest === pending) botOpenIdRequest = null;
+    }
+  }
+
+  // Use the same SDK client and application token as the rest of Bridge.
+  // Only these read-only document endpoints are exposed to the document tool.
+  async function getWikiNode(token) {
+    if (typeof token !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/u.test(token)) {
+      throw new FeishuAdapterError('feishu_input_error');
+    }
+    const activeClient = await ensureClient();
+    const response = await withTimeout(
+      () => activeClient.wiki.v2.space.getNode({ params: { token } }),
+      requestTimeoutMs,
+    );
+    return extractData(response);
+  }
+
+  async function getDocumentRawContent(documentId) {
+    if (typeof documentId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/u.test(documentId)) {
+      throw new FeishuAdapterError('feishu_input_error');
+    }
+    const activeClient = await ensureClient();
+    const response = await withTimeout(
+      () => activeClient.docx.v1.document.rawContent({ path: { document_id: documentId } }),
+      requestTimeoutMs,
+    );
+    return extractData(response);
+  }
+
+  async function postBotMention(targetId, openId, name, text, isReply) {
+    requireId(targetId);
+    if (!isOpenId(openId)) throw new FeishuAdapterError('feishu_input_error');
+    const cleanName = sanitizeText(name);
+    const cleanText = sanitizeText(text);
+    const activeClient = await ensureClient();
+    const response = await withTimeout(
+      () => {
+        const data = {
+          msg_type: 'post',
+          content: JSON.stringify({
+            zh_cn: {
+              content: [[
+                { tag: 'at', user_id: openId, user_name: cleanName },
+                { tag: 'text', text: cleanText },
+              ]],
+            },
+          }),
+          uuid: makeUuid(),
+        };
+        if (isReply) {
+          return activeClient.im.v1.message.reply({
+            path: { message_id: targetId },
+            data,
+          });
+        }
+        return activeClient.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: { receive_id: targetId, ...data },
+        });
+      },
+      requestTimeoutMs,
+    );
+    const data = extractData(response);
+    if (typeof data?.message_id !== 'string' || data.message_id.trim() === '') {
+      throw new FeishuAdapterError('feishu_transport_error');
+    }
+    return data.message_id;
+  }
+
+  async function sendBotMention(chatId, openId, name, text) {
+    return postBotMention(chatId, openId, name, text, false);
+  }
+
+  async function replyBotMention(messageId, openId, name, text) {
+    return postBotMention(messageId, openId, name, text, true);
   }
 
   async function download(messageId, key, type) {
@@ -1494,6 +1665,13 @@ export function createFeishu(config, dependencies = {}) {
     sendFile,
     sendText,
     sendTextToOpenId,
+    getGroupInfo,
+    getGroupUserOpenIds,
+    getBotOpenId,
+    getWikiNode,
+    getDocumentRawContent,
+    sendBotMention,
+    replyBotMention,
     sendSessionCard,
     updateSessionCard,
     onSessionAction,

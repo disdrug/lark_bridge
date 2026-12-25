@@ -30,6 +30,9 @@ import {
 import { collectStatus } from "./lib/status.js";
 import { launchTerminalInstall } from "./lib/terminal-launcher.js";
 import { detectOfflinePackage } from "./lib/offline.js";
+import { documentReadStatus, ensureLarkCli } from "./lib/lark-cli.js";
+import { loadConfig } from "../src/config.js";
+import { createLarkDocumentReader } from "../src/lark-document.js";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
@@ -52,6 +55,9 @@ export function parseCliArgs(args) {
   }
   if (args.length === 1 && args[0] === "--terminal") {
     return { command: "terminal" };
+  }
+  if (args.length === 2 && args[0] === "--lark-doc") {
+    return { command: "lark-doc", document: args[1] };
   }
   if (args.length === 2 && args[0] === "--config") {
     const configPath = args[1];
@@ -94,10 +100,12 @@ function printHelp() {
       "  ./scripts/install-mac.sh --upgrade",
       "  ./scripts/install-mac.sh --status",
       "  ./scripts/install-mac.sh --terminal",
+      "  ./scripts/install-mac.sh --lark-doc <docx-or-wiki-url-or-token>",
       "  ./scripts/install-mac.sh --uninstall [--purge]",
       "",
       `Requires macOS and Node.js >=${MIN_NODE_VERSION}.`,
       "Secrets are accepted only through hidden interactive input or a config file path.",
+      "--lark-doc reads one document using official lark-cli and the existing Bridge configuration.",
       "--upgrade updates the existing configured installation without prompting.",
       "--terminal opens the interactive installer in Terminal and closes the window on success.",
       "Interactive install checks Copilot CLI login before asking for Feishu app secrets.",
@@ -360,6 +368,15 @@ export async function prepareInteractiveConfig({
   });
 }
 
+export async function readBridgeDocumentWithCli({ layout, document, env = process.env,
+  load = loadConfig, createReader = createLarkDocumentReader }) {
+  const config = await load(layout.configPath);
+  return createReader({
+    config, stateDirectory: layout.stateDir, env,
+    platform: 'darwin', allowCliOnMac: true, cliHome: layout.homeDir,
+  })(document);
+}
+
 async function runMain(args) {
   const parsed = parseCliArgs(args);
   if (parsed.command === "help") {
@@ -377,6 +394,13 @@ async function runMain(args) {
     typeof process.geteuid === "function" ? process.geteuid() : null;
   assertNotRoot(uid);
   const layout = createLayout(os.homedir(), { pathImpl: path.posix });
+
+  if (parsed.command === "lark-doc") {
+    const result = await readBridgeDocumentWithCli({ layout, document: parsed.document });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
 
   if (parsed.command === "status") {
     const statusOptions = {
@@ -450,12 +474,28 @@ async function runMain(args) {
     posixSecurity: true,
     offline,
   });
+  let larkCli;
+  try {
+    larkCli = await ensureLarkCli({ layout, env: process.env });
+  } catch {
+    larkCli = { status: "unavailable", reason: "install_failed" };
+  }
+  const documentRead = documentReadStatus(larkCli);
+  if (larkCli.status === "unavailable") {
+    process.stderr.write(
+      documentRead.status === "available"
+        ? "官方飞书 CLI 暂不可用；Bridge 已安装，云文档读取将使用飞书开放平台接口。\n"
+        : "飞书文档读取暂不可用；Bridge 已安装。请检查 npm、网络和飞书 CLI，稍后重新运行安装命令。\n",
+    );
+  }
   process.stdout.write(
     `${JSON.stringify({
       installed: true,
       version: result.version,
       configUpdated: result.configUpdated,
       serverRestarted: result.serverRestarted,
+      larkCli,
+      documentRead,
     })}\n`,
   );
 }

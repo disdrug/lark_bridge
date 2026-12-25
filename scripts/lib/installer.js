@@ -27,6 +27,7 @@ import {
 } from "./common.js";
 import { renderLaunchAgentPlist } from "./plist.js";
 import { checkCopilotAuthPreflight } from "./copilot-preflight.js";
+import { isManagedLarkCli } from "./lark-cli.js";
 import {
   REQUIRED_RUNTIME_FILES,
   RETIRED_RUNTIME_FILES,
@@ -191,27 +192,23 @@ export async function atomicWriteFile(
 }
 
 export function serializeConfig(config) {
-  const ordered = {
-    appId: config.appId,
-    appSecret: config.appSecret,
-  };
-  if (
-    Array.isArray(config.allowedOpenIds) &&
-    config.allowedOpenIds.length > 0
-  ) {
-    ordered.allowedOpenIds = [...config.allowedOpenIds];
-  }
-  if (typeof config.workspaceEnabled === "boolean") {
-    ordered.workspaceEnabled = config.workspaceEnabled;
+  // Preserve fields returned by the config validator, including fields added by
+  // other features. workingDirectory is a derived runtime value, not a user key.
+  const { workingDirectory, ...ordered } = config;
+  if (Array.isArray(config.allowedOpenIds)) {
+    if (config.allowedOpenIds.length > 0) {
+      ordered.allowedOpenIds = [...config.allowedOpenIds];
+    } else {
+      delete ordered.allowedOpenIds;
+    }
   }
   if (config.workspaceEnabled !== false) {
     ordered.workspace =
-      typeof config.workingDirectory === "string"
-        ? config.workingDirectory
+      typeof workingDirectory === "string"
+        ? workingDirectory
         : config.workspace;
-  }
-  if (config.copilotPath !== undefined) {
-    ordered.copilotPath = config.copilotPath;
+  } else {
+    delete ordered.workspace;
   }
   return `${JSON.stringify(ordered, null, 2)}\n`;
 }
@@ -715,22 +712,10 @@ export async function ensureConfiguredWorkspace(
     );
   }
 
-  const rawForValidation = {
-    appId: config.appId,
-    appSecret: config.appSecret,
-    workspaceEnabled: config.workspaceEnabled !== false,
-  };
-  if (
-    Array.isArray(config.allowedOpenIds) &&
-    config.allowedOpenIds.length > 0
-  ) {
-    rawForValidation.allowedOpenIds = [...config.allowedOpenIds];
-  }
+  const rawForValidation = JSON.parse(serializeConfig(config));
+  rawForValidation.workspaceEnabled = config.workspaceEnabled !== false;
   if (config.workspaceEnabled !== false) {
     rawForValidation.workspace = canonicalWorkingDirectory;
-  }
-  if (config.copilotPath !== undefined) {
-    rawForValidation.copilotPath = config.copilotPath;
   }
   const checked = validateConfig(rawForValidation, options);
   return {
@@ -1671,6 +1656,10 @@ export async function uninstall(options) {
     await removePathIfOwned(layout.runtimeDir, layout.appSupportDir, {
       pathImpl,
     });
+    if (await isManagedLarkCli(layout.appSupportDir)) {
+      await removePathIfOwned(pathImpl.join(layout.appSupportDir, "lark-cli"),
+        layout.appSupportDir, { pathImpl });
+    }
     await removeOwnedTree(layout.logsDir, pathImpl.dirname(layout.logsDir), {
       pathImpl,
     });
