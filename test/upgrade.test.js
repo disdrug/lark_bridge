@@ -193,6 +193,55 @@ test("--upgrade is explicit and service validation requires a stable pid for the
   assert.deepEqual(delays, Array(12).fill(250));
 });
 
+test("service validation waits for launchd to replace xpcproxy with a stable running pid", async () => {
+  const delays = [];
+  let inspect = 0;
+  const outputs = [
+    "state = xpcproxy\npid = 4241\n",
+    "state = xpcproxy\npid = 4241\n",
+    ...Array(13).fill("state = running\npid = 4242\n"),
+  ];
+  await verifyLaunchAgentRunning(
+    {
+      async inspect() {
+        return { loaded: true, stdout: outputs[inspect++] };
+      },
+    },
+    {
+      sleep: async (milliseconds) => {
+        delays.push(milliseconds);
+      },
+    },
+  );
+  assert.equal(inspect, outputs.length);
+  assert.deepEqual(delays, Array(14).fill(250));
+});
+
+test("service validation gives up after the bounded activation window", async () => {
+  const delays = [];
+  let inspect = 0;
+  await assert.rejects(
+    verifyLaunchAgentRunning(
+      {
+        async inspect() {
+          inspect += 1;
+          return { loaded: true, stdout: "state = xpcproxy\npid = 4241\n" };
+        },
+      },
+      {
+        sleep: async (milliseconds) => {
+          delays.push(milliseconds);
+        },
+      },
+    ),
+    (error) =>
+      error.code === "LAUNCHCTL_NOT_RUNNING" &&
+      /not running after activation/u.test(error.message),
+  );
+  assert.equal(inspect, 21);
+  assert.deepEqual(delays, Array(20).fill(250));
+});
+
 test("service validation rejects a process that exits after the first 250ms interval", async () => {
   let inspect = 0;
   const pids = [4242, 4242, 4242, 0, 0];

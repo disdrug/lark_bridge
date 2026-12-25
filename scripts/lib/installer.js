@@ -1124,10 +1124,20 @@ export async function verifyLaunchAgentRunning(
     sleep = (milliseconds) =>
       new Promise((resolve) => setTimeout(resolve, milliseconds)),
     intervalMs = 250,
+    startupIntervals = 20,
     stableIntervals = 12,
   } = {},
 ) {
-  const pid = runningLaunchAgentPid(await launchctl.inspect());
+  let pid = null;
+  for (let index = 0; index <= startupIntervals; index += 1) {
+    pid = runningLaunchAgentPid(await launchctl.inspect());
+    if (pid) {
+      break;
+    }
+    if (index < startupIntervals) {
+      await sleep(intervalMs);
+    }
+  }
   if (!pid) {
     throw new InstallerError(
       "LAUNCHCTL_NOT_RUNNING",
